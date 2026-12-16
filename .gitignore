@@ -1,0 +1,50 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+release/
+build/
+native/build/
+native/out/
+*.node
+
+# CMake / IDE
+CMakeUserPresets.json
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+
+# Point cloud caches & large test datasets
+*.cnori
+*.las
+*.laz
+*.e57
+*.ply
+*.pcd
+*.ptx
+CloudCompare_LabsForTest/
+data/
+tmp/
+# H-11b: small third-party E57 test set (~1 MB, CC0 / libe57.org test-data licence) is tracked
+!native/tests/data/
+!native/tests/data/e57_thirdparty/
+!native/tests/data/e57_thirdparty/**
+# H-31: third-party PLY files (~45 KB, MIT, trimesh models) are tracked
+!native/tests/data/ply_thirdparty/
+!native/tests/data/ply_thirdparty/**
+# 11.0: tiny LAS colour-convention files written by laspy (BSD), not by our writer
+!native/tests/data/las_thirdparty/
+!native/tests/data/las_thirdparty/**
+
+# Logs & OS junk
+npm-debug.log*
+*.log
+.DS_Store
+Thumbs.db

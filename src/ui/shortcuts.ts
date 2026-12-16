@@ -1,0 +1,191 @@
+import { useSceneStore } from '@ui/stores/sceneStore';
+import { useHistoryStore } from '@ui/stores/historyStore';
+import { useToolStore } from '@ui/stores/toolStore';
+import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
+import {
+  fitCameraToSelectionOrAll,
+  openFilesAction,
+  saveSelectedAction,
+  setCameraStandardView,
+  toggleCameraProjection,
+} from '@ui/actions/workspaceActions';
+
+export const ZEN_SHORTCUT_LABEL = 'F11';
+
+const STANDARD_VIEW_KEYS = {
+  '1': 'iso',
+  '2': 'top',
+  '3': 'front',
+  '4': 'right',
+  '5': 'left',
+  '6': 'back',
+} as const;
+
+export interface KeyEventLike {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  target: EventTarget | null;
+  preventDefault(): void;
+}
+
+/**
+ * Single owner for global application & camera shortcuts (10.8 review #1 & #3).
+ * ViewportEngine handles only continuous WASD/QE fly keys; Tab is never intercepted so keyboard
+ * focus traversal works everywhere.
+ */
+export function handleAppKeyDown(e: KeyEventLike): boolean {
+  const ctrl = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+
+  if (ctrl && key === 'k') {
+    e.preventDefault();
+    const s = useSceneStore.getState();
+    s.setCommandPaletteOpen(!s.commandPaletteOpen);
+    return true;
+  }
+
+  if (ctrl && key === 't') {
+    e.preventDefault();
+    const s = useSceneStore.getState();
+    s.setTransformModalOpen(!s.transformModalOpen);
+    return true;
+  }
+
+  if (e.key === 'F1' && !ctrl && !e.altKey) {
+    e.preventDefault();
+    const ui = useUiPrefsStore.getState();
+    ui.setHelpOpen(!ui.helpOpen);
+    return true;
+  }
+
+  if (ctrl && key === ',') {
+    e.preventDefault();
+    const ui = useUiPrefsStore.getState();
+    ui.setSettingsOpen(!ui.settingsOpen);
+    return true;
+  }
+
+  const targetEl = e.target as { tagName?: string; isContentEditable?: boolean } | null;
+  const tag = targetEl?.tagName?.toUpperCase();
+  const inEditable =
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    Boolean(targetEl?.isContentEditable);
+  if (inEditable) return false;
+
+  const modalOpen =
+    useSceneStore.getState().commandPaletteOpen ||
+    useSceneStore.getState().transformModalOpen ||
+    useUiPrefsStore.getState().settingsOpen ||
+    useUiPrefsStore.getState().helpOpen;
+
+  // 10.8 review #3: Zen Mode uses F11 or Ctrl+Shift+F (never steals Tab focus navigation).
+  if (((e.key === 'F11' && !ctrl && !e.altKey) || (ctrl && e.shiftKey && key === 'f')) && !modalOpen) {
+    e.preventDefault();
+    useUiPrefsStore.getState().toggleZenMode();
+    return true;
+  }
+
+  if (ctrl && key === 'z' && !e.shiftKey) {
+    e.preventDefault();
+    useHistoryStore.getState().undo();
+    return true;
+  }
+  if ((ctrl && key === 'y') || (ctrl && key === 'z' && e.shiftKey)) {
+    e.preventDefault();
+    useHistoryStore.getState().redo();
+    return true;
+  }
+  if (ctrl && key === 'o') {
+    e.preventDefault();
+    void openFilesAction();
+    return true;
+  }
+  // 11.0a: Ctrl+S saves the selection in an industry format (LAS/LAZ, E57, PLY, XYZ, PCD).
+  if (ctrl && key === 's' && !e.shiftKey && !modalOpen) {
+    e.preventDefault();
+    void saveSelectedAction();
+    return true;
+  }
+  if (e.key === 'Escape') {
+    const ui = useUiPrefsStore.getState();
+    if (ui.helpOpen) {
+      e.preventDefault();
+      ui.setHelpOpen(false);
+      return true;
+    }
+    if (ui.settingsOpen) {
+      e.preventDefault();
+      ui.setSettingsOpen(false);
+      return true;
+    }
+    const ts = useToolStore.getState();
+    if (ts.activeTool !== 'navigate') {
+      e.preventDefault();
+      ts.setActiveTool('navigate');
+      return true;
+    }
+    return false;
+  }
+
+  if (modalOpen) return false;
+
+  if (!ctrl && !e.altKey && !e.shiftKey && key === 'f') {
+    e.preventDefault();
+    fitCameraToSelectionOrAll();
+    return true;
+  }
+  if (!ctrl && !e.altKey && !e.shiftKey && key === 'p') {
+    e.preventDefault();
+    toggleCameraProjection();
+    return true;
+  }
+  if (!ctrl && !e.altKey && !e.shiftKey && key === 'h') {
+    const s = useSceneStore.getState();
+    if (s.selectedIds.length > 0) {
+      e.preventDefault();
+      for (const id of s.selectedIds) s.toggleVisibility(id);
+      return true;
+    }
+    return false;
+  }
+  if (e.key === 'F2' && !ctrl && !e.altKey) {
+    e.preventDefault();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cnori:rename-selected'));
+    }
+    return true;
+  }
+  if (!ctrl && !e.altKey && !e.shiftKey && key in STANDARD_VIEW_KEYS) {
+    e.preventDefault();
+    setCameraStandardView(STANDARD_VIEW_KEYS[key as keyof typeof STANDARD_VIEW_KEYS]);
+    return true;
+  }
+  if (!ctrl && useToolStore.getState().activeTool === 'gizmo') {
+    if (key === 'g') {
+      useToolStore.getState().setGizmoMode('translate');
+      return true;
+    }
+    if (key === 'r') {
+      useToolStore.getState().setGizmoMode('rotate');
+      return true;
+    }
+    if (key === 's') {
+      useToolStore.getState().setGizmoMode('scale');
+      return true;
+    }
+  }
+  if (e.key === 'Delete') {
+    const s = useSceneStore.getState();
+    if (s.selectedIds.length > 0) {
+      e.preventDefault();
+      s.removeEntities(s.selectedIds);
+      return true;
+    }
+  }
+  return false;
+}

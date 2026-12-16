@@ -1,0 +1,5 @@
+# Third-party test files must stay byte-exact (no line-ending conversion on checkout).
+native/tests/data/** -text
+
+# Patches to fetched dependencies: applied with git apply, so keep them LF.
+native/patches/*.patch -text

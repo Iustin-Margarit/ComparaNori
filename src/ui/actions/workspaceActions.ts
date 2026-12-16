@@ -1,0 +1,1694 @@
+import type { ViewportEngine } from '@engine/viewportEngine';
+import { cloudSaveFileName, defaultCloudExportExt } from '@shared/appIdentity';
+import type { StandardView } from '@engine/camera/cadCamera';
+import type {
+  Aabb3,
+  CloudDisplaySettings,
+  CloudDnaReport,
+  CloudSummary,
+  CnoriFinishResult,
+  CnoriOpenResult,
+  ConnectedComponentsParams,
+  NormalEstimationParams,
+  OctreeMeta,
+  OutlierFilterParams,
+  RegionGrowParams,
+  SegmentModeStr,
+  SubsampleParams,
+} from '@shared/ipc';
+import {
+  computeClipBoxParams,
+  createBoxFromBounds,
+  generateAnnotationsCsv,
+  generateElevationProfileCsv,
+  generateElevationProfileSvg,
+  screenToWorldRay,
+  type Vec3,
+} from '@engine/tools/interactiveMath';
+import { useJobStore } from '@ui/stores/jobStore';
+import { runInUndoGroup } from '@ui/stores/historyStore';
+import { mountRebuiltOctree, releaseNativeNow } from '@ui/stores/nativeResources';
+import {
+  displayTransformOf,
+  expandGroupSelection,
+  isEntityEffectivelyVisible,
+  preferredSceneShift,
+  useSceneStore,
+} from '@ui/stores/sceneStore';
+import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
+import { commitCloudEdit } from './cloudEdits';
+import { classifyFile, shouldIngest } from './fileRouting';
+import { useToolStore } from '@ui/stores/toolStore';
+import { jobApi } from './jobApi';
+
+// Shared controller reference to the active 3D ViewportEngine instance
+let activeEngine: ViewportEngine | null = null;
+let reloadViewportCb: (() => void) | null = null;
+
+export function registerViewportEngine(
+  engine: ViewportEngine | null,
+  onRequestRemount?: () => void
+): void {
+  activeEngine = engine;
+  if (onRequestRemount) reloadViewportCb = onRequestRemount;
+}
+
+let viewportReadyEpochMs: number | null = null;
+
+/**
+ * 9.3b: wall-clock time (ms since the epoch) when the first viewport frame finished on the GPU:
+ * the "interactive viewport" end of the cold-start SLA. Set once per app run.
+ */
+export function markViewportReady(): void {
+  if (viewportReadyEpochMs === null) viewportReadyEpochMs = performance.timeOrigin + performance.now();
+}
+
+export function getViewportReadyEpochMs(): number | null {
+  return viewportReadyEpochMs;
+}
+
+export function getViewportEngine(): ViewportEngine | null {
+  return activeEngine;
+}
+
+export function requestViewportRemount(): void {
+  reloadViewportCb?.();
+}
+
+export function setCameraStandardView(view: StandardView): void {
+  activeEngine?.setStandardView(view);
+}
+
+export function fitCameraToSelectionOrAll(): void {
+  const { selectedIds, entities } = useSceneStore.getState();
+  const expanded = expandGroupSelection(entities, selectedIds);
+  const sel = expanded.filter(
+    (id) => entities[id]?.kind === 'pointcloud' || entities[id]?.kind === 'mesh' || entities[id]?.kind === 'polylines'
+  );
+  activeEngine?.fitToEntities(sel.length > 0 ? sel : undefined);
+}
+
+export function toggleCameraProjection(): void {
+  if (!activeEngine) return;
+  const next = activeEngine.toggleProjection();
+  useSceneStore.getState().setProjection(next);
+}
+
+/**
+ * BL-076: verifies the rest of a `.cnori` opened with `deferVerify`, then gives its entity the
+ * cloud. Until then the entity is view-only, so no operator or export reads unverified data. On a
+ * checksum mismatch or a cancel the entity is removed and the error rethrown.
+ */
+async function finishDeferredCnoriOpen(jid: string, eid: string, res: CnoriOpenResult): Promise<void> {
+  const octreeId = res.meta.octreeId;
+  let fin: CnoriFinishResult;
+  try {
+    fin = await jobApi(jid, 0.05, 1).finishCnoriOpen(octreeId);
+  } catch (err) {
+    // No history step: undo must not bring a damaged or cancelled open back, and the sweep
+    // releases its octree at once (review F-01).
+    useSceneStore.getState().discardEntity(eid);
+    throw err;
+  }
+  const cloud = fin.cloud;
+  const labels = cloud.hasLabels ? await window.cnori.getCloudLabels(cloud.id) : [];
+  const scene = useSceneStore.getState();
+  const jobs = useJobStore.getState();
+  const attached = scene.attachVerifiedCloud(eid, octreeId, cloud, labels);
+  if (attached) scene.recordEntityAdd(eid);
+  if (!attached) {
+    // Marked handled, so the job's end does not release it a second time (BL-035 review F-03).
+    releaseNativeNow('clouds', cloud.id);
+    jobs.finishJob(jid, res.elapsedMs + fin.elapsedMs);
+    scene.log('warn', `${res.meta.name}.cnori was removed before its data was verified; its cloud was released`);
+    return;
+  }
+  jobs.finishJob(jid, res.elapsedMs + fin.elapsedMs);
+  scene.log(
+    'ok',
+    `Opened ${res.meta.name}.cnori: ${res.meta.totalPoints.toLocaleString()} pts with ${cloud.scalarFieldNames.length} scalar field(s), shown after ${res.elapsedMs.toFixed(1)} ms, verified in ${fin.elapsedMs.toFixed(1)} ms`
+  );
+}
+
+export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
+  const paths = explicitPaths ?? (await window.cnori.openFileDialog());
+  if (paths.length === 0) return;
+
+  const scene = useSceneStore.getState();
+  const jobs = useJobStore.getState();
+  const newlyAddedIds: string[] = [];
+
+  for (const filePath of paths) {
+    const fname = filePath.split(/[\\/]/).pop() ?? filePath;
+    const jid = jobs.startJob(`Open ${fname}`, 'Reading file...');
+    try {
+      const kind = await classifyFile(filePath, (p) => window.cnori.probePly(p));
+      if (kind === 'cnori') {
+        // BL-076: the octree comes back before the node data is verified, so the first frame
+        // reads the root tiles only; the cloud (for operators) follows once all of it checks out.
+        const res = await jobApi(jid, 0, 0.05).openCnoriCache(filePath, { deferVerify: true });
+        if (res.pendingVerify) {
+          // Not undoable yet: the "Add" step is recorded once the data is verified (review F-01).
+          const eid = scene.addPointCloudEntity({
+            name: res.meta.name,
+            cloudId: null,
+            octreeMeta: res.meta,
+            recordUndo: false,
+          });
+          newlyAddedIds.push(eid);
+          setTimeout(() => activeEngine?.fitToEntities([eid]), 30); // frame it while it verifies
+          scene.log('info', `Showing ${res.meta.name}.cnori after ${res.elapsedMs.toFixed(1)} ms; verifying its data`);
+          await finishDeferredCnoriOpen(jid, eid, res);
+          continue;
+        }
+        // H-27: a v2 file is a full cloud (every attribute, editable); a v1 file is view-only.
+        const cloud = res.cloud;
+        const labels = cloud?.hasLabels ? await window.cnori.getCloudLabels(cloud.id) : [];
+        const eid = scene.addPointCloudEntity({
+          name: res.meta.name,
+          cloudId: cloud ? cloud.id : null,
+          octreeMeta: res.meta,
+          ...(cloud ? { cloudSummary: cloud, labels } : {}),
+          recordUndo: true,
+        });
+        newlyAddedIds.push(eid);
+        jobs.finishJob(jid, res.elapsedMs);
+        scene.log(
+          'ok',
+          cloud
+            ? `Opened ${res.meta.name}.cnori: ${res.meta.totalPoints.toLocaleString()} pts with ${cloud.scalarFieldNames.length} scalar field(s) in ${res.elapsedMs.toFixed(1)} ms`
+            : `Opened ${res.meta.name}.cnori (v1, view-only: re-save to keep it editable): ${res.meta.totalPoints.toLocaleString()} pts (${res.meta.nodeCount} nodes) in ${res.elapsedMs.toFixed(2)} ms`
+        );
+      } else if (kind === 'mesh') {
+        const res = await jobApi(jid).loadMesh(filePath);
+        const eid = scene.addMeshEntity({
+          name: res.mesh.name,
+          meshSummary: res.mesh,
+          recordUndo: true,
+        });
+        newlyAddedIds.push(eid);
+        jobs.finishJob(jid, res.elapsedMs);
+        scene.log(
+          'ok',
+          `Loaded mesh ${res.mesh.name}: ${res.mesh.vertexCount.toLocaleString()} verts, ${res.mesh.triangleCount.toLocaleString()} tris (Area=${res.mesh.surfaceArea.toFixed(2)} m²) in ${res.elapsedMs.toFixed(1)} ms`
+        );
+      } else if (kind === 'vector') {
+        // H-34: shown in 3D as a polyline entity, in the scene's shift when the data is near it
+        // (BL-074: the scene origin, so its display offset is zero and its float32 values small).
+        const cur = useSceneStore.getState();
+        const globalShift = cur.sceneOrigin ?? preferredSceneShift(cur.entities, cur.rootOrder);
+        const vec = await jobApi(jid).loadVectorPolylines(filePath, globalShift ? { globalShift } : {});
+        const eid = scene.addPolylineEntity({
+          name: fname,
+          vectorData: {
+            sourcePath: filePath,
+            crsWkt: vec.crsWkt,
+            polylineCount: vec.polylineCount,
+            vertexCount: vec.vertexCount,
+            globalShift: vec.globalShift,
+            layers: vec.layers,
+            geometry: { vertices: vec.vertices, lineIndices: vec.lineIndices, localBounds: vec.localBounds },
+          },
+          recordUndo: true,
+        });
+        newlyAddedIds.push(eid);
+        jobs.finishJob(jid, vec.elapsedMs);
+        scene.log(
+          'ok',
+          `Loaded GIS vector ${fname}: ${vec.polylineCount.toLocaleString()} polylines (${vec.vertexCount.toLocaleString()} vertices, ${vec.layers.length} layer(s)${vec.crsWkt ? ', CRS WKT detected' : ''}) in ${vec.elapsedMs.toFixed(1)} ms`
+        );
+      } else {
+        const loadOptions = { autoGlobalShift: true, skipPtxEmptyPoints: true };
+        const probe = await window.cnori.probePointFile(filePath, loadOptions);
+        if (shouldIngest(probe)) {
+          // H-27b3: larger than the RAM budget: stream it into a mapped .cnori in the engine cache.
+          const mb = (b: number): string => (b / 1024 ** 2).toFixed(0);
+          jobs.updateJob(jid, { stage: 'Streaming into .cnori (larger than the RAM budget)...' });
+          scene.log(
+            'info',
+            `${fname}: about ${mb(probe.estimatedBytes)} MB in RAM, over the ${mb(probe.ramBudgetBytes)} MB budget; streaming it into a mapped .cnori`
+          );
+          const res = await jobApi(jid).ingestCloudToCache(filePath, loadOptions);
+          const preparedScans = await Promise.all(
+            res.scans.map(async (sc) => ({
+              sc,
+              labels: sc.cloud.hasLabels ? await window.cnori.getCloudLabels(sc.cloud.id) : [],
+            }))
+          );
+          if (preparedScans.length > 1) {
+            runInUndoGroup(`Open ${fname} (${preparedScans.length} scans)`, () => {
+              const groupId = scene.createGroup(fname, []);
+              for (const { sc, labels } of preparedScans) {
+                const eid = scene.addPointCloudEntity({
+                  name: sc.cloud.name,
+                  cloudId: sc.cloud.id,
+                  octreeMeta: sc.meta,
+                  cloudSummary: sc.cloud,
+                  labels,
+                  parentId: groupId,
+                  recordUndo: true,
+                });
+                newlyAddedIds.push(eid);
+              }
+              scene.selectEntity(groupId, false);
+            });
+          } else {
+            for (const { sc, labels } of preparedScans) {
+              const eid = scene.addPointCloudEntity({
+                name: sc.cloud.name,
+                cloudId: sc.cloud.id,
+                octreeMeta: sc.meta,
+                cloudSummary: sc.cloud,
+                labels,
+                recordUndo: true,
+              });
+              newlyAddedIds.push(eid);
+            }
+          }
+          for (const { sc } of preparedScans) {
+            scene.log(
+              sc.ingest.overBudget ? 'warn' : 'ok',
+              `Streamed ${sc.cloud.name}: ${sc.cloud.pointCount.toLocaleString()} pts in ${sc.ingest.buckets} bucket(s)` +
+                (sc.ingest.overBudget ? ' (one octree cell alone exceeded the RAM budget)' : '')
+            );
+          }
+          jobs.finishJob(jid, res.elapsedMs);
+          continue;
+        }
+        const loaded = await jobApi(jid, 0, 0.7).loadCloud(filePath, loadOptions);
+        jobs.updateJob(jid, { stage: 'Building Morton Octree...' });
+        const builtScans: Array<{
+          c: (typeof loaded.clouds)[number];
+          oct: Awaited<ReturnType<ReturnType<typeof jobApi>['buildOctree']>>;
+          labels: Awaited<ReturnType<typeof window.cnori.getCloudLabels>>;
+        }> = [];
+        for (const c of loaded.clouds) {
+          const [oct, labels] = await Promise.all([
+            jobApi(jid, 0.7, 1).buildOctree(c.id),
+            c.hasLabels ? window.cnori.getCloudLabels(c.id) : Promise.resolve([]),
+          ]);
+          builtScans.push({ c, oct, labels });
+        }
+        if (builtScans.length > 1) {
+          runInUndoGroup(`Open ${fname} (${builtScans.length} scans)`, () => {
+            const groupId = scene.createGroup(fname, []);
+            for (const { c, oct, labels } of builtScans) {
+              const eid = scene.addPointCloudEntity({
+                name: c.name,
+                cloudId: c.id,
+                octreeMeta: oct.meta,
+                cloudSummary: c,
+                labels,
+                parentId: groupId,
+                recordUndo: true,
+              });
+              newlyAddedIds.push(eid);
+            }
+            scene.selectEntity(groupId, false);
+          });
+        } else {
+          for (const { c, oct, labels } of builtScans) {
+            const eid = scene.addPointCloudEntity({
+              name: c.name,
+              cloudId: c.id,
+              octreeMeta: oct.meta,
+              cloudSummary: c,
+              labels,
+              recordUndo: true,
+            });
+            newlyAddedIds.push(eid);
+          }
+        }
+        for (const { c, oct, labels } of builtScans) {
+          scene.log(
+            'ok',
+            `Loaded ${c.name}: ${c.pointCount.toLocaleString()} pts (I/O ${loaded.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms${c.hasLabels ? `, ${labels.length} labeled targets` : ''})`
+          );
+        }
+        jobs.finishJob(jid);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      jobs.failJob(jid, msg);
+      scene.log('error', `Failed to open ${fname}: ${msg}`);
+    }
+  }
+
+  if (newlyAddedIds.length > 0) {
+    // Allow store->engine sync on next microtask, then frame newly loaded clouds
+    setTimeout(() => {
+      activeEngine?.fitToEntities(newlyAddedIds);
+    }, 30);
+  }
+}
+
+export async function openRecentFileAction(filePath: string): Promise<void> {
+  const store = useSceneStore.getState();
+  try {
+    const trusted = await window.cnori.openRecentFile(filePath);
+    if (!trusted) {
+      store.log('warn', `Recent file is no longer available: ${filePath}`);
+      return;
+    }
+    await openFilesAction([trusted]);
+  } catch (err) {
+    store.log('error', `Failed to open recent file: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export async function generateSyntheticAction(pointCount: number): Promise<void> {
+  const scene = useSceneStore.getState();
+  const jobs = useJobStore.getState();
+  const label = `${(pointCount / 1e6).toFixed(pointCount >= 1e6 ? 0 : 1)}M Synthetic Scene`;
+  const jid = jobs.startJob(label, 'Generating points (C++20)...');
+
+  try {
+    const syn = await jobApi(jid, 0, 0.7).generateSyntheticCloud({
+      pointCount,
+      includeRgb: true,
+      includeIntensity: true,
+    });
+    jobs.updateJob(jid, { stage: 'Building Morton Octree...' });
+    const oct = await jobApi(jid, 0.7, 1).buildOctree(syn.cloud.id);
+    const eid = scene.addPointCloudEntity({
+      name: syn.cloud.name,
+      cloudId: syn.cloud.id,
+      octreeMeta: oct.meta,
+      cloudSummary: syn.cloud,
+      recordUndo: true,
+    });
+    jobs.finishJob(jid, syn.elapsedMs + oct.elapsedMs);
+    scene.log(
+      'ok',
+      `Generated ${syn.cloud.pointCount.toLocaleString()} pts in ${syn.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms (${oct.meta.nodeCount} nodes)`
+    );
+    setTimeout(() => {
+      activeEngine?.fitToEntities([eid]);
+    }, 30);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Synthetic generation failed: ${msg}`);
+  }
+}
+
+/**
+ * 11.0a: the main Save (toolbar, File menu, Ctrl+S). A point cloud is written in an industry format
+ * (LAS/LAZ, E57, PLY, XYZ, PCD; the dialog starts on the format it came from); a mesh goes to the
+ * mesh exporter. The fast-reopen cache is a separate, optional command.
+ */
+export async function saveSelectedAction(entityId?: string): Promise<void> {
+  const scene = useSceneStore.getState();
+  // 11.0 review round 2 F-01: the DB Tree menu names the entity it was opened on.
+  const ids = entityId ? [entityId] : scene.selectedIds;
+  const sel = ids.map((id) => scene.entities[id]).find((e) => e && (e.kind === 'pointcloud' || e.kind === 'mesh'));
+  if (!sel) {
+    scene.log('warn', 'Select a point cloud or mesh in the DB Tree first, then Save.');
+    return;
+  }
+  if (sel.kind === 'mesh') {
+    await exportSelectedMeshAction(sel.id);
+    return;
+  }
+  if (sel.cloudId == null) {
+    scene.log('warn', `${sel.name} is still loading; save it once it is ready.`);
+    return;
+  }
+  const ext = defaultCloudExportExt(sel.cloudSummary?.sourcePath ?? '');
+  const outPath = await window.cnori.saveGisDialog(cloudSaveFileName(sel.name, ext), 'cloud');
+  if (!outPath) return;
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Save ${sel.name}`, `Writing ${outPath.split(/[\\/]/).pop()}...`);
+  try {
+    // 11.0 review F-02: through jobApi, so the native writer gets the job's cancel token and progress.
+    const res = await jobApi(jid).saveCloudFile(sel.cloudId, outPath, true);
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log('ok', `Saved ${sel.name} to ${outPath} (${res.elapsedMs.toFixed(0)} ms).`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Saving ${sel.name} failed: ${msg}`);
+  }
+}
+
+export async function saveSelectedCnoriAction(entityId?: string): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = (entityId ? [entityId] : scene.selectedIds)
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.octreeMeta);
+  if (!sel || !sel.octreeMeta) {
+    scene.log('warn', 'Select a point cloud first to save a .cnori cache.');
+    return;
+  }
+
+  const outPath = await window.cnori.saveCnoriDialog(sel.name);
+  if (!outPath) return;
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Save ${sel.name}.cnori`, 'Writing binary cache...');
+  try {
+    const res = await jobApi(jid).saveCnoriCache(sel.octreeMeta.octreeId, outPath, sel.cloudId ?? undefined);
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Saved ${sel.name}.cnori (${(res.fileBytes / (1024 * 1024)).toFixed(1)} MB, every attribute) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Save .cnori failed: ${msg}`);
+  }
+}
+
+export async function cloneSelectedCloudAction(): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.cloudId !== null);
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to clone.');
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Clone ${sel.name}`, 'Cloning SoA buffers...');
+  try {
+    const cloned = await jobApi(jid, 0, 0.7).cloneCloud(sel.cloudId, `${sel.name} (Clone)`);
+    const oct = await jobApi(jid, 0.7, 1).buildOctree(cloned.id);
+    scene.addPointCloudEntity({
+      name: cloned.name,
+      cloudId: cloned.id,
+      octreeMeta: oct.meta,
+      cloudSummary: cloned,
+      transform: sel.transform,
+      parentId: sel.parentId,
+      recordUndo: true,
+    });
+    jobs.finishJob(jid);
+    scene.log('ok', `Cloned ${sel.name} -> ${cloned.name}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Clone failed: ${msg}`);
+  }
+}
+
+export async function mergeSelectedCloudsAction(): Promise<void> {
+  const scene = useSceneStore.getState();
+  const clouds = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .filter((e) => e?.kind === 'pointcloud' && e.cloudId !== null);
+  if (clouds.length < 2) {
+    scene.log('warn', 'Ctrl+Click to select at least 2 point clouds to merge.');
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Merge ${clouds.length} clouds`, 'Reconciling Global Shifts & merging...');
+  try {
+    const ids = clouds.map((c) => c.cloudId!);
+    const merged = await jobApi(jid, 0, 0.7).mergeClouds(ids, `Merged (${clouds.length} clouds)`);
+    jobs.updateJob(jid, { stage: 'Building Morton Octree...' });
+    const oct = await jobApi(jid, 0.7, 1).buildOctree(merged.id);
+    scene.addPointCloudEntity({
+      name: merged.name,
+      cloudId: merged.id,
+      octreeMeta: oct.meta,
+      cloudSummary: merged,
+      recordUndo: true,
+    });
+    jobs.finishJob(jid);
+    scene.log(
+      'ok',
+      `Merged ${clouds.length} clouds -> ${merged.pointCount.toLocaleString()} pts (${oct.meta.nodeCount} nodes)`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Merge failed: ${msg}`);
+  }
+}
+
+export async function filterEntityByScalarAction(
+  entityId: string,
+  fieldName: string,
+  minVal: number,
+  maxVal: number,
+  splitOutside: boolean
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const ent = scene.entities[entityId];
+  if (!ent || ent.cloudId === null) {
+    scene.log('warn', 'Selected cloud must have native SoA data loaded to filter/split.');
+    return;
+  }
+  // 10.12 P1-2: operators never run on a hidden cloud (same rule as resolveActiveCloudTarget).
+  if (!isEntityEffectivelyVisible(scene.entities, entityId)) {
+    scene.log('warn', `"${ent.name}" is hidden. Show it in the DB Tree before running operators.`);
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(
+    `${splitOutside ? 'Split' : 'Extract'} ${ent.name} [${minVal.toFixed(3)}, ${maxVal.toFixed(3)}]`,
+    'Filtering points (C++20 parallel)...'
+  );
+  try {
+    const res = await jobApi(jid, 0, 0.7).filterCloudByScalar(
+      ent.cloudId,
+      fieldName,
+      minVal,
+      maxVal,
+      splitOutside
+    );
+    jobs.updateJob(jid, { stage: 'Indexing filtered clouds...' });
+    const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+    for (const c of res.clouds) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+      built.push({ c, oct: oct.meta });
+    }
+    runInUndoGroup('Filter by scalar', () => {
+      const s = useSceneStore.getState();
+      for (const { c, oct } of built) {
+        s.addPointCloudEntity({
+          name: c.name,
+          cloudId: c.id,
+          octreeMeta: oct,
+          cloudSummary: c,
+          transform: ent.transform,
+          parentId: ent.parentId,
+          recordUndo: true,
+        });
+      }
+      // Hide source cloud automatically (just like CloudCompare!) — fully undoable via Ctrl+Z
+      if (s.entities[ent.id]?.visible) s.toggleVisibility(ent.id);
+    });
+
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `${splitOutside ? 'Split' : 'Extracted'} ${ent.name} on ${fieldName} -> ${res.clouds
+        .map((c) => `${c.name} (${c.pointCount.toLocaleString()} pts)`)
+        .join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Scalar filter failed: ${msg}`);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Phase 4 Interactive Tool Actions: Pick, Elevation Profile, Clip, Repeat-Slice,
+// SIMD Segmentation (Polygon/Lasso/Rect/Brush), and High-Res Snapshot Export
+// -----------------------------------------------------------------------------
+
+export interface PickPointOptions {
+  /**
+   * 10.12 P2-8: store the hit as the Pick tool's result (`lastPickHit`, shown in the Pick panel and
+   * marked in the viewport). Default true; the double-click pivot and the brush pass false so they
+   * no longer overwrite what the user picked.
+   */
+  recordPick?: boolean;
+  /** Skip the "no point within pick cone" console line (continuous brush moves). */
+  quiet?: boolean;
+}
+
+export async function pickPointAtCssPixelAction(
+  cssX: number,
+  cssY: number,
+  options: PickPointOptions = {}
+): Promise<{
+  worldXyz: Vec3;
+  globalXyz: Vec3;
+  localXyz: Vec3;
+  entityId: string;
+  entityName: string;
+  rgb: [number, number, number];
+  hasRgb: boolean;
+  scalar: number;
+} | null> {
+  const engine = activeEngine;
+  if (!engine) return null;
+
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+  const { width, height } = engine.getCanvasCssSize();
+  const ray = screenToWorldRay(engine.camera, cssX, cssY, width, height, 10);
+
+  // GPU depth-buffer assist (WebGPU) disambiguates foreground surfaces cleanly
+  const hintDepthT = await engine.sampleDepthHintT(cssX, cssY);
+  const clipBoxParam = tool.clipBoxEnabled ? computeClipBoxParams(tool.clipBox) : undefined;
+
+  const visibleClouds = Object.values(scene.entities).filter(
+    (e) => e.kind === 'pointcloud' && e.octreeMeta && isEntityEffectivelyVisible(scene.entities, e.id)
+  );
+  if (visibleClouds.length === 0) return null;
+
+  let bestHit: (Awaited<ReturnType<typeof window.cnori.pickPointOctree>> & {
+    entityId: string;
+    entityName: string;
+  }) | null = null;
+
+  for (const ent of visibleClouds) {
+    const res = await window.cnori.pickPointOctree(ent.octreeMeta!.octreeId, ent.cloudId, {
+      rayOrigin: ray.origin,
+      rayDir: ray.dir,
+      coneTanHalfAngle: ray.coneTanHalfAngle,
+      orthoRadius: ray.orthoRadius,
+      minT: 0,
+      maxT: 1e30,
+      hintDepthT: hintDepthT ?? undefined,
+      // BL-074: the ray is in the scene frame; global = world + the scene origin.
+      modelMatrix: displayTransformOf(ent, scene.sceneOrigin),
+      worldOrigin: scene.sceneOrigin ?? undefined,
+      clipBox: clipBoxParam,
+    });
+    if (res.hit) {
+      if (!bestHit || res.rayT < bestHit.rayT) {
+        bestHit = { ...res, entityId: ent.id, entityName: ent.name };
+      }
+    }
+  }
+
+  if (!bestHit) {
+    if (!options.quiet) scene.log('info', 'Ray pick: no point within pick cone.');
+    return null;
+  }
+
+  if (options.recordPick !== false) tool.setLastPickHit(bestHit);
+  return {
+    worldXyz: bestHit.worldXyz,
+    globalXyz: bestHit.globalXyz,
+    localXyz: bestHit.localXyz,
+    entityId: bestHit.entityId,
+    entityName: bestHit.entityName,
+    rgb: bestHit.rgb,
+    hasRgb: bestHit.hasRgb,
+    scalar: bestHit.scalar,
+  };
+}
+
+export async function computeElevationProfileAction(): Promise<void> {
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+  if (tool.measurePoints.length < 2) {
+    scene.log('warn', 'Pick at least 2 polyline points to sample an elevation profile.');
+    return;
+  }
+  const targetEnt =
+    scene.entities[tool.measurePoints[0].entityId] ??
+    Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.octreeMeta);
+  if (!targetEnt || !targetEnt.octreeMeta) return;
+
+  const polyWorld = tool.measurePoints.map((p) => p.worldXyz);
+  if (tool.polylineClosed && polyWorld.length >= 3) {
+    polyWorld.push(polyWorld[0]);
+  }
+  try {
+    const prof = await window.cnori.sampleElevationProfile(
+      targetEnt.octreeMeta.octreeId,
+      polyWorld,
+      tool.corridorWidth,
+      128,
+      displayTransformOf(targetEnt, scene.sceneOrigin),
+      scene.sceneOrigin ?? undefined
+    );
+    tool.setElevationProfile(prof);
+    scene.log(
+      'ok',
+      `Sampled 2D Elevation Profile: ${prof.totalSamples.toLocaleString()} pts along ${prof.totalLength.toFixed(2)} m in ${prof.elapsedMs.toFixed(2)} ms`
+    );
+  } catch (err) {
+    scene.log('error', `Elevation profile failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export async function exportElevationProfileAction(format: 'csv' | 'svg'): Promise<void> {
+  const scene = useSceneStore.getState();
+  const prof = useToolStore.getState().elevationProfile;
+  if (!prof || !prof.ok) {
+    scene.log('warn', 'Compute an elevation profile first before exporting.');
+    return;
+  }
+  const content =
+    format === 'csv' ? generateElevationProfileCsv(prof) : generateElevationProfileSvg(prof);
+  const saved = await window.cnori.saveTextFile('elevation_profile', format, content);
+  if (saved) {
+    scene.log('ok', `Exported 2D Elevation Profile (${format.toUpperCase()}) -> ${saved}`);
+  }
+}
+
+export async function exportAnnotationsCsvAction(): Promise<void> {
+  const scene = useSceneStore.getState();
+  const anns = useToolStore.getState().annotations;
+  if (anns.length === 0) {
+    scene.log('warn', 'No 3D annotations/picked points to export.');
+    return;
+  }
+  const csv = generateAnnotationsCsv(
+    anns.map((a) => ({
+      label: a.label,
+      localXyz: a.localXyz,
+      globalXyz: a.globalXyz,
+      scalar: a.scalar,
+    }))
+  );
+  const saved = await window.cnori.saveTextFile('picked_points', 'csv', csv);
+  if (saved) {
+    scene.log('ok', `Exported ${anns.length} picked point(s) -> ${saved}`);
+  }
+}
+
+export function fitClipBoxToSelectionAction(): void {
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+
+  const selClouds = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .filter((e) => e?.kind === 'pointcloud' && e.octreeMeta);
+  const candidates =
+    selClouds.length > 0
+      ? selClouds
+      : Object.values(scene.entities).filter(
+          (e) => e.kind === 'pointcloud' && e.octreeMeta && isEntityEffectivelyVisible(scene.entities, e.id)
+        );
+  if (candidates.length === 0) {
+    scene.log('warn', 'Load a point cloud first to fit the 3D clipping box.');
+    return;
+  }
+
+  const union: Aabb3 = {
+    minX: Infinity, minY: Infinity, minZ: Infinity,
+    maxX: -Infinity, maxY: -Infinity, maxZ: -Infinity,
+    valid: false,
+  };
+  for (const ent of candidates) {
+    const b = ent.octreeMeta!.localBounds;
+    if (!b.valid) continue;
+    const m = displayTransformOf(ent, scene.sceneOrigin);
+    for (const x of [b.minX, b.maxX]) {
+      for (const y of [b.minY, b.maxY]) {
+        for (const z of [b.minZ, b.maxZ]) {
+          const wx = m[0] * x + m[1] * y + m[2] * z + m[3];
+          const wy = m[4] * x + m[5] * y + m[6] * z + m[7];
+          const wz = m[8] * x + m[9] * y + m[10] * z + m[11];
+          if (wx < union.minX) union.minX = wx;
+          if (wy < union.minY) union.minY = wy;
+          if (wz < union.minZ) union.minZ = wz;
+          if (wx > union.maxX) union.maxX = wx;
+          if (wy > union.maxY) union.maxY = wy;
+          if (wz > union.maxZ) union.maxZ = wz;
+          union.valid = true;
+        }
+      }
+    }
+  }
+  if (!union.valid) return;
+  const box = createBoxFromBounds(union);
+  // Start slightly inset so user immediately sees clipping box handles nicely
+  tool.updateClipBox(box);
+  tool.setClipBoxEnabled(true);
+  scene.log('info', 'Fitted 3D Clipping Box to selection bounds.');
+}
+
+export async function extractClipBoxAction(splitOutside: boolean): Promise<void> {
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+  const sel = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.cloudId !== null) ??
+    Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
+
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to extract clipping box slice.');
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(
+    `${splitOutside ? 'Split' : 'Clip'} ${sel.name}`,
+    'Clipping points (AVX2+FMA3)...'
+  );
+  try {
+    const clipParams = computeClipBoxParams(tool.clipBox);
+    const res = await jobApi(jid, 0, 0.7).clipCloudByBox(
+      sel.cloudId,
+      clipParams,
+      displayTransformOf(sel, scene.sceneOrigin),
+      splitOutside
+    );
+    jobs.updateJob(jid, { stage: 'Indexing clipped cloud(s)...' });
+    const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+    for (const c of res.clouds) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+      built.push({ c, oct: oct.meta });
+    }
+    runInUndoGroup('Clip box', () => {
+      const s = useSceneStore.getState();
+      for (const { c, oct } of built) {
+        s.addPointCloudEntity({
+          name: c.name,
+          cloudId: c.id,
+          octreeMeta: oct,
+          cloudSummary: c,
+          transform: sel.transform,
+          parentId: sel.parentId,
+          recordUndo: true,
+        });
+      }
+      if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+    });
+    tool.setClipBoxEnabled(false);
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Clip Box extracted ${res.clouds.map((c) => `${c.name} (${c.pointCount.toLocaleString()} pts)`).join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Clip Box extraction failed: ${msg}`);
+  }
+}
+
+export async function repeatSliceAction(): Promise<void> {
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+  const sel = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.cloudId !== null) ??
+    Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
+
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud for Repeat-Slice extraction.');
+    return;
+  }
+
+  const cfg = tool.repeatSlice;
+  const axis: Vec3 =
+    cfg.axisPreset === 'x' ? [1, 0, 0] : cfg.axisPreset === 'y' ? [0, 1, 0] : cfg.axisPreset === 'z' ? [0, 0, 1] : cfg.customAxis;
+  const halfExtentAlong =
+    cfg.axisPreset === 'x'
+      ? tool.clipBox.halfExtents[0]
+      : cfg.axisPreset === 'y'
+        ? tool.clipBox.halfExtents[1]
+        : tool.clipBox.halfExtents[2];
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Repeat-Slice ${sel.name}`, 'Extracting cross-sections...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).repeatSliceCloud(
+      sel.cloudId,
+      {
+        origin: tool.clipBox.center,
+        axis,
+        startOffset: -halfExtentAlong,
+        endOffset: halfExtentAlong,
+        step: cfg.step,
+        thickness: cfg.thickness,
+        extractContours: cfg.extractContours,
+        clipBox: tool.clipBoxEnabled ? computeClipBoxParams(tool.clipBox) : undefined,
+      },
+      displayTransformOf(sel, scene.sceneOrigin)
+    );
+
+    const createdIds: string[] = [];
+    for (const c of res.clouds) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+      const eid = scene.addPointCloudEntity({
+        name: c.name,
+        cloudId: c.id,
+        octreeMeta: oct.meta,
+        cloudSummary: c,
+        transform: sel.transform,
+        recordUndo: false,
+      });
+      createdIds.push(eid);
+    }
+    if (createdIds.length > 0) {
+      scene.createGroup(`${sel.name} Slices (${createdIds.length})`, createdIds);
+    }
+    tool.setSliceContours(res.contours);
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Repeat-Slice created ${res.clouds.length} cross-section cloud(s) & ${res.contours.length} contour(s) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Repeat-Slice failed: ${msg}`);
+  }
+}
+
+export async function executeSegmentationAction(mode: SegmentModeStr): Promise<void> {
+  const engine = activeEngine;
+  const scene = useSceneStore.getState();
+  const tool = useToolStore.getState();
+  if (!engine) return;
+
+  const sel = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.cloudId !== null) ??
+    Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
+
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to segment.');
+    return;
+  }
+
+  const isBrush = tool.activeTool === 'segment-brush';
+  if (!isBrush && tool.segPolyNdc.length < 3) {
+    scene.log('warn', 'Draw a polygon, rectangle, or lasso (at least 3 vertices) first.');
+    return;
+  }
+  if (isBrush && tool.brushStrokes.length === 0) {
+    scene.log('warn', 'Paint at least one 3D sphere brush stroke on the cloud first.');
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(
+    `Segment (${mode.toUpperCase()}) ${sel.name}`,
+    'Running AVX2+FMA3 segmentation...'
+  );
+  try {
+    const clipBox = tool.clipBoxEnabled ? computeClipBoxParams(tool.clipBox) : undefined;
+    let res;
+    if (isBrush) {
+      res = await jobApi(jid, 0, 0.7).segmentCloudBrush(sel.cloudId, {
+        strokes: tool.brushStrokes,
+        modelMatrix: displayTransformOf(sel, scene.sceneOrigin),
+        mode,
+        clipBox,
+      });
+    } else {
+      const { width, height } = engine.getCanvasCssSize();
+      const depthZ01 = engine.isDepthZeroToOne();
+      const vp = Array.from(engine.camera.getViewProjectionMatrix(width / height, depthZ01));
+      res = await jobApi(jid, 0, 0.7).segmentCloudPolygon(sel.cloudId, {
+        vpColMajor: vp,
+        modelMatrix: displayTransformOf(sel, scene.sceneOrigin),
+        polyNdcX: tool.segPolyNdc.map((p) => p.x),
+        polyNdcY: tool.segPolyNdc.map((p) => p.y),
+        depthZeroToOne: depthZ01,
+        mode,
+        clipBox,
+      });
+    }
+
+    jobs.updateJob(jid, { stage: 'Building segmented octree(s)...' });
+    const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+    for (const c of res.clouds) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+      built.push({ c, oct: oct.meta });
+    }
+    runInUndoGroup('Segment', () => {
+      const s = useSceneStore.getState();
+      for (const { c, oct } of built) {
+        s.addPointCloudEntity({
+          name: c.name,
+          cloudId: c.id,
+          octreeMeta: oct,
+          cloudSummary: c,
+          transform: sel.transform,
+          parentId: sel.parentId,
+          recordUndo: true,
+        });
+      }
+      if (s.entities[sel.id]?.visible && built.length > 0) {
+        s.toggleVisibility(sel.id);
+      }
+    });
+    tool.clearSegSelection();
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `SIMD Segmentation (${mode.toUpperCase()}): ${res.selectedCount.toLocaleString()} / ${res.totalCount.toLocaleString()} pts selected (${(res.bitmaskBytes / 1024).toFixed(1)} KB undo mask) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Segmentation failed: ${msg}`);
+  }
+}
+
+export async function captureAndSaveScreenshotAction(): Promise<void> {
+  const engine = activeEngine;
+  const scene = useSceneStore.getState();
+  const cfg = useToolStore.getState().screenshotConfig;
+  if (!engine) return;
+
+  const selectedCloud = scene.selectedIds
+    .map((id) => scene.entities[id])
+    .find((e) => e?.kind === 'pointcloud' && e.octreeMeta);
+
+  const colorBarMeta =
+    selectedCloud && selectedCloud.octreeMeta
+      ? {
+          ramp: selectedCloud.display.colorRamp,
+          minVal:
+            selectedCloud.display.colorMode === 'elevation'
+              ? selectedCloud.octreeMeta.localBounds.minZ
+              : selectedCloud.display.scalarDisplayMin,
+          maxVal:
+            selectedCloud.display.colorMode === 'elevation'
+              ? selectedCloud.octreeMeta.localBounds.maxZ
+              : selectedCloud.display.scalarDisplayMax,
+          title: selectedCloud.display.colorMode === 'elevation' ? 'Z (m)' : 'Scalar',
+        }
+      : null;
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Render ${cfg.scale}x PNG Snapshot`, 'Rasterizing high-res frame...');
+  try {
+    const snap = await engine.captureHighResSnapshot({
+      scale: cfg.scale,
+      transparentBg: cfg.transparentBg,
+      showScaleBar: cfg.showScaleBar,
+      showTriad: cfg.showTriad,
+      showColorBar: cfg.showColorBar,
+      colorBarMeta,
+    });
+    const savedPath = await window.cnori.savePngFile(
+      `comparanori_${snap.width}x${snap.height}.png`,
+      snap.pngBytes
+    );
+    jobs.finishJob(jid);
+    if (savedPath) {
+      scene.log(
+        'ok',
+        `Saved ${snap.width}x${snap.height} (${cfg.scale}x${cfg.transparentBg ? ', transparent' : ''}) render -> ${savedPath}`
+      );
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `High-res render export failed: ${msg}`);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Phase 5 Processing Actions: Subsampling, Filtering, Normals, Geometric Features,
+// Connected Components, Smooth Surface Region Growing, SF Calculator & Cloud DNA
+// -----------------------------------------------------------------------------
+
+function getActiveInMemoryCloud() {
+  const scene = useSceneStore.getState();
+  const target = resolveActiveCloudTarget(scene.entities, scene.selectedIds);
+  if (!target.canRun || !target.entity || target.entity.cloudId === null) {
+    if (target.status === 'hidden' || target.status === 'verifying') {
+      scene.log('warn', target.reason ?? 'Selected point cloud is unavailable.');
+    }
+    return null;
+  }
+  return target.entity;
+}
+
+export async function analyzeCloudDnaAction(): Promise<CloudDnaReport | null> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to compute Cloud DNA.');
+    return null;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Cloud DNA: ${sel.name}`, 'Profiling spacing, roughness & bimodality...');
+  try {
+    const dna = await jobApi(jid).computeCloudDna(sel.cloudId);
+    jobs.finishJob(jid, dna.elapsedMs);
+    scene.log(
+      'ok',
+      `Cloud DNA (${sel.name}): p50=${(dna.spacingP50 * 1000).toFixed(1)}mm, density=${dna.surfaceDensity.toFixed(0)} pts/m², rough=${(dna.medianRoughness * 1000).toFixed(1)}mm (${dna.elapsedMs.toFixed(1)} ms)`
+    );
+    return dna;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Cloud DNA failed: ${msg}`);
+    return null;
+  }
+}
+
+export async function subsampleSelectedAction(params: SubsampleParams): Promise<void> {
+  const scene = useSceneStore.getState();
+  const target = resolveActiveCloudTarget(scene.entities, scene.selectedIds, {
+    allowOctreeOnly: params.mode === 'octree',
+  });
+  if (!target.canRun || !target.entity) {
+    scene.log('warn', target.reason ?? 'Select a visible point cloud to subsample.');
+    return;
+  }
+  const sel = target.entity;
+  if (params.mode === 'octree' && !sel.octreeMeta) {
+    scene.log('warn', 'Selected cloud has no octree loaded.');
+    return;
+  }
+  if (params.mode !== 'octree' && sel.cloudId === null) {
+    scene.log('warn', 'Selected cloud must have native SoA data loaded for Random/Spatial subsampling.');
+    return;
+  }
+
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Subsample (${params.mode}) ${sel.name}`, 'Subsampling points (C++20)...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).subsampleCloud(sel.cloudId, {
+      ...params,
+      octreeId: sel.octreeMeta?.octreeId,
+    });
+    const oct = await jobApi(jid, 0.7, 1).buildOctree(res.cloud.id);
+    runInUndoGroup('Subsample', () => {
+      const s = useSceneStore.getState();
+      s.addPointCloudEntity({
+        name: res.cloud.name,
+        cloudId: res.cloud.id,
+        octreeMeta: oct.meta,
+        cloudSummary: res.cloud,
+        transform: sel.transform,
+        parentId: sel.parentId,
+        recordUndo: true,
+      });
+      if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+    });
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Subsampled (${params.mode}) ${sel.name} -> ${res.cloud.pointCount.toLocaleString()} pts in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Subsampling failed: ${msg}`);
+  }
+}
+
+export async function filterOutliersSelectedAction(params: OutlierFilterParams): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to filter.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Filter (${params.method.toUpperCase()}) ${sel.name}`, 'Running KD-Tree filter...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).filterOutliers(sel.cloudId, params);
+    jobs.updateJob(jid, { stage: 'Indexing cleaned cloud...' });
+    const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+    for (const c of res.clouds) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+      built.push({ c, oct: oct.meta });
+    }
+    runInUndoGroup('Outlier filter', () => {
+      const s = useSceneStore.getState();
+      for (const { c, oct } of built) {
+        s.addPointCloudEntity({
+          name: c.name,
+          cloudId: c.id,
+          octreeMeta: oct,
+          cloudSummary: c,
+          transform: sel.transform,
+          parentId: sel.parentId,
+          recordUndo: true,
+        });
+      }
+      if (s.entities[sel.id]?.visible && built.length > 0) s.toggleVisibility(sel.id);
+    });
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `${params.method.toUpperCase()} removed ${res.removedCount.toLocaleString()} outlier(s) (thresh=${res.thresholdUsed.toFixed(4)}) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Outlier filter failed: ${msg}`);
+  }
+}
+
+export async function estimateNormalsSelectedAction(params: NormalEstimationParams): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to compute normals.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Normals (${params.model}) ${sel.name}`, 'AVX2 3x3 eigensolver + orient...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).estimateNormals(sel.cloudId, params);
+    const oct = params.convertToDipHsv ? (await jobApi(jid, 0.7, 1).buildOctree(sel.cloudId)).meta : undefined;
+    commitCloudEdit(sel.id, `Normals (${params.model}) ${sel.name}`, { cloudSummary: res.cloud, octreeMeta: oct });
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Estimated & oriented ${res.orientedCount.toLocaleString()} normals (${params.model}/${params.orient ?? 'mst'}${params.convertToDipHsv ? ' + Dip/HSV' : ''}) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Normal estimation failed: ${msg}`);
+  }
+}
+
+export async function computeGeomFeaturesSelectedAction(
+  radius: number,
+  featureMask: number
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to compute geometric features.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Geometric Features (r=${radius}m)`, 'Computing KD-Tree + AVX2 eigen-features...');
+  try {
+    const res = await jobApi(jid).computeGeometricFeatures(sel.cloudId, radius, featureMask);
+    commitCloudEdit(sel.id, `Geometric features (r=${radius} m) ${sel.name}`, { cloudSummary: res.cloud });
+    jobs.finishJob(jid, res.elapsedMs);
+    // 11.0 review U-01: show the first new feature, as CloudCompare does.
+    if (res.createdFields[0]) await showScalarFieldAction(sel.id, res.createdFields[0]);
+    scene.log(
+      'ok',
+      `Computed ${res.createdFields.length} geometric feature(s) [${res.createdFields.slice(0, 4).join(', ')}${res.createdFields.length > 4 ? '...' : ''}] in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Geometric features failed: ${msg}`);
+  }
+}
+
+export async function extractComponentsSelectedAction(
+  params: ConnectedComponentsParams
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud for Connected Components.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Connected Components (${sel.name})`, 'Running 3D voxel Union-Find...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).extractConnectedComponents(sel.cloudId, params);
+    if (params.splitClouds && res.splitClouds.length > 0) {
+      const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+      for (const c of res.splitClouds) {
+        const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+        built.push({ c, oct: oct.meta });
+      }
+      runInUndoGroup('Connected components', () => {
+        const s = useSceneStore.getState();
+        const ids: string[] = [];
+        for (const { c, oct } of built) {
+          ids.push(
+            s.addPointCloudEntity({
+              name: c.name,
+              cloudId: c.id,
+              octreeMeta: oct,
+              cloudSummary: c,
+              transform: sel.transform,
+              recordUndo: false,
+            })
+          );
+        }
+        s.createGroup(`${sel.name} Components (${ids.length})`, ids);
+        if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+      });
+    } else if (res.labeledCloud) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(res.labeledCloud.id);
+      runInUndoGroup('Connected components', () => {
+        const s = useSceneStore.getState();
+        s.addPointCloudEntity({
+          name: res.labeledCloud!.name,
+          cloudId: res.labeledCloud!.id,
+          octreeMeta: oct.meta,
+          cloudSummary: res.labeledCloud!,
+          transform: sel.transform,
+          parentId: sel.parentId,
+          recordUndo: true,
+        });
+        if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+      });
+    }
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Connected Components found ${res.regionCount} component(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Connected Components failed: ${msg}`);
+  }
+}
+
+export async function regionGrowSelectedAction(params: RegionGrowParams): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud for Smooth Surface Region Growing.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Region Grow Surfaces (${sel.name})`, 'Growing smooth planar/curved surfaces...');
+  try {
+    const res = await jobApi(jid, 0, 0.7).regionGrowSmoothSurfaces(sel.cloudId, params);
+    if (params.splitClouds && res.splitClouds.length > 0) {
+      const built: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
+      for (const c of res.splitClouds) {
+        const oct = await jobApi(jid, 0.7, 1).buildOctree(c.id);
+        built.push({ c, oct: oct.meta });
+      }
+      runInUndoGroup('Region growing', () => {
+        const s = useSceneStore.getState();
+        const ids: string[] = [];
+        for (const { c, oct } of built) {
+          ids.push(
+            s.addPointCloudEntity({
+              name: c.name,
+              cloudId: c.id,
+              octreeMeta: oct,
+              cloudSummary: c,
+              transform: sel.transform,
+              recordUndo: false,
+            })
+          );
+        }
+        s.createGroup(`${sel.name} Smooth Surfaces (${ids.length})`, ids);
+        if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+      });
+    } else if (res.labeledCloud) {
+      const oct = await jobApi(jid, 0.7, 1).buildOctree(res.labeledCloud.id);
+      runInUndoGroup('Region growing', () => {
+        const s = useSceneStore.getState();
+        s.addPointCloudEntity({
+          name: res.labeledCloud!.name,
+          cloudId: res.labeledCloud!.id,
+          octreeMeta: oct.meta,
+          cloudSummary: res.labeledCloud!,
+          transform: sel.transform,
+          parentId: sel.parentId,
+          recordUndo: true,
+        });
+        if (s.entities[sel.id]?.visible) s.toggleVisibility(sel.id);
+      });
+    }
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log(
+      'ok',
+      `Smooth Region Grow extracted ${res.regionCount} surface(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Region growing failed: ${msg}`);
+  }
+}
+
+export async function evalSfCalcSelectedAction(
+  expression: string,
+  outputFieldName: string
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const sel = getActiveInMemoryCloud();
+  if (!sel || sel.cloudId === null) {
+    scene.log('warn', 'Select an in-memory point cloud to evaluate a scalar expression.');
+    return;
+  }
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`SF Calc: ${outputFieldName}`, `Evaluating ${expression}...`);
+  try {
+    const res = await jobApi(jid).evaluateSfExpression(sel.cloudId, expression, outputFieldName);
+    commitCloudEdit(sel.id, `SF Calculator "${res.fieldName}" ${sel.name}`, { cloudSummary: res.cloud });
+    jobs.finishJob(jid, res.elapsedMs);
+    await showScalarFieldAction(sel.id, res.fieldName);
+    scene.log(
+      'ok',
+      `SF Calculator created "${res.fieldName}" [${res.min.toFixed(4)}, ${res.max.toFixed(4)}] in ${res.elapsedMs.toFixed(1)} ms`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `SF Calculator failed: ${msg}`);
+  }
+}
+
+// =============================================================================
+// Phase 6: Triangle Mesh & Registration/Comparison Refresh Actions
+// =============================================================================
+
+/**
+ * Mounts a native edit's result (rebuilding the octree) and records it as an undoable step (H-28).
+ * `label` names the step in the history; it defaults to "Edit <cloud name>".
+ */
+export async function refreshCloudAfterNativeEdit(
+  entityId: string,
+  updatedSummary: CloudSummary,
+  activateScalarField?: string,
+  label?: string
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const ent = scene.entities[entityId];
+  if (!ent || ent.kind !== 'pointcloud' || ent.cloudId === null) return;
+
+  // 11.0 review U-01: the tiles carry the field just computed, else keep the field the cloud
+  // already shows (a baked transform must not swap a distance field back to intensity).
+  const shown = ent.octreeMeta?.scalarName;
+  const scalarField =
+    activateScalarField ?? (shown && updatedSummary.scalarFieldNames.includes(shown) ? shown : undefined);
+  // 10.13 L3: an edit can move labeled target points (a baked alignment), so re-read the labels.
+  const [oct, labels] = await Promise.all([
+    window.cnori.buildOctree(ent.cloudId, scalarField ? { scalarField } : undefined),
+    updatedSummary.hasLabels ? window.cnori.getCloudLabels(ent.cloudId) : Promise.resolve(undefined),
+  ]);
+  const stepLabel = label ?? `Edit ${ent.name}`;
+  if (!commitCloudEdit(entityId, stepLabel, { cloudSummary: updatedSummary, octreeMeta: oct.meta, labels })) return; // deleted meanwhile
+  if (activateScalarField) {
+    scene.updateCloudDisplay(
+      entityId,
+      {
+        colorMode: 'scalar',
+        colorRamp: 'turbo',
+        scalarDisplayMin: oct.meta.scalarMin,
+        scalarDisplayMax:
+          oct.meta.scalarMax > oct.meta.scalarMin ? oct.meta.scalarMax : oct.meta.scalarMin + 1,
+      },
+      false
+    );
+  }
+}
+
+/** The scalar fields a cloud can show: its named fields, plus Intensity when it has it, and Z. */
+export function showableScalarFields(summary: CloudSummary | null | undefined): string[] {
+  if (!summary) return ['Z'];
+  const out = [...summary.scalarFieldNames];
+  if (summary.hasIntensity && !out.includes('Intensity')) out.unshift('Intensity');
+  if (!out.includes('Z')) out.push('Z');
+  return out;
+}
+
+/**
+ * 11.0 review U-01 / U-05: colours a cloud by `field` (as CloudCompare's active scalar field).
+ * Z is the elevation mode; any other field is carried by the octree tiles, so a field the current
+ * octree does not carry rebuilds it (a display change: not an undo step). Returns false when the
+ * field cannot be shown. The ramp range is reset to the field's range.
+ */
+export async function showScalarFieldAction(
+  entityId: string,
+  field: string,
+  extraDisplayPatch?: Partial<CloudDisplaySettings>
+): Promise<boolean> {
+  const scene = useSceneStore.getState();
+  const ent = scene.entities[entityId];
+  if (!ent || ent.kind !== 'pointcloud' || !ent.octreeMeta) return false;
+  const meta = ent.octreeMeta;
+  if (field === 'Z') {
+    const b = meta.localBounds;
+    const lo = b?.valid ? b.minZ : 0;
+    const hi = b?.valid && b.maxZ > b.minZ ? b.maxZ : lo + 1;
+    scene.updateCloudDisplay(
+      entityId,
+      { colorMode: 'elevation', scalarDisplayMin: lo, scalarDisplayMax: hi, ...extraDisplayPatch },
+      true
+    );
+    return true;
+  }
+  const carried = meta.scalarName ?? (meta.hasIntensity ? 'Intensity' : 'Z');
+  let shownMeta = meta;
+  if (carried !== field) {
+    if (ent.cloudId === null || !showableScalarFields(ent.cloudSummary).includes(field)) {
+      scene.log('warn', `${ent.name} has no "${field}" field to show.`);
+      return false;
+    }
+    const jobs = useJobStore.getState();
+    const jid = jobs.startJob(`Show ${field} on ${ent.name}`, 'Rebuilding the display tiles...');
+    try {
+      const nativeIntensity = field === 'Intensity' && Boolean(ent.cloudSummary?.hasIntensity);
+      const res = await jobApi(jid).buildOctree(ent.cloudId, { scalarField: nativeIntensity ? '' : field });
+      const now = useSceneStore.getState().entities[entityId];
+      if (!now?.cloudSummary || !mountRebuiltOctree(entityId, now.cloudSummary, res.meta)) {
+        jobs.failJob(jid, 'the cloud was removed');
+        return false;
+      }
+      jobs.finishJob(jid, res.elapsedMs);
+      shownMeta = res.meta;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      jobs.failJob(jid, msg);
+      scene.log('error', `Showing ${field} on ${ent.name} failed: ${msg}`);
+      return false;
+    }
+  }
+  useSceneStore.getState().updateCloudDisplay(
+    entityId,
+    {
+      colorMode: 'scalar',
+      scalarDisplayMin: shownMeta.scalarMin,
+      scalarDisplayMax: shownMeta.scalarMax > shownMeta.scalarMin ? shownMeta.scalarMax : shownMeta.scalarMin + 1,
+      ...extraDisplayPatch,
+    },
+    true
+  );
+  return true;
+}
+
+export async function createDemoMeshAction(kind: 'icosphere' | 'plane'): Promise<void> {
+  const scene = useSceneStore.getState();
+  try {
+    const mesh = await window.cnori.createDemoMesh(
+      kind,
+      kind === 'icosphere' ? 6.0 : 12.0,
+      kind === 'icosphere' ? 3 : 2,
+      kind === 'icosphere' ? 'Demo_Icosphere' : 'Demo_Plane'
+    );
+    const eid = scene.addMeshEntity({ name: mesh.name, meshSummary: mesh, recordUndo: true });
+    scene.log(
+      'ok',
+      `Created ${mesh.name}: ${mesh.vertexCount.toLocaleString()} verts, ${mesh.triangleCount.toLocaleString()} tris (Area=${mesh.surfaceArea.toFixed(2)} m², Vol=${mesh.signedVolume.toFixed(2)} m³)`
+    );
+    setTimeout(() => {
+      activeEngine?.fitToEntities([eid]);
+    }, 50);
+  } catch (err) {
+    scene.log('error', `Create demo mesh failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export async function sampleSelectedMeshAction(
+  meshEntityId: string,
+  sampleCount: number
+): Promise<void> {
+  const scene = useSceneStore.getState();
+  const ent = scene.entities[meshEntityId];
+  if (!ent || ent.kind !== 'mesh' || ent.meshId == null) return;
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Sample ${ent.name}`, `Sampling ${sampleCount.toLocaleString()} points...`);
+  try {
+    const res = await jobApi(jid, 0, 0.7).samplePointsOnMesh(ent.meshId, sampleCount);
+    const oct = await jobApi(jid, 0.7, 1).buildOctree(res.cloud.id);
+    const eid = scene.addPointCloudEntity({
+      name: res.cloud.name,
+      cloudId: res.cloud.id,
+      octreeMeta: oct.meta,
+      cloudSummary: res.cloud,
+      transform: ent.transform,
+      recordUndo: true,
+    });
+    jobs.finishJob(jid, res.elapsedMs + oct.elapsedMs);
+    scene.log(
+      'ok',
+      `Sampled ${res.cloud.pointCount.toLocaleString()} uniform points on ${ent.name} in ${res.elapsedMs.toFixed(1)} ms`
+    );
+    setTimeout(() => activeEngine?.fitToEntities([eid]), 30);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Mesh sampling failed: ${msg}`);
+  }
+}
+
+export async function exportSelectedMeshAction(meshEntityId: string): Promise<void> {
+  const scene = useSceneStore.getState();
+  const ent = scene.entities[meshEntityId];
+  if (!ent || ent.kind !== 'mesh' || ent.meshId == null) return;
+  const outPath = await window.cnori.saveMeshDialog(`${ent.name.replace(/\.(obj|stl|ply|glb|gltf)$/i, '')}.obj`);
+  if (!outPath) return;
+  const jobs = useJobStore.getState();
+  const jid = jobs.startJob(`Save ${ent.name}`, `Writing ${outPath.split(/[\\/]/).pop()}...`);
+  try {
+    const res = await jobApi(jid).saveMesh(ent.meshId, outPath);
+    jobs.finishJob(jid, res.elapsedMs);
+    scene.log('ok', `Exported mesh ${ent.name} -> ${outPath} in ${res.elapsedMs.toFixed(1)} ms`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    jobs.failJob(jid, msg);
+    scene.log('error', `Export mesh failed: ${msg}`);
+  }
+}
+
+/** 10.13 L1: high-contrast solid colours, readable on the dark and light viewport backdrops. */
+export const DISTINCT_CLOUD_COLORS: readonly [number, number, number][] = [
+  [0.98, 0.75, 0.14], // amber
+  [0.13, 0.83, 0.93], // cyan
+  [0.94, 0.33, 0.31], // red
+  [0.51, 0.89, 0.36], // green
+  [0.75, 0.52, 0.99], // violet
+  [0.98, 0.55, 0.24], // orange
+  [0.4, 0.65, 1.0], // blue
+  [0.96, 0.45, 0.71], // pink
+];
+
+/** What "Colour Clouds Differently" changed, to put back on the next click (if still as applied). */
+let distinctColorsApplied: {
+  applied: Record<string, { colorMode: CloudDisplaySettings['colorMode']; uniformColor: [number, number, number] }>;
+  before: Record<string, { colorMode: CloudDisplaySettings['colorMode']; uniformColor: [number, number, number] }>;
+} | null = null;
+
+/**
+ * 10.13 L1: after aligning two scans they are both grey, so nobody can see whether they overlap.
+ * One click gives every visible point cloud its own solid colour (one undo step); the next click
+ * puts the previous colours back, as long as nothing changed them in between (else it re-applies).
+ */
+export function toggleDistinctCloudColorsAction(): void {
+  const scene = useSceneStore.getState();
+  const clouds = Object.values(scene.entities).filter(
+    (e) => e.kind === 'pointcloud' && e.octreeMeta && isEntityEffectivelyVisible(scene.entities, e.id)
+  );
+  if (clouds.length === 0) {
+    scene.log('warn', 'No visible point cloud to colour.');
+    return;
+  }
+  const same = (a: readonly number[], b: readonly number[]) => a.every((v, i) => v === b[i]);
+  const prev = distinctColorsApplied;
+  const stillApplied =
+    prev !== null &&
+    Object.keys(prev.applied).length > 0 &&
+    Object.entries(prev.applied).every(([id, d]) => {
+      const e = scene.entities[id];
+      return !!e && e.display.colorMode === d.colorMode && same(e.display.uniformColor, d.uniformColor);
+    });
+  if (prev && stillApplied) {
+    const patches: Record<string, Partial<CloudDisplaySettings>> = {};
+    for (const [id, d] of Object.entries(prev.before)) {
+      if (scene.entities[id]) patches[id] = { colorMode: d.colorMode, uniformColor: d.uniformColor };
+    }
+    scene.updateCloudDisplays(patches, 'Restore cloud colours');
+    distinctColorsApplied = null;
+    return;
+  }
+  const patches: Record<string, Partial<CloudDisplaySettings>> = {};
+  const applied: NonNullable<typeof distinctColorsApplied>['applied'] = {};
+  const before: NonNullable<typeof distinctColorsApplied>['before'] = {};
+  clouds.forEach((e, i) => {
+    const color = [...DISTINCT_CLOUD_COLORS[i % DISTINCT_CLOUD_COLORS.length]] as [number, number, number];
+    before[e.id] = { colorMode: e.display.colorMode, uniformColor: [...e.display.uniformColor] as [number, number, number] };
+    applied[e.id] = { colorMode: 'uniform', uniformColor: color };
+    patches[e.id] = { colorMode: 'uniform', uniformColor: color };
+  });
+  scene.updateCloudDisplays(patches, `Colour ${clouds.length} clouds differently`);
+  distinctColorsApplied = { applied, before };
+}

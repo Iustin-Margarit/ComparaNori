@@ -1,0 +1,194 @@
+/* ComparaNori Dockview Theme Integration — Heavy-Duty Docked CAD/LiDAR Workstation */
+
+.cnori-dockview {
+  width: 100%;
+  height: 100%;
+  --dv-paneview-header-border-color: var(--border);
+  --dv-tabs-and-actions-container-background-color: var(--bg-app);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-app);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-app);
+  --dv-tab-divider-color: var(--border-subtle);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-separator-border: var(--border-strong);
+  --dv-group-view-background-color: var(--bg-panel);
+  --dv-tabs-and-actions-container-height: 28px;
+  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-drag-over-background-color: var(--accent-soft);
+  --dv-drag-over-border-color: var(--accent);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--accent);
+  --dv-active-sash-transition-duration: 0.08s;
+  --dv-active-sash-transition-delay: 0s;
+  --dv-floating-box-shadow: var(--shadow-popover);
+}
+
+/* Sleek always-visible CAD splitters (vertical & horizontal) — clean hairline + subtle micro-dots, zero bulky boxes */
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled {
+  width: 5px;
+  margin-left: -1px;
+  background: linear-gradient(
+    to right,
+    transparent 0px,
+    transparent 2px,
+    var(--border-strong) 2px,
+    var(--border-strong) 3px,
+    transparent 3px,
+    transparent 5px
+  );
+  transition: background 0.08s ease-out;
+}
+
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  background-image: radial-gradient(circle, var(--text-muted) 1px, transparent 1.2px);
+  background-size: 3px 6px;
+  background-position: center;
+  background-repeat: repeat-y;
+  opacity: 0.72;
+  pointer-events: none;
+  transition: opacity 0.08s ease-out;
+}
+
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled:hover,
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled:active {
+  background: linear-gradient(
+    to right,
+    transparent 0px,
+    var(--accent-soft) 1px,
+    var(--accent) 2px,
+    var(--accent) 4px,
+    var(--accent-soft) 4px,
+    transparent 5px
+  );
+}
+
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled:hover::after,
+.cnori-dockview .dv-split-view-container.dv-horizontal > .dv-sash-container > .dv-sash.dv-enabled:active::after {
+  opacity: 0;
+}
+
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled {
+  height: 5px;
+  margin-top: -1px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0px,
+    transparent 2px,
+    var(--border-strong) 2px,
+    var(--border-strong) 3px,
+    transparent 3px,
+    transparent 5px
+  );
+  transition: background 0.08s ease-out;
+}
+
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 24px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+  background-image: radial-gradient(circle, var(--text-muted) 1px, transparent 1.2px);
+  background-size: 6px 3px;
+  background-position: center;
+  background-repeat: repeat-x;
+  opacity: 0.72;
+  pointer-events: none;
+  transition: opacity 0.08s ease-out;
+}
+
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled:hover,
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled:active {
+  background: linear-gradient(
+    to bottom,
+    transparent 0px,
+    var(--accent-soft) 1px,
+    var(--accent) 2px,
+    var(--accent) 4px,
+    var(--accent-soft) 4px,
+    transparent 5px
+  );
+}
+
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled:hover::after,
+.cnori-dockview .dv-split-view-container.dv-vertical > .dv-sash-container > .dv-sash.dv-enabled:active::after {
+  opacity: 0;
+}
+
+/* Hero 3D Viewport meets the Docked MainToolbar edge-to-edge */
+.cnori-dockview .dv-groupview:has(.viewport-container) > .dv-tabs-and-actions-container {
+  display: none !important;
+}
+
+.cnori-dockview .dv-groupview:has(.viewport-container) > .dv-content-container {
+  height: 100% !important;
+}
+
+/* Crisp technical panel bay headers */
+.cnori-dockview .dv-tabs-and-actions-container {
+  border-bottom: 1px solid var(--border);
+  padding: 0;
+}
+
+.cnori-dockview .dv-tab {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 11.5px;
+  letter-spacing: 0.005em;
+  padding: 0 11px;
+  border-right: 1px solid var(--border-subtle);
+  transition: color var(--dur-fast) var(--ease-ui),
+    background var(--dur-fast) var(--ease-ui);
+}
+
+.cnori-dockview .dv-tab.dv-active-tab {
+  color: var(--text-primary);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+/* Pin left DB Tree & Properties panels (hide close 'x' on single-tab pinned groups);
+ * right-side Operator Dock panels keep 'x' visible so users can dismiss them in 1 click! */
+.cnori-dockview .dv-groupview:has([data-pinned-panel='true']) .dv-tabs-container:not(:has(.dv-tab:nth-child(2))) .dv-default-tab-action {
+  display: none;
+}
+
+.cnori-dockview .dv-default-tab-action:hover {
+  background: var(--bg-hover);
+  border-radius: var(--r-sm);
+}
+
+/* 10.12 P2-5: dock tabs shrink (title ellipsis, close button always visible) instead of
+ * overflowing. Overflow made Dockview scroll the active tab under its overflow chevron, so the
+ * active tab's close button could not be clicked. The right dock holds at most 3 panels. */
+.cnori-dockview .dv-tabs-container .dv-tab {
+  flex: 0 1 auto;
+  min-width: 48px;
+}
+
+.cnori-dockview .dv-tab .dv-default-tab {
+  min-width: 0;
+}
+
+.cnori-dockview .dv-tab .dv-default-tab .dv-default-tab-content {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cnori-dockview .dv-tab .dv-default-tab .dv-default-tab-action {
+  flex-shrink: 0;
+}

@@ -1,0 +1,77 @@
+diff --git a/cpp/lazperf/streams.hpp b/cpp/lazperf/streams.hpp
+index 6c097a5..c63b084 100644
+--- a/cpp/lazperf/streams.hpp
++++ b/cpp/lazperf/streams.hpp
+@@ -29,6 +29,7 @@
+ #ifndef __streams_hpp__
+ #define __streams_hpp__
+ 
++#include <cstring>
+ #include <vector>
+ #include <iostream>
+ 
+@@ -58,13 +59,39 @@ struct OutCbStream
+     OutputCb outCb_;
+ };
+ 
++// ComparaNori patch (BL-077): an optional in-memory source for InCbStream. The arithmetic
++// decoder of the LAS 1.0-1.3 formats reads one byte at a time, and a std::function call per
++// byte costs about 10% of a LAZ decode. A stream constructed while inCbDirectSource() points
++// at a source reads that memory instead of calling its callback. Every copy of the stream
++// shares the source's cursor (Point14Decompressor keeps a copy of the stream; the other fields
++// keep references), just as copies of a callback share whatever state the callback captures.
++// Bytes past the end read as zero and do not move the cursor.
++struct InCbDirectSource
++{
++    const unsigned char *data = nullptr;
++    size_t len = 0;
++    size_t pos = 0;
++};
++
++// The source that InCbStream constructors on this thread pick up (null: use the callback).
++inline InCbDirectSource *& inCbDirectSource()
++{
++    static thread_local InCbDirectSource *source = nullptr;
++    return source;
++}
++
+ struct InCbStream
+ {
+-    InCbStream(InputCb inCb) : inCb_(inCb)
++    InCbStream(InputCb inCb) : inCb_(inCb), direct_(inCbDirectSource())
+     {}
+ 
+     unsigned char getByte()
+     {
++        if (direct_)
++        {
++            InCbDirectSource& d = *direct_;
++            return d.pos < d.len ? d.data[d.pos++] : 0;
++        }
+         unsigned char c;
+         inCb_(&c, 1);
+         return c;
+@@ -72,10 +99,23 @@ struct InCbStream
+ 
+     void getBytes(unsigned char *b, size_t len)
+     {
++        if (direct_)
++        {
++            InCbDirectSource& d = *direct_;
++            const size_t avail = d.pos < d.len ? d.len - d.pos : 0;
++            const size_t take = avail < len ? avail : len;
++            if (take)
++                std::memcpy(b, d.data + d.pos, take);
++            if (take < len)
++                std::memset(b + take, 0, len - take);
++            d.pos += take;
++            return;
++        }
+         inCb_(b, len);
+     }
+ 
+     InputCb inCb_;
++    InCbDirectSource *direct_;
+ };
+ 
+ struct MemoryStream

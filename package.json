@@ -1,0 +1,57 @@
+{
+  "name": "comparanori",
+  "version": "0.1.0",
+  "description": "High-performance desktop 3D point cloud and mesh processing suite (Electron + WebGPU + C++20/SIMD)",
+  "main": "dist/main/index.js",
+  "author": "Iustin Margarit",
+  "license": "MIT",
+  "scripts": {
+    "build:native": "powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Config Release",
+    "build:native:debug": "powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Config Debug",
+    "test:cpp": "powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Config Release -RunTests",
+    "bench:cpp": "powershell -ExecutionPolicy Bypass -File scripts/build-native.ps1 -Config Release -RunBenchmarks",
+    "check:rules": "node scripts/check-rules.mjs",
+    "check:isa": "node scripts/check-isa-objects.mjs Release",
+    "test:sde": "node scripts/run-sde.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:renderer": "vite build",
+    "build": "npm run build:native && npm run typecheck && npm run build:electron && npm run build:renderer",
+    "build:js": "npm run typecheck && npm run build:electron && npm run build:renderer",
+    "dev": "node scripts/dev.mjs",
+    "start": "node scripts/run-electron.mjs",
+    "smoke": "node scripts/run-electron.mjs --smoke-test",
+    "smoke:packaged": "node scripts/verify-packaged.mjs",
+    "test:ts": "vitest run",
+    "test": "npm run check:rules && npm run test:cpp && npm run test:ts",
+    "package:win": "npm run build && electron-builder --win --x64",
+    "package:dir": "npm run build && electron-builder --win --x64 --dir"
+  },
+  "dependencies": {
+    "dockview": "^4.1.0",
+    "lucide-react": "^1.89.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^2.1.3",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "@webgpu/types": "^0.1.54",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "node-addon-api": "^8.3.0",
+    "node-api-headers": "^1.4.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true,
+    "electron@45.7.0": true
+  }
+}

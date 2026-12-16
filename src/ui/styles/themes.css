@@ -1,0 +1,374 @@
+/* ComparaNori Tactical FUI Multi-Theme & Accent System (6 Curated Themes × 6 Accents)
+ * Pure bundled CSS driven by html[data-theme] and html[data-accent] (H-23 CSP safe). */
+
+/* 1. Tactical Carbon (Default Dark — Matte Stealth Graphite) */
+:root[data-theme='obsidian'] {
+  color-scheme: dark;
+  --bg-app: #090b0e;
+  --bg-panel: #0e1116;
+  --bg-surface: #13171f;
+  --bg-elevated: #1a202b;
+  --bg-hover: #222a38;
+  --bg-input: #0a0d11;
+  --bg-hud: rgba(11, 14, 19, 0.88);
+  --bg-hud-solid: #0e1116;
+  --bg-backdrop: rgba(4, 6, 9, 0.72);
+  --border: #252d3b;
+  --border-subtle: #191f2a;
+  --border-strong: #394559;
+  --text-primary: #eef2f7;
+  --text-secondary: #9aa6b8;
+  --text-muted: #626e82;
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --chart-bg: #0a0d11;
+  --chart-grid: rgba(154, 166, 184, 0.14);
+  --chart-axis: #9aa6b8;
+  --scroll-thumb: rgba(154, 166, 184, 0.22);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.50), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.62), 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.74), 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+/* 2. Blueprint Light (Technical Drafting Workstation Light) */
+:root[data-theme='studio-light'] {
+  color-scheme: light;
+  --bg-app: #e4e9f0;
+  --bg-panel: #f7f9fc;
+  --bg-surface: #edf1f6;
+  --bg-elevated: #ffffff;
+  --bg-hover: #dde4ee;
+  --bg-input: #eef2f7;
+  --bg-hud: rgba(247, 249, 252, 0.90);
+  --bg-hud-solid: #f7f9fc;
+  --bg-backdrop: rgba(12, 18, 30, 0.38);
+  --border: #c0cad8;
+  --border-subtle: #d6dde8;
+  --border-strong: #7b8da6;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.12);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.12);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.11);
+  --chart-bg: #eef2f7;
+  --chart-grid: rgba(71, 85, 105, 0.16);
+  --chart-axis: #475569;
+  --scroll-thumb: rgba(71, 85, 105, 0.38);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 6px 20px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-popover: 0 12px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --shadow-modal: 0 22px 56px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.10);
+}
+
+/* 3. Titanium (Brushed Industrial Gunmetal Dark) */
+:root[data-theme='graphite'] {
+  color-scheme: dark;
+  --bg-app: #14161a;
+  --bg-panel: #1b1e24;
+  --bg-surface: #22262e;
+  --bg-elevated: #2a2f39;
+  --bg-hover: #333945;
+  --bg-input: #131519;
+  --bg-hud: rgba(24, 27, 33, 0.89);
+  --bg-hud-solid: #1b1e24;
+  --bg-backdrop: rgba(8, 9, 12, 0.70);
+  --border: #353b47;
+  --border-subtle: #282c35;
+  --border-strong: #4d5566;
+  --text-primary: #eceff4;
+  --text-secondary: #a4acb8;
+  --text-muted: #707887;
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --chart-bg: #131519;
+  --chart-grid: rgba(164, 172, 184, 0.15);
+  --chart-axis: #a4acb8;
+  --scroll-thumb: rgba(164, 172, 184, 0.24);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.44);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.56);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.68);
+}
+
+/* 4. Avionics (Deep Cockpit Navy Dark) */
+:root[data-theme='midnight'] {
+  color-scheme: dark;
+  --bg-app: #070b12;
+  --bg-panel: #0c121e;
+  --bg-surface: #111a2b;
+  --bg-elevated: #172338;
+  --bg-hover: #1e2d48;
+  --bg-input: #080d16;
+  --bg-hud: rgba(10, 16, 28, 0.89);
+  --bg-hud-solid: #0c121e;
+  --bg-backdrop: rgba(3, 6, 12, 0.74);
+  --border: #20304b;
+  --border-subtle: #152136;
+  --border-strong: #324a73;
+  --text-primary: #e8f0fa;
+  --text-secondary: #8ea4c4;
+  --text-muted: #5d7394;
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --chart-bg: #080d16;
+  --chart-grid: rgba(142, 164, 196, 0.15);
+  --chart-axis: #8ea4c4;
+  --scroll-thumb: rgba(142, 164, 196, 0.24);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.52);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.62);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.74);
+}
+
+/* 5. Field Manual (Warm Technical Paper Light) */
+:root[data-theme='paper'] {
+  color-scheme: light;
+  --bg-app: #e9e4d9;
+  --bg-panel: #f7f4ec;
+  --bg-surface: #eeeae0;
+  --bg-elevated: #fdfcf9;
+  --bg-hover: #e1dbc9;
+  --bg-input: #f2eee4;
+  --bg-hud: rgba(247, 244, 236, 0.91);
+  --bg-hud-solid: #f7f4ec;
+  --bg-backdrop: rgba(25, 22, 18, 0.36);
+  --border: #c4bba8;
+  --border-subtle: #dad3c3;
+  --border-strong: #8d8470;
+  --text-primary: #1a1814;
+  --text-secondary: #565044;
+  --text-muted: #787061;
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.11);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.12);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.10);
+  --chart-bg: #f2eee4;
+  --chart-grid: rgba(86, 80, 68, 0.16);
+  --chart-axis: #565044;
+  --scroll-thumb: rgba(86, 80, 68, 0.36);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 6px 20px rgba(26, 24, 20, 0.11);
+  --shadow-popover: 0 12px 28px rgba(26, 24, 20, 0.15);
+  --shadow-modal: 0 22px 56px rgba(26, 24, 20, 0.24);
+}
+
+/* 6. Night Ops AAA (High Contrast WCAG AAA) */
+:root[data-theme='high-contrast'] {
+  color-scheme: dark;
+  --bg-app: #000000;
+  --bg-panel: #000000;
+  --bg-surface: #080808;
+  --bg-elevated: #121212;
+  --bg-hover: #1e1e1e;
+  --bg-input: #000000;
+  --bg-hud: rgba(0, 0, 0, 0.96);
+  --bg-hud-solid: #000000;
+  --bg-backdrop: rgba(0, 0, 0, 0.82);
+  --border: #ffffff;
+  --border-subtle: #808080;
+  --border-strong: #ffffff;
+  --text-primary: #ffffff;
+  --text-secondary: #e5e5e5;
+  --text-muted: #b8b8b8;
+  --ok: #00ff88;
+  --ok-soft: rgba(0, 255, 136, 0.22);
+  --warn: #ffd60a;
+  --warn-soft: rgba(255, 214, 10, 0.22);
+  --danger: #ff453a;
+  --danger-soft: rgba(255, 69, 58, 0.24);
+  --chart-bg: #000000;
+  --chart-grid: rgba(255, 255, 255, 0.32);
+  --chart-axis: #ffffff;
+  --scroll-thumb: rgba(255, 255, 255, 0.48);
+  --scroll-thumb-hover: #ffffff;
+  --shadow-hud: 0 0 0 1px #ffffff;
+  --shadow-popover: 0 0 0 1px #ffffff, 0 8px 24px rgba(0, 0, 0, 0.9);
+  --shadow-modal: 0 0 0 2px #ffffff, 0 12px 40px rgba(0, 0, 0, 0.95);
+}
+
+/* ============================================================================
+ * Semantic CAD Toolbar Category Colors (Theme-Adaptive)
+ * ========================================================================== */
+:root {
+  --cat-file: #60a5fa;
+  --cat-measure: #38bdf8;
+  --cat-edit: #fb923c;
+  --cat-process: #a78bfa;
+  --cat-compare: #fb7185;
+  --cat-gis: #34d399;
+  --cat-util: #fbbf24;
+}
+
+:root[data-theme='studio-light'],
+:root[data-theme='paper'] {
+  --cat-file: #1d4ed8;
+  --cat-measure: #0284c7;
+  --cat-edit: #c2410c;
+  --cat-process: #6d28d9;
+  --cat-compare: #be123c;
+  --cat-gis: #047857;
+  --cat-util: #b45309;
+}
+
+:root[data-theme='high-contrast'] {
+  --cat-file: #5ac8fa;
+  --cat-measure: #00e5ff;
+  --cat-edit: #ff9f0a;
+  --cat-process: #bf5af2;
+  --cat-compare: #ff375f;
+  --cat-gis: #00ff88;
+  --cat-util: #ffd60a;
+}
+
+/* ============================================================================
+ * Six Tactical Accent Palettes (Dark Mode defaults)
+ * ========================================================================== */
+
+:root[data-accent='amber'] {
+  --accent: #f59e0b;
+  --accent-hover: #fbbf24;
+  --accent-soft: rgba(245, 158, 11, 0.15);
+  --accent-border: rgba(245, 158, 11, 0.50);
+  --accent-fg: #090b0e;
+  --accent-glow: rgba(245, 158, 11, 0.24);
+  --reticle-tick: rgba(245, 158, 11, 0.62);
+}
+
+:root[data-accent='sky'] {
+  --accent: #00d8ff;
+  --accent-hover: #38e5ff;
+  --accent-soft: rgba(0, 216, 255, 0.14);
+  --accent-border: rgba(0, 216, 255, 0.46);
+  --accent-fg: #041318;
+  --accent-glow: rgba(0, 216, 255, 0.22);
+  --reticle-tick: rgba(0, 216, 255, 0.58);
+}
+
+:root[data-accent='emerald'] {
+  --accent: #22c55e;
+  --accent-hover: #4ade80;
+  --accent-soft: rgba(34, 197, 94, 0.14);
+  --accent-border: rgba(34, 197, 94, 0.46);
+  --accent-fg: #04160a;
+  --accent-glow: rgba(34, 197, 94, 0.22);
+  --reticle-tick: rgba(34, 197, 94, 0.58);
+}
+
+:root[data-accent='coral'] {
+  --accent: #ef4444;
+  --accent-hover: #f87171;
+  --accent-soft: rgba(239, 68, 68, 0.16);
+  --accent-border: rgba(239, 68, 68, 0.50);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(239, 68, 68, 0.24);
+  --reticle-tick: rgba(239, 68, 68, 0.62);
+}
+
+:root[data-accent='indigo'] {
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(96, 165, 250, 0.15);
+  --accent-border: rgba(96, 165, 250, 0.46);
+  --accent-fg: #061224;
+  --accent-glow: rgba(96, 165, 250, 0.22);
+  --reticle-tick: rgba(96, 165, 250, 0.58);
+}
+
+:root[data-accent='mono'] {
+  --accent: #f1f5f9;
+  --accent-hover: #ffffff;
+  --accent-soft: rgba(241, 245, 249, 0.13);
+  --accent-border: rgba(241, 245, 249, 0.40);
+  --accent-fg: #090b0e;
+  --accent-glow: rgba(241, 245, 249, 0.18);
+  --reticle-tick: rgba(241, 245, 249, 0.52);
+}
+
+/* ============================================================================
+ * Light-Mode Accent Overrides (Blueprint Light & Field Manual)
+ * ========================================================================== */
+
+:root[data-theme='studio-light'][data-accent='amber'],
+:root[data-theme='paper'][data-accent='amber'] {
+  --accent: #b45309;
+  --accent-hover: #92400e;
+  --accent-soft: rgba(180, 83, 9, 0.12);
+  --accent-border: rgba(180, 83, 9, 0.42);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(180, 83, 9, 0.16);
+  --reticle-tick: rgba(180, 83, 9, 0.55);
+}
+
+:root[data-theme='studio-light'][data-accent='sky'],
+:root[data-theme='paper'][data-accent='sky'] {
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --accent-border: rgba(2, 132, 199, 0.40);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(2, 132, 199, 0.16);
+  --reticle-tick: rgba(2, 132, 199, 0.52);
+}
+
+:root[data-theme='studio-light'][data-accent='emerald'],
+:root[data-theme='paper'][data-accent='emerald'] {
+  --accent: #047857;
+  --accent-hover: #065f46;
+  --accent-soft: rgba(4, 120, 87, 0.12);
+  --accent-border: rgba(4, 120, 87, 0.40);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(4, 120, 87, 0.16);
+  --reticle-tick: rgba(4, 120, 87, 0.52);
+}
+
+:root[data-theme='studio-light'][data-accent='coral'],
+:root[data-theme='paper'][data-accent='coral'] {
+  --accent: #dc2626;
+  --accent-hover: #b91c1c;
+  --accent-soft: rgba(220, 38, 38, 0.12);
+  --accent-border: rgba(220, 38, 38, 0.42);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(220, 38, 38, 0.16);
+  --reticle-tick: rgba(220, 38, 38, 0.52);
+}
+
+:root[data-theme='studio-light'][data-accent='indigo'],
+:root[data-theme='paper'][data-accent='indigo'] {
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --accent-border: rgba(37, 99, 235, 0.40);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(37, 99, 235, 0.16);
+  --reticle-tick: rgba(37, 99, 235, 0.52);
+}
+
+:root[data-theme='studio-light'][data-accent='mono'],
+:root[data-theme='paper'][data-accent='mono'] {
+  --accent: #111827;
+  --accent-hover: #1f2937;
+  --accent-soft: rgba(17, 24, 39, 0.10);
+  --accent-border: rgba(17, 24, 39, 0.34);
+  --accent-fg: #ffffff;
+  --accent-glow: rgba(17, 24, 39, 0.14);
+  --reticle-tick: rgba(17, 24, 39, 0.48);
+}

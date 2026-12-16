@@ -1,0 +1,43 @@
+appId: com.comparanori.app
+productName: ComparaNori
+directories:
+  output: release
+files:
+  - dist/**/*
+  - "!dist/**/*.map"
+  - "!node_modules/**/*"
+  - package.json
+extraResources:
+  - from: native/build/Release/cnori_native.node
+    to: native/cnori_native.node
+  - from: LICENSE
+    to: LICENSE
+  - from: THIRD_PARTY_LICENSES.txt
+    to: THIRD_PARTY_LICENSES.txt
+asar: true
+afterPack: scripts/after-pack.cjs
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: "${productName}-${version}-setup-${arch}.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+portable:
+  artifactName: "${productName}-${version}-portable-${arch}.${ext}"
+linux:
+  target:
+    - AppImage
+  category: Graphics
+mac:
+  target:
+    - dmg
+  category: public.app-category.graphics-design

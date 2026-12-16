@@ -1,0 +1,129 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import {
+  CLOUD_EXPORT_FORMATS,
+  CACHE_EXT,
+  cloudExportFiltersFor,
+  cloudSaveFileName,
+  defaultCloudExportExt,
+} from '../src/shared/appIdentity';
+import { handleAppKeyDown } from '../src/ui/shortcuts';
+import { useSceneStore } from '../src/ui/stores/sceneStore';
+
+// 11.0a: Save writes industry formats; the app's own cache is an optional extra.
+describe('11.0a: Save writes industry formats', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useSceneStore.setState({ entities: {}, rootOrder: [], selectedIds: [], logs: [] });
+  });
+
+  it('starts on the format the cloud came from, else the nearest standard', () => {
+    expect(defaultCloudExportExt('C:/scans/autzen.laz')).toBe('laz');
+    expect(defaultCloudExportExt('C:/scans/Station018.E57')).toBe('e57');
+    expect(defaultCloudExportExt('C:/scans/sw1.ptx')).toBe('e57');
+    expect(defaultCloudExportExt('C:/scans/sw1-pc.txt')).toBe('xyz');
+    expect(defaultCloudExportExt('C:/scans/cloud_bin_0.pcd')).toBe('pcd');
+    expect(defaultCloudExportExt('')).toBe('laz');
+    expect(defaultCloudExportExt(`C:/cache/x.${CACHE_EXT}`)).toBe('laz');
+  });
+
+  it('lists LAS/LAZ first and never offers the cache in the Save dialog', () => {
+    expect(CLOUD_EXPORT_FORMATS[0].extensions).toEqual(['las', 'laz']);
+    expect(CLOUD_EXPORT_FORMATS.flatMap((f) => f.extensions)).toEqual(['las', 'laz', 'e57', 'ply', 'xyz', 'pcd']);
+    const main = readFileSync('src/main/index.ts', 'utf8');
+    expect(main).toMatch(/cloudExportFiltersFor\(defaultName\)/);
+  });
+
+  it('Ctrl+S saves the selected cloud through the standard-format dialog', async () => {
+    const saveGisDialog = vi.fn(async () => 'C:/out/autzen.laz');
+    // 11.0 review F-02: the save must be bound to its job (cancel token + native progress).
+    const calls: string[] = [];
+    const bindNextCall = vi.fn((jobId: string) => calls.push(`bind:${jobId}`));
+    const saveCloudFile = vi.fn(async () => {
+      calls.push('save');
+      return { elapsedMs: 5 };
+    });
+    vi.stubGlobal('window', { cnori: { saveGisDialog, saveCloudFile, bindNextCall } });
+    const id = 'ent-save';
+    useSceneStore.setState({
+      entities: {
+        [id]: {
+          id, kind: 'pointcloud', name: 'autzen', parentId: null, visible: true, expanded: true, cloudId: 7,
+          octreeMeta: null, cloudSummary: { sourcePath: 'C:/data/autzen.laz' } as never, labels: [],
+          transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], display: {} as never,
+        },
+      },
+      rootOrder: [id],
+      selectedIds: [id],
+    });
+    let prevented = false;
+    const handled = handleAppKeyDown({
+      key: 's', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, target: null,
+      preventDefault: () => { prevented = true; },
+    });
+    expect(handled).toBe(true);
+    expect(prevented).toBe(true);
+    await vi.waitFor(() => expect(saveCloudFile).toHaveBeenCalledWith(7, 'C:/out/autzen.laz', true));
+    expect(saveGisDialog).toHaveBeenCalledWith('autzen.laz', 'cloud');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatch(/^bind:/);
+    expect(calls[1]).toBe('save');
+  });
+
+  it('11.0 review round 2 F-01: Save As from the DB Tree menu saves the right-clicked cloud', async () => {
+    const saveGisDialog = vi.fn(async () => 'C:/out/b.e57');
+    const saveCloudFile = vi.fn(async () => ({ elapsedMs: 1 }));
+    vi.stubGlobal('window', { cnori: { saveGisDialog, saveCloudFile, bindNextCall: vi.fn() } });
+    const base = {
+      parentId: null, visible: true, expanded: true, octreeMeta: null, labels: [],
+      transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], display: {} as never,
+    };
+    useSceneStore.setState({
+      entities: {
+        a: { ...base, id: 'a', kind: 'pointcloud', name: 'a', cloudId: 1, cloudSummary: { sourcePath: 'C:/a.laz' } as never },
+        b: { ...base, id: 'b', kind: 'pointcloud', name: 'b', cloudId: 2, cloudSummary: { sourcePath: 'C:/b.e57' } as never },
+      } as never,
+      rootOrder: ['a', 'b'],
+      selectedIds: ['a', 'b'],
+    });
+    const { saveSelectedAction } = await import('../src/ui/actions/workspaceActions');
+    await saveSelectedAction('b');
+    expect(saveGisDialog).toHaveBeenCalledWith('b.e57', 'cloud');
+    expect(saveCloudFile).toHaveBeenCalledWith(2, 'C:/out/b.e57', true);
+    const tree = readFileSync('src/ui/components/SceneTreePanel.tsx', 'utf8');
+    expect(tree).toMatch(/void saveSelectedAction\(ent\.id\)/);
+    expect(tree).toMatch(/void saveSelectedCnoriAction\(ent\.id\)/);
+  });
+
+  it('11.0 review F-05: the dialog starts on the suggested format and names are not doubled', () => {
+    expect(cloudExportFiltersFor('sw1.e57')[0].extensions).toEqual(['e57']);
+    expect(cloudExportFiltersFor('bunny.ply')[0].extensions).toEqual(['ply']);
+    expect(cloudExportFiltersFor('x.pcd').map((f) => f.extensions[0])).toEqual(['pcd', 'las', 'e57', 'ply', 'xyz']);
+    expect(cloudExportFiltersFor('autzen.laz')[0].extensions).toEqual(['las', 'laz']);
+    expect(cloudExportFiltersFor('noext')[0].extensions).toEqual(['las', 'laz']);
+    expect(cloudSaveFileName('Station018.e57', 'e57')).toBe('Station018.e57');
+    expect(cloudSaveFileName('autzen.laz', 'laz')).toBe('autzen.laz');
+    expect(cloudSaveFileName('sw1', 'e57')).toBe('sw1.e57');
+    expect(cloudSaveFileName('scan v1.2', 'laz')).toBe('scan v1.2.laz');
+  });
+
+  it('11.0 review F-07: DB Tree menu, Command Palette and the shortcut list offer the standard Save', () => {
+    const tree = readFileSync('src/ui/components/SceneTreePanel.tsx', 'utf8');
+    expect(tree.indexOf('void saveSelectedAction(ent.id)')).toBeGreaterThan(0);
+    expect(tree.indexOf('void saveSelectedAction(ent.id)')).toBeLessThan(tree.indexOf('void saveSelectedCnoriAction(ent.id)'));
+    const pal = readFileSync('src/ui/components/CommandPalette.tsx', 'utf8');
+    expect(pal.indexOf('void saveSelectedAction()')).toBeGreaterThan(0);
+    expect(pal.indexOf('void saveSelectedAction()')).toBeLessThan(pal.indexOf('void saveSelectedCnoriAction()'));
+    expect(readFileSync('src/ui/components/SettingsModal.tsx', 'utf8')).toMatch(/keys: 'Ctrl\+S'/);
+  });
+
+  it('toolbar, File menu and Properties all use the standard-format Save', () => {
+    const tb = readFileSync('src/ui/components/MainToolbar.tsx', 'utf8');
+    expect(tb).toMatch(/onClick=\{\(\) => void saveSelectedAction\(\)\}/);
+    expect(tb).not.toMatch(/Save Selected Cloud as \.cnori/);
+    const menu = readFileSync('src/ui/components/TitleBar.tsx', 'utf8');
+    expect(menu.indexOf('saveSelectedAction())')).toBeLessThan(menu.indexOf('saveSelectedCnoriAction())'));
+    const insp = readFileSync('src/ui/components/InspectorPanel.tsx', 'utf8');
+    expect(insp).toMatch(/title="Save \/ Export" defaultOpen/);
+  });
+});
