@@ -10,6 +10,10 @@ files:
 extraResources:
   - from: native/build/Release/cnori_native.node
     to: native/cnori_native.node
+  - from: assets/icon.ico
+    to: icon.ico
+  - from: assets/icon.png
+    to: icon.png
   - from: LICENSE
     to: LICENSE
   - from: THIRD_PARTY_LICENSES.txt
@@ -17,7 +21,8 @@ extraResources:
 asar: true
 afterPack: scripts/after-pack.cjs
 win:
-  signAndEditExecutable: false
+  icon: assets/icon.ico
+  signExecutable: false
   target:
     - target: nsis
       arch:
@@ -27,6 +32,9 @@ win:
         - x64
 nsis:
   artifactName: "${productName}-${version}-setup-${arch}.${ext}"
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  installerHeaderIcon: assets/icon.ico
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
@@ -35,10 +43,12 @@ nsis:
 portable:
   artifactName: "${productName}-${version}-portable-${arch}.${ext}"
 linux:
+  icon: assets/icon.png
   target:
     - AppImage
   category: Graphics
 mac:
+  icon: assets/icon.png
   target:
     - dmg
   category: public.app-category.graphics-design

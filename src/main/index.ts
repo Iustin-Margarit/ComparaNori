@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, screen, session, type IpcMainInvokeEvent } from 'electron';
 import { APP_NAME, CACHE_EXT, cloudExportFiltersFor } from '@shared/appIdentity';
 import fs from 'node:fs/promises';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IPC_CHANNELS, type SmokeTestReport } from '@shared/ipc';
@@ -311,12 +311,21 @@ function registerIpcHandlers(): void {
   });
 }
 
+function resolveAppIconPath(): string | undefined {
+  const filename = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const candidate = app.isPackaged
+    ? path.join(process.resourcesPath, filename)
+    : path.resolve(__dirname, '..', '..', 'assets', filename);
+  return existsSync(candidate) ? candidate : undefined;
+}
+
 function createMainWindow(): void {
   const windowStatePath = path.join(app.getPath('userData'), 'window-state.json');
   const displays = isSmokeTest ? [] : screen.getAllDisplays().map((d) => d.workArea);
   const initialState: WindowState = isSmokeTest
     ? { width: DEFAULT_WINDOW_STATE.width, height: DEFAULT_WINDOW_STATE.height, isMaximized: false }
     : loadWindowState(windowStatePath, displays);
+  const iconPath = resolveAppIconPath();
 
   mainWindow = new BrowserWindow({
     width: initialState.width,
@@ -326,6 +335,7 @@ function createMainWindow(): void {
       : {}),
     minWidth: MIN_WINDOW_WIDTH,
     minHeight: MIN_WINDOW_HEIGHT,
+    ...(iconPath ? { icon: iconPath } : {}),
     backgroundColor: '#16191F',
     title: `${APP_NAME} — 3D Point Cloud & Mesh Studio`,
     titleBarStyle: 'hidden',

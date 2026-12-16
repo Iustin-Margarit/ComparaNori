@@ -20,9 +20,21 @@ describe('Phase 11.1 + 11.2: Windows packaging, fuses, licenses & security polic
     expect(yml).toContain('to: THIRD_PARTY_LICENSES.txt');
     expect(fs.existsSync(path.join(ROOT, 'LICENSE'))).toBe(true);
     expect(fs.existsSync(path.join(ROOT, 'README.md'))).toBe(true);
+    expect(yml).toContain('icon: assets/icon.ico');
+    expect(yml).toContain('installerIcon: assets/icon.ico');
+    expect(yml).toContain('uninstallerIcon: assets/icon.ico');
+    expect(yml).toContain('signExecutable: false');
+    expect(yml).not.toContain('signAndEditExecutable: false');
     expect(yml).toContain('"!dist/**/*.map"');
     expect(yml).toContain('"!node_modules/**/*"');
     expect(yml).not.toContain('${target}');
+
+    const ico = fs.readFileSync(path.join(ROOT, 'assets', 'icon.ico'));
+    expect(ico.readUInt16LE(0)).toBe(0);
+    expect(ico.readUInt16LE(2)).toBe(1);
+    expect(ico.readUInt16LE(4)).toBeGreaterThanOrEqual(5);
+    const png = fs.readFileSync(path.join(ROOT, 'assets', 'icon.png'));
+    expect(png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
   });
 
   it('scripts/after-pack.cjs enforces all required Electron security fuses', () => {
