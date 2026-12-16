@@ -47,32 +47,20 @@ export class CadCamera {
     right: [number, number, number];
     up: [number, number, number];
   } {
-    const eye = this.getEyePosition();
-    const fx = this.target[0] - eye[0];
-    const fy = this.target[1] - eye[1];
-    const fz = this.target[2] - eye[2];
-    const fLen = Math.hypot(fx, fy, fz) || 1;
-    const forward: [number, number, number] = [fx / fLen, fy / fLen, fz / fLen];
-
-    // World up = +Z; handle near-vertical views cleanly using yaw direction
-    let worldUp: [number, number, number] = [0, 0, 1];
-    if (Math.abs(forward[2]) > 0.999) {
-      worldUp = [-Math.cos(this.yaw), -Math.sin(this.yaw), 0];
-    }
-
-    // right = normalize(forward x worldUp)
-    const rxRaw = forward[1] * worldUp[2] - forward[2] * worldUp[1];
-    const ryRaw = forward[2] * worldUp[0] - forward[0] * worldUp[2];
-    const rzRaw = forward[0] * worldUp[1] - forward[1] * worldUp[0];
-    const rLen = Math.hypot(rxRaw, ryRaw, rzRaw) || 1;
-    const right: [number, number, number] = [rxRaw / rLen, ryRaw / rLen, rzRaw / rLen];
-
-    // up = right x forward
-    const up: [number, number, number] = [
-      right[1] * forward[2] - right[2] * forward[1],
-      right[2] * forward[0] - right[0] * forward[2],
-      right[0] * forward[1] - right[1] * forward[0],
+    const cp = Math.cos(this.pitch);
+    const sp = Math.sin(this.pitch);
+    const cy = Math.cos(this.yaw);
+    const sy = Math.sin(this.yaw);
+    const eye: [number, number, number] = [
+      this.target[0] + this.distance * cp * cy,
+      this.target[1] + this.distance * cp * sy,
+      this.target[2] + this.distance * sp,
     ];
+    // Analytical Z-up spherical-orbit orthonormal basis — C-infinity continuous through both
+    // +90° and -90° poles with zero threshold discontinuity or 180° bottom-pole flip.
+    const forward: [number, number, number] = [-cp * cy, -cp * sy, -sp];
+    const right: [number, number, number] = [-sy, cy, 0];
+    const up: [number, number, number] = [-sp * cy, -sp * sy, cp];
 
     return { eye, forward, right, up };
   }

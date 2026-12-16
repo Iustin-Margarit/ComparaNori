@@ -31,6 +31,7 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  differentialPackage: false
 portable:
   artifactName: "${productName}-${version}-portable-${arch}.${ext}"
 linux:

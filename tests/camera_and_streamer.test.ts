@@ -75,6 +75,37 @@ describe('CadCamera & Frustum Culling', () => {
     expect(eyeAfterPivot[1]).toBeCloseTo(eyeBeforePivot[1], 4);
     expect(eyeAfterPivot[2]).toBeCloseTo(eyeBeforePivot[2], 4);
   });
+
+  it('maintains a continuous right-handed basis across both top and bottom poles without flipping', () => {
+    const cam = new CadCamera();
+    cam.yaw = 0.73;
+    const deg = Math.PI / 180;
+
+    for (const sign of [1, -1]) {
+      let prevRight: [number, number, number] | null = null;
+      let prevUp: [number, number, number] | null = null;
+      for (let a = 85.0; a <= 89.5; a += 0.25) {
+        cam.pitch = sign * a * deg;
+        const { forward, right, up } = cam.getBasis();
+        // Unit length & mutually orthogonal
+        expect(Math.hypot(...forward)).toBeCloseTo(1, 6);
+        expect(Math.hypot(...right)).toBeCloseTo(1, 6);
+        expect(Math.hypot(...up)).toBeCloseTo(1, 6);
+        expect(forward[0] * right[0] + forward[1] * right[1] + forward[2] * right[2]).toBeCloseTo(0, 6);
+        expect(forward[0] * up[0] + forward[1] * up[1] + forward[2] * up[2]).toBeCloseTo(0, 6);
+        expect(right[0] * up[0] + right[1] * up[1] + right[2] * up[2]).toBeCloseTo(0, 6);
+        if (prevRight && prevUp) {
+          // Dot product with previous step must stay close to +1 (never flip to -1 across ±87.44°)
+          const dotR = right[0] * prevRight[0] + right[1] * prevRight[1] + right[2] * prevRight[2];
+          const dotU = up[0] * prevUp[0] + up[1] * prevUp[1] + up[2] * prevUp[2];
+          expect(dotR).toBeGreaterThan(0.99);
+          expect(dotU).toBeGreaterThan(0.99);
+        }
+        prevRight = right;
+        prevUp = up;
+      }
+    }
+  });
 });
 
 describe('OctreeTileStreamer & VRAM LRU Eviction', () => {

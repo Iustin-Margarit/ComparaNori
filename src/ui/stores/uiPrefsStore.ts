@@ -174,8 +174,8 @@ export const THEME_BY_ID: Record<ThemeId, ThemeMeta> = Object.fromEntries(
 ) as Record<ThemeId, ThemeMeta>;
 
 export const ACCENT_LIST: readonly AccentMeta[] = [
+  { id: 'sky', name: 'Cyan', darkHex: '#00D8FF', lightHex: '#0284C7', description: 'Crisp high-contrast cyan (default)' },
   { id: 'amber', name: 'Amber', darkHex: '#F59E0B', lightHex: '#B45309', description: 'Warm studio amber highlight' },
-  { id: 'sky', name: 'Cyan', darkHex: '#00D8FF', lightHex: '#0284C7', description: 'Crisp high-contrast cyan' },
   { id: 'emerald', name: 'Emerald', darkHex: '#22C55E', lightHex: '#047857', description: 'GIS & terrain emerald green' },
   { id: 'coral', name: 'Coral Red', darkHex: '#EF4444', lightHex: '#DC2626', description: 'Vivid highlight crimson' },
   { id: 'indigo', name: 'Cobalt Blue', darkHex: '#60A5FA', lightHex: '#2563EB', description: 'Classic CAD steel blue' },
@@ -272,7 +272,7 @@ export const DEFAULT_UI_PREFS: Readonly<PersistedUiPrefs> = {
   theme: 'obsidian',
   lastDarkTheme: 'obsidian',
   lastLightTheme: 'studio-light',
-  accent: 'amber',
+  accent: 'sky',
   density: 'comfortable',
   viewportBgPreset: 'classic-cad',
   activeWorkbench: 'inspect',

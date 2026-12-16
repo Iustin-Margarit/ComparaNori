@@ -67,7 +67,7 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
       })
     );
     expect(sanitized.theme).toBe('obsidian');
-    expect(sanitized.accent).toBe('amber');
+    expect(sanitized.accent).toBe('sky');
     expect(sanitized.density).toBe('comfortable');
     expect(sanitized.viewportBgPreset).toBe('classic-cad');
     expect(sanitized.activeWorkbench).toBe('inspect');
