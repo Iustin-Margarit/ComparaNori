@@ -1190,7 +1190,54 @@ export const IPC_CHANNELS = {
   GET_RECENT_FILES: 'cnori:get-recent-files',
   OPEN_RECENT_FILE: 'cnori:open-recent-file',
   CLEAR_RECENT_FILES: 'cnori:clear-recent-files',
+  // Desktop project & batch export shell channels
+  BEGIN_PROJECT_SAVE: 'cnori:begin-project-save',
+  COMMIT_PROJECT_SAVE: 'cnori:commit-project-save',
+  ABORT_PROJECT_SAVE: 'cnori:abort-project-save',
+  OPEN_PROJECT_DIALOG: 'cnori:open-project-dialog',
+  EXTRACT_PROJECT: 'cnori:extract-project',
+  CLEANUP_PROJECT_SESSION: 'cnori:cleanup-project-session',
+  CHOOSE_BATCH_EXPORT_PATHS: 'cnori:choose-batch-export-paths',
+  SET_DIRTY_STATE: 'cnori:set-dirty-state',
+  CLOSE_SAVE_REQUESTED: 'cnori:close-save-requested',
+  CONFIRM_CLOSE_NOW: 'cnori:confirm-close-now',
+  CONSUME_LAUNCH_FILES: 'cnori:consume-launch-files',
+  LAUNCH_FILES: 'cnori:launch-files',
 } as const;
+
+export interface ProjectAssetSpec {
+  id: string;
+  ext: 'cnori' | 'glb' | 'json';
+}
+
+export interface BeginProjectSaveResult {
+  token: string;
+  projectPath: string;
+  /** Map from asset id -> main-owned staging file path granted for writing. */
+  assetPaths: Record<string, string>;
+}
+
+export interface ExtractProjectResult {
+  token: string;
+  projectPath: string;
+  manifestJson: string;
+  /** Map from archive entry name (e.g. "assets/c_1.cnori") -> main-extracted path granted for reading. */
+  extractedPaths: Record<string, string>;
+}
+
+export interface BatchExportItemSpec {
+  id: string;
+  name: string;
+  kind: 'pointcloud' | 'mesh';
+  /** Suggested standard file extension without dot (e.g. "laz", "e57", "glb", "obj"). */
+  ext: string;
+}
+
+export interface BatchExportPlan {
+  directory: string;
+  /** Ordered list matching input items with main-sanitized, collision-free, write-granted paths. */
+  targets: Array<{ id: string; filePath: string }>;
+}
 
 export interface RecentFileEntry {
   path: string;
@@ -1437,6 +1484,30 @@ export interface CnoriBridgeApi {
   openRecentFile(filePath: string): Promise<string | null>;
   /** Phase 10.3: clears main's persisted recent-files list. */
   clearRecentFiles(): Promise<void>;
+  /** Single-file project save: dialog + main-owned staging paths granted for native write. */
+  beginProjectSave(defaultName: string, assets: ProjectAssetSpec[]): Promise<BeginProjectSaveResult | null>;
+  /** Packs staged project assets + manifest JSON atomically into the chosen .cnoriproj file. */
+  commitProjectSave(token: string, manifestJson: string): Promise<{ projectPath: string; fileBytes: number }>;
+  /** Cleans up staging files when a project save is cancelled or fails. */
+  abortProjectSave(token: string): Promise<void>;
+  /** Native open dialog filtered to ComparaNori Project (.cnoriproj). */
+  openProjectDialog(): Promise<string | null>;
+  /** Extracts a previously granted .cnoriproj file into a private staging dir and grants reads. */
+  extractProject(projectPath: string): Promise<ExtractProjectResult>;
+  /** Removes staging directory created by extractProject. */
+  cleanupProjectSession(token: string): Promise<void>;
+  /** Folder picker for batch-exporting multiple clouds/meshes in standard formats (LAZ/E57/GLB/OBJ). */
+  chooseBatchExportPaths(items: BatchExportItemSpec[]): Promise<BatchExportPlan | null>;
+  /** Informs main whether the workspace has unsaved edits for close-window confirmation. */
+  setDirtyState(dirty: boolean): Promise<void>;
+  /** Fired when user chooses "Save Project…" in the unsaved-changes close dialog. */
+  onCloseSaveRequested(cb: () => void): () => void;
+  /** Completes a pending window close after the renderer finishes saving. */
+  confirmCloseNow(): Promise<void>;
+  /** Returns & clears any file paths passed via Windows "Open With" / command line on startup. */
+  consumeLaunchFiles(): Promise<string[]>;
+  /** Fired when a second instance forwards files to the running window. */
+  onLaunchFiles(cb: (paths: string[]) => void): () => void;
 
   // ---- H-02 / H-03: job binding (served by the renderer engine client) ----
   /**

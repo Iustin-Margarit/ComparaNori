@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { APP_NAME, CACHE_EXT } from '@shared/appIdentity';
+import { APP_NAME, CACHE_EXT, PROJECT_EXT } from '@shared/appIdentity';
 import {
   Activity,
   BarChart3,
@@ -70,6 +70,11 @@ import {
   setCameraStandardView,
   toggleCameraProjection,
 } from '@ui/actions/workspaceActions';
+import {
+  newSceneAction,
+  openProjectDialogAction,
+  saveProjectAction,
+} from '@ui/actions/projectActions';
 import {
   focusDockPanel,
   openCompareOperator,
@@ -199,15 +204,32 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
             'file',
             'File',
             <>
+              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void newSceneAction())}>
+                <span className="ui-context-icon"><Trash2 size={13} /></span>
+                <span className="ui-context-label">New Empty Scene</span>
+                <span className="ui-context-kbd">Ctrl+N</span>
+              </button>
               <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void openFilesAction())}>
                 <span className="ui-context-icon"><FolderOpen size={13} /></span>
-                <span className="ui-context-label">Open Cloud / Mesh / Vector…</span>
+                <span className="ui-context-label">Open File or Project…</span>
                 <span className="ui-context-kbd">Ctrl+O</span>
               </button>
               <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveSelectedAction())}>
                 <span className="ui-context-icon"><Save size={13} /></span>
-                <span className="ui-context-label">Save As (LAS, E57, PLY, XYZ, PCD)…</span>
+                <span className="ui-context-label">Save / Export Standard (LAS, E57, PLY, OBJ, GLB)…</span>
                 <span className="ui-context-kbd">Ctrl+S</span>
+              </button>
+
+              <div className="ui-context-sep" />
+              <div className="titlebar-dropdown-heading">Whole Workspace &amp; Fast Cache</div>
+              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void openProjectDialogAction())}>
+                <span className="ui-context-icon"><FolderOpen size={13} /></span>
+                <span className="ui-context-label">Open Project (.{PROJECT_EXT})…</span>
+              </button>
+              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveProjectAction())}>
+                <span className="ui-context-icon"><Save size={13} /></span>
+                <span className="ui-context-label">Save Whole Project (.{PROJECT_EXT})…</span>
+                <span className="ui-context-kbd">Ctrl+Shift+S</span>
               </button>
               <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveSelectedCnoriAction())}>
                 <span className="ui-context-icon"><Save size={13} /></span>

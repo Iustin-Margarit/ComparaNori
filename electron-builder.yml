@@ -30,6 +30,12 @@ win:
     - target: portable
       arch:
         - x64
+fileAssociations:
+  - ext: cnoriproj
+    name: ComparaNori Project
+    description: ComparaNori 3D Workspace Project
+    icon: assets/icon.ico
+    role: Editor
 nsis:
   artifactName: "${productName}-${version}-setup-${arch}.${ext}"
   installerIcon: assets/icon.ico

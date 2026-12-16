@@ -1,5 +1,5 @@
 import type { ViewportEngine } from '@engine/viewportEngine';
-import { cloudSaveFileName, defaultCloudExportExt } from '@shared/appIdentity';
+import { PROJECT_EXT, cloudSaveFileName, defaultCloudExportExt } from '@shared/appIdentity';
 import type { StandardView } from '@engine/camera/cadCamera';
 import type {
   Aabb3,
@@ -29,12 +29,14 @@ import { useJobStore } from '@ui/stores/jobStore';
 import { runInUndoGroup } from '@ui/stores/historyStore';
 import { mountRebuiltOctree, releaseNativeNow } from '@ui/stores/nativeResources';
 import {
+  collectSaveableEntityIds,
   displayTransformOf,
   expandGroupSelection,
   isEntityEffectivelyVisible,
   preferredSceneShift,
   useSceneStore,
 } from '@ui/stores/sceneStore';
+import { batchExportSelectionAction, openProjectFromPathAction } from './projectActions';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
 import { commitCloudEdit } from './cloudEdits';
 import { classifyFile, shouldIngest } from './fileRouting';
@@ -139,6 +141,10 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
   const newlyAddedIds: string[] = [];
 
   for (const filePath of paths) {
+    if (filePath.toLowerCase().endsWith(`.${PROJECT_EXT}`)) {
+      await openProjectFromPathAction(filePath);
+      continue;
+    }
     const fname = filePath.split(/[\\/]/).pop() ?? filePath;
     const jid = jobs.startJob(`Open ${fname}`, 'Reading file...');
     try {
@@ -393,19 +399,31 @@ export async function generateSyntheticAction(pointCount: number): Promise<void>
 }
 
 /**
- * 11.0a: the main Save (toolbar, File menu, Ctrl+S). A point cloud is written in an industry format
- * (LAS/LAZ, E57, PLY, XYZ, PCD; the dialog starts on the format it came from); a mesh goes to the
- * mesh exporter. The fast-reopen cache is a separate, optional command.
+ * 11.0a: the main Save (toolbar, File menu, Ctrl+S). Always prioritizes industry-standard formats
+ * usable in CloudCompare, QGIS, Blender, etc.:
+ *   - 1 cloud (directly selected or sole item in a selected folder) -> LAS/LAZ, E57, PLY, XYZ, PCD
+ *   - 1 mesh  (directly selected or sole item in a selected folder) -> OBJ, STL, PLY, GLB
+ *   - 2+ items (multi-selection or multi-item folder) -> batch export all items in standard formats
+ * Saving a single-file workspace snapshot (`.cnoriproj`) or fast `.cnori` cache is optional under File.
  */
 export async function saveSelectedAction(entityId?: string): Promise<void> {
   const scene = useSceneStore.getState();
   // 11.0 review round 2 F-01: the DB Tree menu names the entity it was opened on.
   const ids = entityId ? [entityId] : scene.selectedIds;
-  const sel = ids.map((id) => scene.entities[id]).find((e) => e && (e.kind === 'pointcloud' || e.kind === 'mesh'));
-  if (!sel) {
-    scene.log('warn', 'Select a point cloud or mesh in the DB Tree first, then Save.');
+  const saveableIds = collectSaveableEntityIds(scene.entities, ids);
+  if (saveableIds.length === 0) {
+    scene.log(
+      'warn',
+      'Select a point cloud, mesh, or non-empty folder to save (or use File → Save Project for the whole workspace).'
+    );
     return;
   }
+  if (saveableIds.length > 1) {
+    await batchExportSelectionAction(saveableIds);
+    return;
+  }
+  const sel = scene.entities[saveableIds[0]];
+  if (!sel) return;
   if (sel.kind === 'mesh') {
     await exportSelectedMeshAction(sel.id);
     return;

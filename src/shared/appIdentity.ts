@@ -6,6 +6,8 @@
 export const APP_NAME = 'ComparaNori';
 /** Extension of the app's fast-reopen octree cache, without the dot. */
 export const CACHE_EXT = 'cnori';
+/** Extension of a single-file multi-entity ComparaNori project, without the dot. */
+export const PROJECT_EXT = 'cnoriproj';
 /** Point-cloud export formats, most widely used first (the save dialog lists them in this order). */
 export const CLOUD_EXPORT_FORMATS: ReadonlyArray<{ name: string; extensions: string[] }> = [
   { name: 'LAS / LAZ: airborne & mobile LiDAR standard (.las, .laz)', extensions: ['las', 'laz'] },

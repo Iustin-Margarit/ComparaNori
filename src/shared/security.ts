@@ -145,9 +145,31 @@ export function requireBytes(v: unknown, name: string, maxBytes = 1 << 30): Uint
 
 /** Extensions the app can open; the open dialog filter and the drop grant share this list. */
 export const LOADABLE_EXTENSIONS = [
-  'cnori', 'ply', 'las', 'laz', 'e57', 'pcd', 'ptx', 'xyz', 'txt', 'csv', 'pts', 'asc',
+  'cnoriproj', 'cnori', 'ply', 'las', 'laz', 'e57', 'pcd', 'ptx', 'xyz', 'txt', 'csv', 'pts', 'asc',
   'obj', 'stl', 'gltf', 'glb', 'dxf', 'shp',
 ] as const;
+
+/** Safe archive entry name inside a `.cnoriproj` container (no path traversal, no backslashes). */
+export function isSafeArchiveEntryName(name: string): boolean {
+  if (!name || name.length > 200) return false;
+  if (name.startsWith('/') || name.includes('\\') || name.includes('..')) return false;
+  return /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(name);
+}
+
+/**
+ * Extracts candidate file paths passed on the OS command line (Windows "Open With", double-click
+ * associated file, or drag onto .exe). Flags (`--*`, `-*`) and Electron/app entry args are skipped.
+ */
+export function extractLaunchFileArgs(argv: readonly string[], isPackaged: boolean): string[] {
+  const start = isPackaged ? 1 : 2;
+  const out: string[] = [];
+  for (let i = start; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg || arg.startsWith('-')) continue;
+    if (isGrantableDropPath(arg)) out.push(arg);
+  }
+  return out;
+}
 
 /** Phase 10.3: strictly validates a 6-digit #RRGGBB hex color for window/titlebar overlay IPC. */
 export function requireHexColor(v: unknown, name: string): string {

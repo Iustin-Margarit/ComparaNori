@@ -61,6 +61,33 @@ const shell: ShellApi = {
   openRecentFile: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_RECENT_FILE, filePath),
   clearRecentFiles: () => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_RECENT_FILES),
 
+  beginProjectSave: (defaultName, assets) =>
+    ipcRenderer.invoke(IPC_CHANNELS.BEGIN_PROJECT_SAVE, defaultName, assets),
+  commitProjectSave: (token, manifestJson) =>
+    ipcRenderer.invoke(IPC_CHANNELS.COMMIT_PROJECT_SAVE, token, manifestJson),
+  abortProjectSave: (token) => ipcRenderer.invoke(IPC_CHANNELS.ABORT_PROJECT_SAVE, token),
+  openProjectDialog: () => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PROJECT_DIALOG),
+  extractProject: (projectPath) => ipcRenderer.invoke(IPC_CHANNELS.EXTRACT_PROJECT, projectPath),
+  cleanupProjectSession: (token) => ipcRenderer.invoke(IPC_CHANNELS.CLEANUP_PROJECT_SESSION, token),
+  chooseBatchExportPaths: (items) => ipcRenderer.invoke(IPC_CHANNELS.CHOOSE_BATCH_EXPORT_PATHS, items),
+  setDirtyState: (dirty) => ipcRenderer.invoke(IPC_CHANNELS.SET_DIRTY_STATE, dirty),
+  onCloseSaveRequested: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on(IPC_CHANNELS.CLOSE_SAVE_REQUESTED, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.CLOSE_SAVE_REQUESTED, listener);
+    };
+  },
+  confirmCloseNow: () => ipcRenderer.invoke(IPC_CHANNELS.CONFIRM_CLOSE_NOW),
+  consumeLaunchFiles: () => ipcRenderer.invoke(IPC_CHANNELS.CONSUME_LAUNCH_FILES),
+  onLaunchFiles: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, paths: string[]) => cb(paths);
+    ipcRenderer.on(IPC_CHANNELS.LAUNCH_FILES, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.LAUNCH_FILES, listener);
+    };
+  },
+
   isSmokeTest: () => ipcRenderer.invoke(IPC_CHANNELS.IS_SMOKE_TEST),
   reportSmokeResult: (report: SmokeTestReport) => ipcRenderer.invoke(IPC_CHANNELS.REPORT_SMOKE_RESULT, report),
 };

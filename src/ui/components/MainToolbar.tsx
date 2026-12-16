@@ -28,7 +28,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useHistoryStore } from '@ui/stores/historyStore';
-import { useSceneStore } from '@ui/stores/sceneStore';
+import { collectSaveableEntityIds, useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import {
@@ -90,7 +90,7 @@ export const MainToolbar: React.FC = () => {
   if (zenMode) return null;
 
   const selectedCloudCount = selectedIds.filter((id) => entities[id]?.kind === 'pointcloud').length;
-  const selectedSaveableCount = selectedIds.filter((id) => entities[id]?.kind === 'pointcloud' || entities[id]?.kind === 'mesh').length;
+  const selectedSaveableCount = collectSaveableEntityIds(entities, selectedIds).length;
   const hasSelection = selectedIds.length > 0;
 
   const toggleTool = (mode: typeof activeTool) =>
@@ -113,7 +113,11 @@ export const MainToolbar: React.FC = () => {
           type="button"
           className="tb-btn"
           disabled={selectedSaveableCount === 0}
-          title="Save the selection as LAS/LAZ, E57, PLY, XYZ or PCD (meshes: OBJ, STL, PLY, GLB) (Ctrl+S)"
+          title={
+            selectedSaveableCount > 1
+              ? `Export ${selectedSaveableCount} selected items to a folder in standard formats (Ctrl+S)`
+              : 'Save selection in standard formats: LAS/LAZ, E57, PLY, XYZ, PCD / OBJ, STL, GLB (Ctrl+S)'
+          }
           onClick={() => void saveSelectedAction()}
         >
           <Save size={14} />

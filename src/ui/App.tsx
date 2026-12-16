@@ -23,9 +23,11 @@ import { computeClipBoxParams } from '@engine/tools/interactiveMath';
 import {
   generateSyntheticAction,
   getViewportEngine,
+  openFilesAction,
   requestViewportRemount,
   getViewportReadyEpochMs,
 } from '@ui/actions/workspaceActions';
+import { saveProjectAction } from '@ui/actions/projectActions';
 import { handleAppKeyDown } from '@ui/shortcuts';
 import {
   applyLeftColumnConstraints,
@@ -279,6 +281,46 @@ export const App: React.FC = () => {
         });
       }
     });
+  }, []);
+
+  // Sync unsaved-changes dirty flag to main process, handle close-save requests, and OS "Open With" launch files.
+  useEffect(() => {
+    let lastDirty = useSceneStore.getState().projectDirty;
+    const unsubDirty = useSceneStore.subscribe((state) => {
+      if (state.projectDirty === lastDirty) return;
+      lastDirty = state.projectDirty;
+      if (!isSmokeRef.current && window.cnori?.setDirtyState) {
+        void window.cnori.setDirtyState(lastDirty);
+      }
+    });
+
+    const offCloseSave = window.cnori?.onCloseSaveRequested
+      ? window.cnori.onCloseSaveRequested(() => {
+          void saveProjectAction({ closeAfterSave: true });
+        })
+      : () => {};
+
+    const offLaunch = window.cnori?.onLaunchFiles
+      ? window.cnori.onLaunchFiles((paths) => {
+          if (!isSmokeRef.current && paths.length > 0) {
+            void openFilesAction(paths);
+          }
+        })
+      : () => {};
+
+    if (!isSmokeRef.current && window.cnori?.consumeLaunchFiles) {
+      void window.cnori.consumeLaunchFiles().then((paths) => {
+        if (!isSmokeRef.current && paths.length > 0) {
+          void openFilesAction(paths);
+        }
+      });
+    }
+
+    return () => {
+      unsubDirty();
+      offCloseSave();
+      offLaunch();
+    };
   }, []);
 
   // Global CAD Keyboard Shortcuts (single owner: src/ui/shortcuts.ts)

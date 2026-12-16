@@ -1,12 +1,21 @@
 import { app, BrowserWindow, dialog, ipcMain, screen, session, type IpcMainInvokeEvent } from 'electron';
-import { APP_NAME, CACHE_EXT, cloudExportFiltersFor } from '@shared/appIdentity';
+import { APP_NAME, CACHE_EXT, PROJECT_EXT, cloudExportFiltersFor } from '@shared/appIdentity';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { existsSync, mkdirSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { IPC_CHANNELS, type SmokeTestReport } from '@shared/ipc';
+import {
+  IPC_CHANNELS,
+  type BatchExportItemSpec,
+  type ProjectAssetSpec,
+  type SmokeTestReport,
+} from '@shared/ipc';
 import { ENGINE_IPC } from '@shared/engineProtocol';
 import {
+  extractLaunchFileArgs,
+  IpcArgumentError,
   isAppUrl,
   isGrantableDropPath,
   isPermissionAllowed,
@@ -22,6 +31,7 @@ import {
 } from '@shared/security';
 import { EngineHost } from './engineHost';
 import { prepareCacheDir } from './cnoriCache';
+import { extractProjectArchive, writeProjectArchive } from './projectArchive';
 import { parseSmokeArgs } from './smokeArgs';
 import {
   DEFAULT_WINDOW_STATE,
@@ -119,6 +129,81 @@ const cacheDir = path.join(app.getPath('userData'), 'cnori-cache');
 /** Phase 10.3: H-23-safe recent files allowlist persisted in userData. */
 const recentFiles = new RecentFilesStore(path.join(app.getPath('userData'), 'recent-files.json'));
 
+/** Paths authorized by user action (dialog, drop, recent, OS launch) for `.cnoriproj` extraction. */
+const grantedProjectReadPaths = new Set<string>();
+interface ProjectSaveSession {
+  projectPath: string;
+  stageDir: string;
+  entries: Array<{ id: string; archiveName: string; filePath: string }>;
+}
+const projectSaveSessions = new Map<string, ProjectSaveSession>();
+const projectOpenSessions = new Map<string, string>();
+
+let workspaceDirty = false;
+let allowCloseWithoutPrompt = false;
+let closePromptOpen = false;
+const pendingLaunchFiles: string[] = [];
+
+function recordProjectReadGrants(paths: readonly string[]): void {
+  const suffix = `.${PROJECT_EXT}`;
+  for (const p of paths) {
+    if (p.toLowerCase().endsWith(suffix)) {
+      grantedProjectReadPaths.add(path.resolve(p));
+    }
+  }
+}
+
+async function resolveAndGrantLaunchFiles(argv: readonly string[]): Promise<string[]> {
+  const candidates = extractLaunchFileArgs(argv, app.isPackaged);
+  const existing: string[] = [];
+  for (const c of candidates) {
+    const abs = path.resolve(c);
+    try {
+      if ((await fs.stat(abs)).isFile()) existing.push(abs);
+    } catch {
+      // missing or unreadable launch argument
+    }
+  }
+  if (existing.length > 0) {
+    await engine.grant(existing, 'read');
+    recordProjectReadGrants(existing);
+    if (!isSmokeTest) void recentFiles.record(existing);
+  }
+  return existing;
+}
+
+function cleanupAllProjectSessions(): void {
+  for (const s of projectSaveSessions.values()) {
+    void fs.rm(s.stageDir, { recursive: true, force: true }).catch(() => {});
+  }
+  projectSaveSessions.clear();
+  for (const dir of projectOpenSessions.values()) {
+    void fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+  projectOpenSessions.clear();
+}
+
+// Single-instance lock so Windows "Open With" / double-clicking files opens in the existing window.
+const hasSingleInstanceLock = isSmokeTest ? true : app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+} else if (!isSmokeTest) {
+  app.on('second-instance', (_event, commandLine) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+    void resolveAndGrantLaunchFiles(commandLine).then((files) => {
+      if (files.length === 0) return;
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+        mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES, files);
+      } else {
+        pendingLaunchFiles.push(...files);
+      }
+    });
+  });
+}
+
 const engine = new EngineHost(path.join(__dirname, '..', 'native-host', 'index.js'), (error) => {
   console.error(`[ComparaNori] Fatal native engine error: ${error}`);
   if (isSmokeTest) {
@@ -133,13 +218,14 @@ const engine = new EngineHost(path.join(__dirname, '..', 'native-host', 'index.j
 function registerIpcHandlers(): void {
   handle(IPC_CHANNELS.OPEN_FILE_DIALOG, async () => {
     const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
-      title: 'Open Point Cloud, Triangle Mesh, or .cnori Cache',
+      title: `Open Point Cloud, Mesh, Vector, or ${APP_NAME} Project`,
       properties: ['openFile', 'multiSelections'],
       filters: [
         {
-          name: '3D Point Clouds, Meshes & GIS Vectors',
+          name: 'All Supported 3D Files & Projects',
           extensions: [...LOADABLE_EXTENSIONS],
         },
+        { name: `${APP_NAME} Project (.${PROJECT_EXT})`, extensions: [PROJECT_EXT] },
         { name: 'Terrestrial & LiDAR Scans (E57, PTX, LAS/LAZ, PCD, PLY)', extensions: ['e57', 'ptx', 'las', 'laz', 'pcd', 'ply'] },
         { name: 'Triangle Meshes (OBJ, STL, PLY, glTF/GLB)', extensions: ['obj', 'stl', 'ply', 'gltf', 'glb'] },
         { name: 'GIS Vectors / Contours (DXF, Shapefile)', extensions: ['dxf', 'shp'] },
@@ -148,6 +234,7 @@ function registerIpcHandlers(): void {
     });
     if (res.canceled) return [];
     await engine.grant(res.filePaths, 'read');
+    recordProjectReadGrants(res.filePaths);
     if (!isSmokeTest) void recentFiles.record(res.filePaths);
     return res.filePaths;
   });
@@ -260,6 +347,7 @@ function registerIpcHandlers(): void {
       }
     }
     await engine.grant(existing, 'read');
+    recordProjectReadGrants(existing);
     if (!isSmokeTest && existing.length > 0) void recentFiles.record(existing);
     return existing;
   });
@@ -284,7 +372,10 @@ function registerIpcHandlers(): void {
 
   const openRecentFileHandler = createOpenRecentFileHandler(
     recentFiles,
-    (paths) => engine.grant([...paths], 'read'),
+    async (paths) => {
+      await engine.grant([...paths], 'read');
+      recordProjectReadGrants(paths);
+    },
     isSmokeTest
   );
   handle(IPC_CHANNELS.OPEN_RECENT_FILE, (_event, filePathArg) =>
@@ -292,6 +383,200 @@ function registerIpcHandlers(): void {
   );
 
   handle(IPC_CHANNELS.CLEAR_RECENT_FILES, () => recentFiles.clear());
+
+  // Single-file project save/open (.cnoriproj) — main owns all staging paths & grants.
+  handle(IPC_CHANNELS.BEGIN_PROJECT_SAVE, async (_event, defaultNameArg, assetsArg) => {
+    const defaultName = sanitizeDefaultFileName(defaultNameArg, 'workspace');
+    if (!Array.isArray(assetsArg) || assetsArg.length > 1024) {
+      throw new IpcArgumentError('assets must be an array of at most 1024 items');
+    }
+    const specs: ProjectAssetSpec[] = [];
+    const seenIds = new Set<string>();
+    for (const raw of assetsArg as unknown[]) {
+      if (!raw || typeof raw !== 'object') throw new IpcArgumentError('invalid project asset spec');
+      const id = requireString((raw as { id?: unknown }).id, 'asset.id', 64);
+      const ext = requireString((raw as { ext?: unknown }).ext, 'asset.ext', 16);
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seenIds.has(id)) {
+        throw new IpcArgumentError(`invalid or duplicate asset id '${id}'`);
+      }
+      if (ext !== 'cnori' && ext !== 'glb' && ext !== 'json') {
+        throw new IpcArgumentError(`invalid asset ext '${ext}'`);
+      }
+      seenIds.add(id);
+      specs.push({ id, ext });
+    }
+
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+      title: `Save ${APP_NAME} Project (.${PROJECT_EXT})`,
+      defaultPath: defaultName.endsWith(`.${PROJECT_EXT}`) ? defaultName : `${defaultName}.${PROJECT_EXT}`,
+      filters: [{ name: `${APP_NAME} Project (.${PROJECT_EXT})`, extensions: [PROJECT_EXT] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+
+    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cnori-proj-save-'));
+    const token = crypto.randomBytes(16).toString('hex');
+    const assetPaths: Record<string, string> = {};
+    const entries: ProjectSaveSession['entries'] = [];
+    const writeGrantPaths: string[] = [];
+
+    for (let i = 0; i < specs.length; i++) {
+      const s = specs[i];
+      const fileName = `a_${i}_${s.id}.${s.ext}`;
+      const filePath = path.join(stageDir, fileName);
+      assetPaths[s.id] = filePath;
+      entries.push({ id: s.id, archiveName: `assets/${fileName}`, filePath });
+      writeGrantPaths.push(filePath);
+    }
+
+    if (writeGrantPaths.length > 0) {
+      await engine.grant(writeGrantPaths, 'write');
+    }
+    projectSaveSessions.set(token, { projectPath: res.filePath, stageDir, entries });
+    return { token, projectPath: res.filePath, assetPaths };
+  });
+
+  handle(IPC_CHANNELS.COMMIT_PROJECT_SAVE, async (_event, tokenArg, manifestJsonArg) => {
+    const token = requireString(tokenArg, 'token', 64);
+    const manifestJson = requireString(manifestJsonArg, 'manifestJson', 32 * 1024 * 1024);
+    const session = projectSaveSessions.get(token);
+    if (!session) throw new IpcArgumentError('unknown or expired project save session');
+    projectSaveSessions.delete(token);
+
+    try {
+      const archiveEntries = [
+        { name: 'manifest.json', data: Buffer.from(manifestJson, 'utf8') },
+        ...session.entries.map((e) => ({ name: e.archiveName, filePath: e.filePath })),
+      ];
+      const result = await writeProjectArchive(session.projectPath, archiveEntries);
+      recordProjectReadGrants([session.projectPath]);
+      if (!isSmokeTest) void recentFiles.record([session.projectPath]);
+      return { projectPath: session.projectPath, fileBytes: result.fileBytes };
+    } finally {
+      await fs.rm(session.stageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  handle(IPC_CHANNELS.ABORT_PROJECT_SAVE, async (_event, tokenArg) => {
+    const token = requireString(tokenArg, 'token', 64);
+    const session = projectSaveSessions.get(token);
+    if (!session) return;
+    projectSaveSessions.delete(token);
+    await fs.rm(session.stageDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  handle(IPC_CHANNELS.OPEN_PROJECT_DIALOG, async () => {
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: `Open ${APP_NAME} Project (.${PROJECT_EXT})`,
+      properties: ['openFile'],
+      filters: [{ name: `${APP_NAME} Project (.${PROJECT_EXT})`, extensions: [PROJECT_EXT] }],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const picked = res.filePaths[0];
+    recordProjectReadGrants([picked]);
+    if (!isSmokeTest) void recentFiles.record([picked]);
+    return picked;
+  });
+
+  handle(IPC_CHANNELS.EXTRACT_PROJECT, async (_event, projectPathArg) => {
+    const rawPath = requireString(projectPathArg, 'projectPath', 4096);
+    const resolved = path.resolve(rawPath);
+    if (!grantedProjectReadPaths.has(resolved)) {
+      throw new IpcArgumentError('project path was not authorized by user dialog or drop');
+    }
+    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cnori-proj-open-'));
+    try {
+      const extracted = await extractProjectArchive(resolved, stageDir);
+      const readPaths = Object.values(extracted.extractedPaths);
+      if (readPaths.length > 0) {
+        await engine.grant(readPaths, 'read');
+      }
+      const token = crypto.randomBytes(16).toString('hex');
+      projectOpenSessions.set(token, stageDir);
+      return {
+        token,
+        projectPath: resolved,
+        manifestJson: extracted.manifestJson,
+        extractedPaths: extracted.extractedPaths,
+      };
+    } catch (err) {
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  });
+
+  handle(IPC_CHANNELS.CLEANUP_PROJECT_SESSION, async (_event, tokenArg) => {
+    const token = requireString(tokenArg, 'token', 64);
+    const stageDir = projectOpenSessions.get(token);
+    if (!stageDir) return;
+    projectOpenSessions.delete(token);
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  // Folder / multi-selection batch export in standard formats (LAZ, E57, PLY, XYZ, PCD, OBJ, STL, GLB).
+  const ALLOWED_BATCH_EXTS = new Set(['las', 'laz', 'e57', 'ply', 'xyz', 'pcd', 'obj', 'stl', 'glb']);
+  handle(IPC_CHANNELS.CHOOSE_BATCH_EXPORT_PATHS, async (_event, itemsArg) => {
+    if (!Array.isArray(itemsArg) || itemsArg.length === 0 || itemsArg.length > 512) {
+      throw new IpcArgumentError('items must be a non-empty array of at most 512 entries');
+    }
+    const specs: BatchExportItemSpec[] = [];
+    for (const raw of itemsArg as unknown[]) {
+      if (!raw || typeof raw !== 'object') throw new IpcArgumentError('invalid batch export item');
+      const id = requireString((raw as { id?: unknown }).id, 'item.id', 128);
+      const name = sanitizeDefaultFileName((raw as { name?: unknown }).name, 'item');
+      const kind = (raw as { kind?: unknown }).kind;
+      const ext = requireExtension((raw as { ext?: unknown }).ext);
+      if (kind !== 'pointcloud' && kind !== 'mesh') {
+        throw new IpcArgumentError('item.kind must be pointcloud or mesh');
+      }
+      if (!ALLOWED_BATCH_EXTS.has(ext)) {
+        throw new IpcArgumentError(`unsupported batch export extension '.${ext}'`);
+      }
+      specs.push({ id, name, kind, ext });
+    }
+
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: `Choose Folder to Export ${specs.length} Item(s) in Standard Formats`,
+      buttonLabel: 'Export Here',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const directory = res.filePaths[0];
+
+    const usedLower = new Set<string>();
+    const targets: Array<{ id: string; filePath: string }> = [];
+    for (const s of specs) {
+      const stripped = s.name.replace(/\.[a-z0-9]{1,8}$/i, '') || 'item';
+      let candidate = `${stripped}.${s.ext}`;
+      let n = 2;
+      while (usedLower.has(candidate.toLowerCase())) {
+        candidate = `${stripped}_${n}.${s.ext}`;
+        n++;
+      }
+      usedLower.add(candidate.toLowerCase());
+      targets.push({ id: s.id, filePath: path.join(directory, candidate) });
+    }
+
+    await engine.grant(
+      targets.map((t) => t.filePath),
+      'write'
+    );
+    return { directory, targets };
+  });
+
+  handle(IPC_CHANNELS.SET_DIRTY_STATE, (_event, dirtyArg) => {
+    workspaceDirty = Boolean(dirtyArg);
+  });
+
+  handle(IPC_CHANNELS.CONFIRM_CLOSE_NOW, () => {
+    allowCloseWithoutPrompt = true;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+  });
+
+  handle(IPC_CHANNELS.CONSUME_LAUNCH_FILES, () => {
+    return pendingLaunchFiles.splice(0, pendingLaunchFiles.length);
+  });
 
   handle(IPC_CHANNELS.IS_SMOKE_TEST, () => isSmokeTest);
 
@@ -386,7 +671,38 @@ function createMainWindow(): void {
     mainWindow.on('move', () => captureAndSave(false));
     mainWindow.on('maximize', () => captureAndSave(false));
     mainWindow.on('unmaximize', () => captureAndSave(false));
-    mainWindow.on('close', () => captureAndSave(true));
+    mainWindow.on('close', (e) => {
+      captureAndSave(true);
+      if (!workspaceDirty || allowCloseWithoutPrompt) return;
+      e.preventDefault();
+      if (closePromptOpen || !mainWindow || mainWindow.isDestroyed()) return;
+      closePromptOpen = true;
+      void dialog
+        .showMessageBox(mainWindow, {
+          type: 'warning',
+          buttons: ['Save Project…', "Don't Save", 'Cancel'],
+          defaultId: 0,
+          cancelId: 2,
+          noLink: true,
+          title: 'Unsaved Changes',
+          message: 'You have unsaved changes in your workspace.',
+          detail:
+            'Save your whole workspace as a ComparaNori Project (.cnoriproj) before closing, or discard changes?',
+        })
+        .then(({ response }) => {
+          closePromptOpen = false;
+          if (!mainWindow || mainWindow.isDestroyed()) return;
+          if (response === 1) {
+            allowCloseWithoutPrompt = true;
+            mainWindow.close();
+          } else if (response === 0) {
+            mainWindow.webContents.send(IPC_CHANNELS.CLOSE_SAVE_REQUESTED);
+          }
+        })
+        .catch(() => {
+          closePromptOpen = false;
+        });
+    });
 
     if (initialState.isMaximized) {
       mainWindow.maximize();
@@ -467,6 +783,16 @@ app.whenReady().then(() => {
       .catch((err: unknown) => console.warn('[ComparaNori] Ingest cache sweep failed:', err));
     engine.start();
     registerIpcHandlers();
+    if (!isSmokeTest) {
+      void resolveAndGrantLaunchFiles(process.argv).then((files) => {
+        if (files.length === 0) return;
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
+          mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES, files);
+        } else {
+          pendingLaunchFiles.push(...files);
+        }
+      });
+    }
     createMainWindow();
     void engine
       .whenReady()
@@ -485,7 +811,10 @@ app.whenReady().then(() => {
   }
 });
 
-app.on('before-quit', () => engine.stop());
+app.on('before-quit', () => {
+  cleanupAllProjectSessions();
+  engine.stop();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

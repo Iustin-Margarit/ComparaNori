@@ -28,6 +28,7 @@ import {
 import { CACHE_EXT } from '@shared/appIdentity';
 import {
   canMoveEntities,
+  collectSaveableEntityIds,
   getOrderedChildIds,
   isEntityEffectivelyVisible,
   useSceneStore,
@@ -489,9 +490,24 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'export-mesh',
-        label: 'Export Mesh…',
+        label: 'Export Mesh (OBJ, STL, PLY, GLB)…',
+        shortcut: 'Ctrl+S',
         icon: <Save size={13} />,
         onSelect: () => void exportSelectedMeshAction(ent.id),
+      });
+    } else if (ent.kind === 'group') {
+      const folderSaveable = collectSaveableEntityIds(entities, [ent.id]);
+      items.push({
+        kind: 'item',
+        id: 'export-folder',
+        label:
+          folderSaveable.length > 1
+            ? `Export ${folderSaveable.length} Items (Standard Formats)…`
+            : 'Save Folder Item (Standard Format)…',
+        shortcut: 'Ctrl+S',
+        icon: <Save size={13} />,
+        disabled: folderSaveable.length === 0,
+        onSelect: () => void saveSelectedAction(ent.id),
       });
     }
 

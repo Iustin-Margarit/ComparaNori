@@ -104,6 +104,7 @@ interface ToolState {
   addAnnotation: (ann: Omit<PersistentAnnotation, 'id'>) => string;
   removeAnnotation: (id: string) => void;
   clearAnnotations: () => void;
+  setAnnotations: (annotations: PersistentAnnotation[]) => void;
 
   pushMeasurePoint: (pt: PickedMeasurePoint) => void;
   clearMeasurePoints: () => void;
@@ -245,6 +246,8 @@ export const useToolStore = create<ToolState>((set, get) => ({
       undo: () => set({ annotations: prev }),
     });
   },
+
+  setAnnotations: (annotations) => set({ annotations: [...annotations] }),
 
   pushMeasurePoint: (pt) =>
     set((s) => {

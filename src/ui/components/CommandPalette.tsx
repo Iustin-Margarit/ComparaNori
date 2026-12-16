@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { backdropDismissProps } from '@ui/components/ui/backdropDismiss';
 import { Search } from 'lucide-react';
-import { CACHE_EXT } from '@shared/appIdentity';
+import { CACHE_EXT, PROJECT_EXT } from '@shared/appIdentity';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
 import {
@@ -51,6 +51,12 @@ import {
   reconstructPoissonAction,
   runCsfAction,
 } from '@ui/actions/reconActions';
+import {
+  batchExportSelectionAction,
+  newSceneAction,
+  openProjectDialogAction,
+  saveProjectAction,
+} from '@ui/actions/projectActions';
 
 /**
  * 10.12 P2-10: one palette entry per Operator Dock tool, so every toolbar operator (ICP, Align,
@@ -281,19 +287,49 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return [
       ...entityActions,
       {
+        id: 'new-scene',
+        category: 'File',
+        label: 'New Empty Scene (Clear Workspace)',
+        shortcut: 'Ctrl+N',
+        keywords: 'clear reset empty project workspace',
+        run: () => newSceneAction(),
+      },
+      {
         id: 'open-file',
         category: 'File',
-        label: 'Open Point Cloud / Mesh / .cnori…',
+        label: `Open Point Cloud / Mesh / Project (.${PROJECT_EXT})…`,
         shortcut: 'Ctrl+O',
         run: () => void openFilesAction(),
       },
       {
         id: 'save-as',
         category: 'File',
-        label: 'Save Selected As (LAS, E57, PLY, XYZ, PCD / mesh OBJ, STL)…',
+        label: 'Save / Export Selected in Standard Formats (LAS, E57, PLY, OBJ, GLB)…',
         shortcut: 'Ctrl+S',
-        keywords: 'export las laz e57 ply xyz pcd obj stl',
+        keywords: 'export folder batch las laz e57 ply xyz pcd obj stl glb',
         run: () => void saveSelectedAction(),
+      },
+      {
+        id: 'batch-export',
+        category: 'File',
+        label: 'Batch Export Selected Folder / Items to Standard Formats…',
+        keywords: 'folder group multiple export laz e57 glb cloudcompare',
+        run: () => void batchExportSelectionAction(),
+      },
+      {
+        id: 'save-project',
+        category: 'File',
+        label: `Save Whole Project (.${PROJECT_EXT})…`,
+        shortcut: 'Ctrl+Shift+S',
+        keywords: 'workspace bundle project all folders scene',
+        run: () => void saveProjectAction(),
+      },
+      {
+        id: 'open-project',
+        category: 'File',
+        label: `Open Project (.${PROJECT_EXT})…`,
+        keywords: 'workspace bundle project scene restore',
+        run: () => void openProjectDialogAction(),
       },
       {
         id: 'save-cnori',

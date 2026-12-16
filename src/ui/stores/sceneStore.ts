@@ -242,8 +242,20 @@ interface SceneState {
   logs: LogEntry[];
   commandPaletteOpen: boolean;
   transformModalOpen: boolean;
+  /** True when the workspace has unsaved changes since last New Scene / Save Project / Open Project. */
+  projectDirty: boolean;
+  /** Path of the currently open or last-saved `.cnoriproj` file, if any. */
+  currentProjectPath: string | null;
 
   // Low-level mutators
+  setProjectState: (dirty: boolean, projectPath?: string | null) => void;
+  restoreProjectTree: (params: {
+    entities: Record<string, SceneEntity>;
+    rootOrder: string[];
+    childOrder: Record<string, string[]>;
+    projectPath: string;
+  }) => void;
+  clearScene: () => void;
   setSysInfo: (info: NativeSystemInfo) => void;
   setGpuInfo: (info: GpuCapabilityInfo) => void;
   setStats: (stats: RenderStats) => void;
@@ -520,6 +532,17 @@ export function expandGroupSelection(
   return out;
 }
 
+/** Collects all unique saveable point clouds & meshes from `selectedIds` (recursively expanding folders). */
+export function collectSaveableEntityIds(
+  entities: Readonly<Record<string, SceneEntity>>,
+  selectedIds: readonly string[]
+): string[] {
+  return expandGroupSelection(entities, selectedIds).filter((id) => {
+    const e = entities[id];
+    return e?.kind === 'pointcloud' || e?.kind === 'mesh';
+  });
+}
+
 /** 10.13 L2: a labeled target point placed in the viewport's scene frame. */
 export interface TargetMarker {
   entityId: string;
@@ -632,7 +655,13 @@ const trackSceneOrigin =
         const patch = (typeof partial === 'function' ? (partial as (st: SceneState) => Partial<SceneState>)(s) : partial) as Partial<SceneState>;
         if (!patch || patch.entities === undefined || patch.entities === s.entities) return patch;
         const origin = nextSceneOrigin(s.sceneOrigin, patch.entities, patch.rootOrder ?? s.rootOrder);
-        return origin === s.sceneOrigin ? patch : { ...patch, sceneOrigin: origin };
+        const nextDirty =
+          patch.projectDirty !== undefined
+            ? patch.projectDirty
+            : Object.keys(patch.entities).length > 0;
+        const next: Partial<SceneState> = { ...patch, projectDirty: nextDirty };
+        if (origin !== s.sceneOrigin) next.sceneOrigin = origin;
+        return next;
       }, replace as false | undefined);
     }) as typeof set;
     return config(tracked, get, api);
@@ -688,6 +717,38 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   logs: [],
   commandPaletteOpen: false,
   transformModalOpen: false,
+  projectDirty: false,
+  currentProjectPath: null,
+
+  setProjectState: (projectDirty, projectPath) =>
+    set((s) => ({
+      projectDirty,
+      ...(projectPath !== undefined ? { currentProjectPath: projectPath } : { currentProjectPath: s.currentProjectPath }),
+    })),
+
+  restoreProjectTree: ({ entities, rootOrder, childOrder, projectPath }) => {
+    useHistoryStore.getState().clear();
+    set({
+      entities,
+      rootOrder: [...rootOrder],
+      childOrder: Object.fromEntries(Object.entries(childOrder).map(([k, v]) => [k, [...v]])),
+      selectedIds: rootOrder.length > 0 ? [rootOrder[0]] : [],
+      projectDirty: false,
+      currentProjectPath: projectPath,
+    });
+  },
+
+  clearScene: () => {
+    useHistoryStore.getState().clear();
+    set({
+      entities: {},
+      rootOrder: [],
+      childOrder: {},
+      selectedIds: [],
+      projectDirty: false,
+      currentProjectPath: null,
+    });
+  },
 
   setSysInfo: (sysInfo) => set({ sysInfo }),
   setGpuInfo: (gpuInfo) => set({ gpuInfo }),
@@ -1751,6 +1812,8 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
       selectedIds: [],
       searchQuery: '',
       logs: [],
+      projectDirty: false,
+      currentProjectPath: null,
     });
   },
 })));

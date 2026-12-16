@@ -132,7 +132,9 @@ Get the latest installers from **[GitHub Releases](https://github.com/Iustin-Mar
 
 | Shortcut | Action |
 | :------- | :----- |
-| `Ctrl+O` / `Ctrl+S` | Open file(s) / Save selected entity |
+| `Ctrl+N` | New empty scene (clear workspace) |
+| `Ctrl+O` / `Ctrl+S` | Open file(s) or project / Save or batch-export selection in standard formats |
+| `Ctrl+Shift+S` | Save whole workspace as a single `.cnoriproj` project |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+K` | Command Palette (search any tool, operator, or entity) |
 | `Ctrl+T` | Apply 4&times;4 Transformation dialog |

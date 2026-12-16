@@ -9,6 +9,7 @@ import {
   setCameraStandardView,
   toggleCameraProjection,
 } from '@ui/actions/workspaceActions';
+import { newSceneAction, saveProjectAction } from '@ui/actions/projectActions';
 
 export const ZEN_SHORTCUT_LABEL = 'F11';
 
@@ -100,12 +101,23 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
     useHistoryStore.getState().redo();
     return true;
   }
+  if (ctrl && key === 'n' && !e.shiftKey && !modalOpen) {
+    e.preventDefault();
+    newSceneAction();
+    return true;
+  }
   if (ctrl && key === 'o') {
     e.preventDefault();
     void openFilesAction();
     return true;
   }
-  // 11.0a: Ctrl+S saves the selection in an industry format (LAS/LAZ, E57, PLY, XYZ, PCD).
+  // Ctrl+Shift+S saves the whole workspace as a single .cnoriproj file.
+  if (ctrl && key === 's' && e.shiftKey && !modalOpen) {
+    e.preventDefault();
+    void saveProjectAction();
+    return true;
+  }
+  // 11.0a: Ctrl+S saves/exports the selection in standard industry formats (LAS/LAZ, E57, PLY, XYZ, PCD / OBJ, STL, GLB).
   if (ctrl && key === 's' && !e.shiftKey && !modalOpen) {
     e.preventDefault();
     void saveSelectedAction();
