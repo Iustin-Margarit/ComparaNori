@@ -187,7 +187,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
             {tab === 'appearance' && (
               <>
                 <div className="settings-group">
-                  <div className="settings-group-title">Theme (6 Curated Palettes)</div>
+                  <div className="settings-group-title">Theme ({THEME_LIST.length} Curated Palettes)</div>
                   <div className="theme-gallery">
                     {THEME_LIST.map((t) => {
                       const selected = t.id === theme;

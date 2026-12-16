@@ -326,11 +326,11 @@ function createMainWindow(): void {
       : {}),
     minWidth: MIN_WINDOW_WIDTH,
     minHeight: MIN_WINDOW_HEIGHT,
-    backgroundColor: '#090B0E',
+    backgroundColor: '#16191F',
     title: `${APP_NAME} — 3D Point Cloud & Mesh Studio`,
     titleBarStyle: 'hidden',
     ...(process.platform === 'win32'
-      ? { titleBarOverlay: { color: '#090B0E', symbolColor: '#C8D2E0', height: 32 } }
+      ? { titleBarOverlay: { color: '#16191F', symbolColor: '#C8D0DC', height: 32 } }
       : {}),
     show: false,
     webPreferences: {

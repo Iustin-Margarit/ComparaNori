@@ -283,8 +283,8 @@
 
 .vp-bg-swatch-row {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 5px;
+  grid-template-columns: repeat(9, 1fr);
+  gap: 4px;
 }
 
 .vp-bg-swatch {

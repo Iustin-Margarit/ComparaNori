@@ -69,72 +69,174 @@
   --shadow-modal: 0 22px 56px rgba(15, 23, 42, 0.24), 0 2px 8px rgba(15, 23, 42, 0.10);
 }
 
-/* 3. Titanium (Brushed Industrial Gunmetal Dark) */
+/* 3. Graphite (Default Dark — Neutral Brushed Studio Gunmetal) */
 :root[data-theme='graphite'] {
   color-scheme: dark;
-  --bg-app: #14161a;
-  --bg-panel: #1b1e24;
-  --bg-surface: #22262e;
-  --bg-elevated: #2a2f39;
-  --bg-hover: #333945;
-  --bg-input: #131519;
-  --bg-hud: rgba(24, 27, 33, 0.89);
-  --bg-hud-solid: #1b1e24;
-  --bg-backdrop: rgba(8, 9, 12, 0.70);
-  --border: #353b47;
-  --border-subtle: #282c35;
-  --border-strong: #4d5566;
-  --text-primary: #eceff4;
-  --text-secondary: #a4acb8;
-  --text-muted: #707887;
+  --bg-app: #16191f;
+  --bg-panel: #1e222a;
+  --bg-surface: #262b35;
+  --bg-elevated: #2f3542;
+  --bg-hover: #38404f;
+  --bg-input: #14171d;
+  --bg-hud: rgba(26, 30, 38, 0.90);
+  --bg-hud-solid: #1e222a;
+  --bg-backdrop: rgba(8, 10, 14, 0.70);
+  --border: #3a4150;
+  --border-subtle: #2b313d;
+  --border-strong: #535d70;
+  --text-primary: #eef1f6;
+  --text-secondary: #a8b0be;
+  --text-muted: #757e8f;
   --ok: #22c55e;
   --ok-soft: rgba(34, 197, 94, 0.14);
   --warn: #f59e0b;
   --warn-soft: rgba(245, 158, 11, 0.15);
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.16);
-  --chart-bg: #131519;
-  --chart-grid: rgba(164, 172, 184, 0.15);
-  --chart-axis: #a4acb8;
-  --scroll-thumb: rgba(164, 172, 184, 0.24);
+  --chart-bg: #14171d;
+  --chart-grid: rgba(168, 176, 190, 0.15);
+  --chart-axis: #a8b0be;
+  --scroll-thumb: rgba(168, 176, 190, 0.25);
   --scroll-thumb-hover: var(--accent-border);
   --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.44);
   --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.56);
   --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.68);
 }
 
-/* 4. Avionics (Deep Cockpit Navy Dark) */
+/* 4. Nordic Slate (Rich Cool Steel-Blue Dark) */
 :root[data-theme='midnight'] {
   color-scheme: dark;
-  --bg-app: #070b12;
-  --bg-panel: #0c121e;
-  --bg-surface: #111a2b;
-  --bg-elevated: #172338;
-  --bg-hover: #1e2d48;
-  --bg-input: #080d16;
-  --bg-hud: rgba(10, 16, 28, 0.89);
-  --bg-hud-solid: #0c121e;
-  --bg-backdrop: rgba(3, 6, 12, 0.74);
-  --border: #20304b;
-  --border-subtle: #152136;
-  --border-strong: #324a73;
+  --bg-app: #131b29;
+  --bg-panel: #1b2638;
+  --bg-surface: #233147;
+  --bg-elevated: #2c3d57;
+  --bg-hover: #354967;
+  --bg-input: #101724;
+  --bg-hud: rgba(21, 31, 47, 0.90);
+  --bg-hud-solid: #1b2638;
+  --bg-backdrop: rgba(6, 10, 18, 0.72);
+  --border: #334663;
+  --border-subtle: #24334b;
+  --border-strong: #4a658c;
   --text-primary: #e8f0fa;
-  --text-secondary: #8ea4c4;
-  --text-muted: #5d7394;
+  --text-secondary: #9bb1cf;
+  --text-muted: #6c83a3;
   --ok: #22c55e;
   --ok-soft: rgba(34, 197, 94, 0.14);
   --warn: #f59e0b;
   --warn-soft: rgba(245, 158, 11, 0.15);
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.16);
-  --chart-bg: #080d16;
-  --chart-grid: rgba(142, 164, 196, 0.15);
-  --chart-axis: #8ea4c4;
-  --scroll-thumb: rgba(142, 164, 196, 0.24);
+  --chart-bg: #101724;
+  --chart-grid: rgba(155, 177, 207, 0.16);
+  --chart-axis: #9bb1cf;
+  --scroll-thumb: rgba(155, 177, 207, 0.26);
   --scroll-thumb-hover: var(--accent-border);
-  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.52);
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.62);
-  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.74);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.60);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
+}
+
+/* 5. Warm Charcoal (Low-Blue-Light Warm Espresso Studio Dark) */
+:root[data-theme='warm-dark'] {
+  color-scheme: dark;
+  --bg-app: #1b1917;
+  --bg-panel: #24211e;
+  --bg-surface: #2e2a26;
+  --bg-elevated: #38332e;
+  --bg-hover: #443e38;
+  --bg-input: #171513;
+  --bg-hud: rgba(32, 29, 26, 0.91);
+  --bg-hud-solid: #24211e;
+  --bg-backdrop: rgba(10, 8, 6, 0.72);
+  --border: #463f38;
+  --border-subtle: #332e29;
+  --border-strong: #63594f;
+  --text-primary: #f2efea;
+  --text-secondary: #b7afa4;
+  --text-muted: #847b70;
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --chart-bg: #171513;
+  --chart-grid: rgba(183, 175, 164, 0.15);
+  --chart-axis: #b7afa4;
+  --scroll-thumb: rgba(183, 175, 164, 0.25);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.46);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.58);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.70);
+}
+
+/* 6. CAD Blueprint (Architectural Cobalt-Navy Dark) */
+:root[data-theme='blueprint'] {
+  color-scheme: dark;
+  --bg-app: #0d1e38;
+  --bg-panel: #13294b;
+  --bg-surface: #1a3662;
+  --bg-elevated: #224478;
+  --bg-hover: #2a528f;
+  --bg-input: #0a182e;
+  --bg-hud: rgba(16, 36, 67, 0.91);
+  --bg-hud-solid: #13294b;
+  --bg-backdrop: rgba(4, 10, 22, 0.74);
+  --border: #2c4e82;
+  --border-subtle: #1e3b68;
+  --border-strong: #4672b5;
+  --text-primary: #eaf3ff;
+  --text-secondary: #9ec0ea;
+  --text-muted: #6c92c2;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.15);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.16);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.16);
+  --chart-bg: #0a182e;
+  --chart-grid: rgba(158, 192, 234, 0.18);
+  --chart-axis: #9ec0ea;
+  --scroll-thumb: rgba(158, 192, 234, 0.28);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(2, 8, 20, 0.52);
+  --shadow-popover: 0 12px 32px rgba(2, 8, 20, 0.64);
+  --shadow-modal: 0 24px 64px rgba(2, 8, 20, 0.76);
+}
+
+/* 7. Forest GIS (Deep Pine-Slate Dark for Terrain & Forestry) */
+:root[data-theme='forest'] {
+  color-scheme: dark;
+  --bg-app: #101a17;
+  --bg-panel: #162420;
+  --bg-surface: #1e302a;
+  --bg-elevated: #263c35;
+  --bg-hover: #2f4941;
+  --bg-input: #0d1613;
+  --bg-hud: rgba(19, 32, 28, 0.91);
+  --bg-hud-solid: #162420;
+  --bg-backdrop: rgba(5, 10, 8, 0.72);
+  --border: #2f4a41;
+  --border-subtle: #21362f;
+  --border-strong: #476d60;
+  --text-primary: #e9f4f0;
+  --text-secondary: #9ab8ad;
+  --text-muted: #6a8a7e;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.15);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.16);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --chart-bg: #0d1613;
+  --chart-grid: rgba(154, 184, 173, 0.16);
+  --chart-axis: #9ab8ad;
+  --scroll-thumb: rgba(154, 184, 173, 0.25);
+  --scroll-thumb-hover: var(--accent-border);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.60);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
 }
 
 /* 5. Field Manual (Warm Technical Paper Light) */

@@ -47,7 +47,7 @@
 - **Portable C++20 + Runtime-Dispatched SIMD** — Core binary compiles at baseline **x86-64 SSE2** so 10+ year old CPUs never crash (`SIGILL`-tested under Intel SDE), while hot kernels dispatch dynamically to **AVX2 + FMA3** via `CPUID`. Statically linked CRT — zero `VCRUNTIME140.dll` required.
 - **Double-Precision Global Shift** — Preserves millimeter precision on large UTM / geospatial coordinates across viewing, picking, alignment, comparison, and export.
 - **Full Undo/Redo & Non-Blocking Engine** — Heavy work runs asynchronously in a crash-isolated Electron `utilityProcess` with real progress and cancellation; edits, transforms, filters, visibility, and folder moves are undoable (`Ctrl+Z` / `Ctrl+Y`).
-- **Modern CAD Workspace** — CloudCompare-style DB Tree (drag-and-drop folders & reordering, `Shift`-select, `Isolate`, `Ungroup`, auto-grouped multi-scan `.e57`/`.ptx` imports), 6 Dark/Light themes, and a built-in **offline searchable User Guide (`F1`)**.
+- **Modern CAD Workspace** — CloudCompare-style DB Tree (drag-and-drop folders & reordering, `Shift`-select, `Isolate`, `Ungroup`, auto-grouped multi-scan `.e57`/`.ptx` imports), 9 Dark/Light themes, 9 3D viewport stages, and a built-in **offline searchable User Guide (`F1`)**.
 
 <table>
   <tr>

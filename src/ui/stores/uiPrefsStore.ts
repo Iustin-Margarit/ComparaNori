@@ -4,11 +4,14 @@ export const UI_PREFS_STORAGE_KEY = 'cnori.ui.prefs.v2';
 const LEGACY_UI_PREFS_STORAGE_KEY = 'cnori.ui.prefs.v1';
 
 export type ThemeId =
-  | 'obsidian'
-  | 'studio-light'
   | 'graphite'
+  | 'studio-light'
   | 'midnight'
+  | 'warm-dark'
+  | 'obsidian'
   | 'paper'
+  | 'blueprint'
+  | 'forest'
   | 'high-contrast';
 
 export type AccentId = 'sky' | 'indigo' | 'emerald' | 'amber' | 'coral' | 'mono';
@@ -16,12 +19,15 @@ export type AccentId = 'sky' | 'indigo' | 'emerald' | 'amber' | 'coral' | 'mono'
 export type DensityMode = 'comfortable' | 'compact';
 
 export type ViewportBgPreset =
-  | 'match-theme'
+  | 'classic-cad'
   | 'obsidian-studio'
-  | 'studio-light'
+  | 'steel-mist'
+  | 'nordic-dusk'
+  | 'sky-daylight'
   | 'pure-black'
+  | 'studio-light'
   | 'pure-white'
-  | 'classic-cad';
+  | 'match-theme';
 
 export type WorkbenchId = 'inspect' | 'process' | 'compare' | 'gis';
 export type ProcessSubTab = 'clean' | 'normals' | 'regions' | 'sfcalc';
@@ -78,19 +84,19 @@ export interface ViewportBgMeta {
 
 export const THEME_LIST: readonly ThemeMeta[] = [
   {
-    id: 'obsidian',
-    name: 'Obsidian Dark',
-    shortName: 'Obsidian',
-    description: 'Deep carbon-slate studio dark (default)',
+    id: 'graphite',
+    name: 'Graphite',
+    shortName: 'Graphite',
+    description: 'Neutral brushed studio gunmetal (default)',
     isLight: false,
-    swatchApp: '#090B0E',
-    swatchPanel: '#0E1116',
-    swatchSurface: '#13171F',
-    swatchText: '#EEF2F7',
-    titleBarBg: '#090B0E',
-    titleBarSymbol: '#C8D2E0',
-    bgTop: [0.036, 0.044, 0.056],
-    bgBottom: [0.068, 0.080, 0.102],
+    swatchApp: '#16191F',
+    swatchPanel: '#1E222A',
+    swatchSurface: '#262B35',
+    swatchText: '#EEF1F6',
+    titleBarBg: '#16191F',
+    titleBarSymbol: '#C8D0DC',
+    bgTop: [0.115, 0.130, 0.158],
+    bgBottom: [0.062, 0.070, 0.086],
   },
   {
     id: 'studio-light',
@@ -108,40 +114,55 @@ export const THEME_LIST: readonly ThemeMeta[] = [
     bgBottom: [0.94, 0.96, 0.98],
   },
   {
-    id: 'graphite',
-    name: 'Graphite',
-    shortName: 'Graphite',
-    description: 'Neutral brushed gunmetal CAD dark',
+    id: 'midnight',
+    name: 'Nordic Slate',
+    shortName: 'Nordic',
+    description: 'Rich cool steel-blue dark for LiDAR contrast',
     isLight: false,
-    swatchApp: '#14161A',
-    swatchPanel: '#1B1E24',
-    swatchSurface: '#22262E',
-    swatchText: '#ECEFF4',
-    titleBarBg: '#14161A',
-    titleBarSymbol: '#D0D5DE',
-    bgTop: [0.095, 0.102, 0.114],
-    bgBottom: [0.145, 0.155, 0.172],
+    swatchApp: '#131B29',
+    swatchPanel: '#1B2638',
+    swatchSurface: '#233147',
+    swatchText: '#E8F0FA',
+    titleBarBg: '#131B29',
+    titleBarSymbol: '#BDD0E8',
+    bgTop: [0.075, 0.115, 0.195],
+    bgBottom: [0.036, 0.056, 0.098],
   },
   {
-    id: 'midnight',
-    name: 'Midnight Navy',
-    shortName: 'Midnight',
-    description: 'Deep slate navy for high-contrast LiDAR',
+    id: 'warm-dark',
+    name: 'Warm Charcoal',
+    shortName: 'Charcoal',
+    description: 'Low-blue-light warm espresso studio dark',
     isLight: false,
-    swatchApp: '#070B12',
-    swatchPanel: '#0C121E',
-    swatchSurface: '#111A2B',
-    swatchText: '#E8F0FA',
-    titleBarBg: '#070B12',
-    titleBarSymbol: '#C6D6EC',
-    bgTop: [0.032, 0.048, 0.078],
-    bgBottom: [0.068, 0.096, 0.142],
+    swatchApp: '#1B1917',
+    swatchPanel: '#24211E',
+    swatchSurface: '#2E2A26',
+    swatchText: '#F2EFEA',
+    titleBarBg: '#1B1917',
+    titleBarSymbol: '#D6CFC6',
+    bgTop: [0.132, 0.118, 0.106],
+    bgBottom: [0.066, 0.058, 0.052],
+  },
+  {
+    id: 'obsidian',
+    name: 'Obsidian OLED',
+    shortName: 'Obsidian',
+    description: 'Deep carbon-black for dark-room contrast',
+    isLight: false,
+    swatchApp: '#090B0E',
+    swatchPanel: '#0E1116',
+    swatchSurface: '#13171F',
+    swatchText: '#EEF2F7',
+    titleBarBg: '#090B0E',
+    titleBarSymbol: '#C8D2E0',
+    bgTop: [0.036, 0.044, 0.056],
+    bgBottom: [0.016, 0.020, 0.028],
   },
   {
     id: 'paper',
     name: 'Warm Paper',
     shortName: 'Paper',
-    description: 'Soft warm archival light palette',
+    description: 'Soft warm archival daylight palette',
     isLight: true,
     swatchApp: '#E9E4D9',
     swatchPanel: '#F7F4EC',
@@ -151,6 +172,36 @@ export const THEME_LIST: readonly ThemeMeta[] = [
     titleBarSymbol: '#1A1814',
     bgTop: [0.90, 0.885, 0.85],
     bgBottom: [0.96, 0.948, 0.925],
+  },
+  {
+    id: 'blueprint',
+    name: 'CAD Blueprint',
+    shortName: 'Blueprint',
+    description: 'Architectural cobalt-navy drafting theme',
+    isLight: false,
+    swatchApp: '#0D1E38',
+    swatchPanel: '#13294B',
+    swatchSurface: '#1A3662',
+    swatchText: '#EAF3FF',
+    titleBarBg: '#0D1E38',
+    titleBarSymbol: '#C6DDF8',
+    bgTop: [0.062, 0.145, 0.280],
+    bgBottom: [0.028, 0.068, 0.145],
+  },
+  {
+    id: 'forest',
+    name: 'Forest GIS',
+    shortName: 'Forest',
+    description: 'Deep pine-slate dark for terrain & forestry',
+    isLight: false,
+    swatchApp: '#101A17',
+    swatchPanel: '#162420',
+    swatchSurface: '#1E302A',
+    swatchText: '#E9F4F0',
+    titleBarBg: '#101A17',
+    titleBarSymbol: '#BDD6CC',
+    bgTop: [0.065, 0.118, 0.102],
+    bgBottom: [0.030, 0.055, 0.048],
   },
   {
     id: 'high-contrast',
@@ -186,25 +237,52 @@ export const VIEWPORT_BG_LIST: readonly ViewportBgMeta[] = [
   {
     id: 'classic-cad',
     name: 'Deep Horizon',
-    description: 'Atmospheric steel-blue to midnight CAD stage (default)',
-    cssTop: '#0E3A5C',
-    cssBottom: '#050911',
-    bgTop: [0.055, 0.227, 0.360],
-    bgBottom: [0.020, 0.035, 0.067],
+    description: 'Classic steel-blue to midnight CAD stage (default)',
+    cssTop: '#15466E',
+    cssBottom: '#07111E',
+    bgTop: [0.082, 0.275, 0.431],
+    bgBottom: [0.027, 0.067, 0.118],
   },
   {
     id: 'obsidian-studio',
     name: 'Studio Charcoal',
-    description: 'Neutral slate-to-obsidian studio vignette for color-critical RGB',
-    cssTop: '#1E242E',
-    cssBottom: '#0A0D12',
-    bgTop: [0.118, 0.141, 0.180],
-    bgBottom: [0.039, 0.051, 0.071],
+    description: 'Neutral slate studio vignette for color-true RGB',
+    cssTop: '#2C3340',
+    cssBottom: '#12151B',
+    bgTop: [0.173, 0.200, 0.251],
+    bgBottom: [0.071, 0.082, 0.106],
+  },
+  {
+    id: 'steel-mist',
+    name: 'Steel Mist',
+    description: 'Balanced mid-gray 3D inspection backdrop',
+    cssTop: '#4B5563',
+    cssBottom: '#1F2937',
+    bgTop: [0.294, 0.333, 0.388],
+    bgBottom: [0.122, 0.161, 0.216],
+  },
+  {
+    id: 'nordic-dusk',
+    name: 'Nordic Dusk',
+    description: 'Atmospheric indigo-slate twilight stage',
+    cssTop: '#263452',
+    cssBottom: '#0E1422',
+    bgTop: [0.149, 0.204, 0.322],
+    bgBottom: [0.055, 0.078, 0.133],
+  },
+  {
+    id: 'sky-daylight',
+    name: 'Sky Daylight',
+    description: 'Natural outdoor sky-to-horizon gradient',
+    cssTop: '#4A8FD4',
+    cssBottom: '#CBE2F6',
+    bgTop: [0.290, 0.561, 0.831],
+    bgBottom: [0.796, 0.886, 0.965],
   },
   {
     id: 'pure-black',
     name: 'Pure Black',
-    description: 'Maximum laser / LiDAR contrast',
+    description: 'Maximum laser / LiDAR & scalar contrast',
     cssTop: '#000000',
     cssBottom: '#05070A',
     bgTop: [0.0, 0.0, 0.0],
@@ -212,28 +290,28 @@ export const VIEWPORT_BG_LIST: readonly ViewportBgMeta[] = [
   },
   {
     id: 'studio-light',
-    name: 'Studio Light',
-    description: 'Clean bright drafting gradient',
-    cssTop: '#D5DDE8',
-    cssBottom: '#F4F7FA',
-    bgTop: [0.835, 0.867, 0.910],
-    bgBottom: [0.957, 0.969, 0.980],
+    name: 'Drafting Light',
+    description: 'Clean bright daylight drafting gradient',
+    cssTop: '#CFD9E6',
+    cssBottom: '#F5F8FB',
+    bgTop: [0.812, 0.851, 0.902],
+    bgBottom: [0.961, 0.973, 0.984],
   },
   {
     id: 'pure-white',
     name: 'Pure White',
     description: 'Publication & report screenshots',
     cssTop: '#FFFFFF',
-    cssBottom: '#FAFAFA',
+    cssBottom: '#F8FAFC',
     bgTop: [1.0, 1.0, 1.0],
-    bgBottom: [0.98, 0.98, 0.98],
+    bgBottom: [0.973, 0.980, 0.988],
   },
   {
     id: 'match-theme',
     name: 'Match UI Theme',
     description: 'Syncs 3D viewport background to the active UI chrome theme',
-    cssTop: '#13161C',
-    cssBottom: '#262C38',
+    cssTop: '#1E222A',
+    cssBottom: '#101318',
   },
 ];
 
@@ -269,8 +347,8 @@ export interface PersistedUiPrefs {
 }
 
 export const DEFAULT_UI_PREFS: Readonly<PersistedUiPrefs> = {
-  theme: 'obsidian',
-  lastDarkTheme: 'obsidian',
+  theme: 'graphite',
+  lastDarkTheme: 'graphite',
   lastLightTheme: 'studio-light',
   accent: 'sky',
   density: 'comfortable',
@@ -302,7 +380,7 @@ export function resolveViewportBackground(
       };
     }
   }
-  const t = THEME_BY_ID[theme] ?? THEME_BY_ID.obsidian;
+  const t = THEME_BY_ID[theme] ?? THEME_BY_ID.graphite;
   return {
     bgTop: [t.bgTop[0], t.bgTop[1], t.bgTop[2]],
     bgBottom: [t.bgBottom[0], t.bgBottom[1], t.bgBottom[2]],
@@ -318,7 +396,7 @@ export function isViewportBgLight(preset: ViewportBgPreset, theme: ThemeId): boo
 }
 
 export function getTitleBarOverlayColors(theme: ThemeId): { color: string; symbolColor: string } {
-  const t = THEME_BY_ID[theme] ?? THEME_BY_ID.obsidian;
+  const t = THEME_BY_ID[theme] ?? THEME_BY_ID.graphite;
   return { color: t.titleBarBg, symbolColor: t.titleBarSymbol };
 }
 

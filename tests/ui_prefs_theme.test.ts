@@ -66,7 +66,7 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
         showTelemetryHud: 'yes',
       })
     );
-    expect(sanitized.theme).toBe('obsidian');
+    expect(sanitized.theme).toBe('graphite');
     expect(sanitized.accent).toBe('sky');
     expect(sanitized.density).toBe('comfortable');
     expect(sanitized.viewportBgPreset).toBe('classic-cad');
@@ -94,7 +94,7 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
     expect(parsed).toMatchObject({
       theme: 'paper',
       lastLightTheme: 'paper',
-      lastDarkTheme: 'obsidian',
+      lastDarkTheme: 'graphite',
       accent: 'emerald',
       density: 'compact',
       viewportBgPreset: 'pure-white',
@@ -124,10 +124,10 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
     expect(useUiPrefsStore.getState().theme).toBe('paper');
   });
 
-  it('resolves valid 0..1 RGB viewport backgrounds for all 6 themes and all 6 presets', () => {
-    expect(THEME_LIST).toHaveLength(6);
+  it('resolves valid 0..1 RGB viewport backgrounds for all 9 themes and all 9 presets', () => {
+    expect(THEME_LIST).toHaveLength(9);
     expect(ACCENT_LIST).toHaveLength(6);
-    expect(VIEWPORT_BG_LIST).toHaveLength(6);
+    expect(VIEWPORT_BG_LIST).toHaveLength(9);
 
     for (const t of THEME_LIST) {
       const matched = resolveViewportBackground('match-theme', t.id);
@@ -155,6 +155,9 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
     expect(isViewportBgLight('classic-cad', 'studio-light')).toBe(false);
     expect(isViewportBgLight('classic-cad', 'obsidian')).toBe(false);
     expect(isViewportBgLight('pure-white', 'obsidian')).toBe(true);
+    expect(isViewportBgLight('sky-daylight', 'graphite')).toBe(true);
+    expect(isViewportBgLight('steel-mist', 'studio-light')).toBe(false);
+    expect(isViewportBgLight('nordic-dusk', 'studio-light')).toBe(false);
     expect(isViewportBgLight('match-theme', 'studio-light')).toBe(true);
     expect(isViewportBgLight('match-theme', 'obsidian')).toBe(false);
   });
