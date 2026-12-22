@@ -12,6 +12,8 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -227,6 +229,50 @@ TEST_CASE("H-31: our own PLY writers probe as cloud or mesh", "[h31][ply]") {
     REQUIRE(mprobe.ok);
     CHECK(mprobe.vertex_count == mesh.vertex_count());
     CHECK(mprobe.face_count == mesh.triangle_count());
+  }
+}
+
+TEST_CASE("BL-117: scalar field names never change what a saved PLY means", "[bl117][ply]") {
+  TempDir dir;
+  cnori::PointCloud cloud;
+  const size_t n = 13;
+  cloud.resize_xyz_uninitialized(n);
+  for (size_t i = 0; i < n; ++i) {
+    cloud.x[i] = static_cast<float>(i);
+    cloud.y[i] = 1.0f;
+    cloud.z[i] = 2.0f;
+  }
+  // Written as they were, each of these ended up as a coordinate, a colour, a shortened name or a
+  // second field of the same name.
+  const std::vector<std::pair<std::string, std::string>> fields = {
+      {"x offset", "x_offset"},   {"Dip (deg)", "Dip_(deg)"}, {"x", "scalar_x"},
+      {"red", "scalar_red"},      {"a", "scalar_a"},          {"intensity", "scalar_intensity"},
+      {"my field", "my_field"},   {"my_field", "my_field_2"}, {"tab\tand\nline", "tab_and_line"},
+      {"", "scalar"},             {"roughness", "roughness"}};
+  for (size_t f = 0; f < fields.size(); ++f) {
+    auto& sf = cloud.add_scalar_field(fields[f].first, n);
+    for (size_t i = 0; i < n; ++i) sf.values[i] = static_cast<float>(100 * (f + 1) + i);
+  }
+  cloud.recompute_bounds();
+
+  for (const bool binary : {true, false}) {
+    INFO("binary " << binary);
+    const std::string p = dir.file(binary ? "names bin.ply" : "names ascii.ply");
+    REQUIRE(cnori::save_ply(cloud, p, binary));
+    const auto r = cnori::load_point_cloud(p);
+    REQUIRE(r.ok);
+    REQUIRE(r.clouds.size() == 1);
+    const cnori::PointCloud& c = r.clouds[0];
+    REQUIRE(c.size() == n);
+    CHECK_FALSE(c.has_rgb());
+    CHECK_FALSE(c.has_intensity());
+    REQUIRE(c.scalar_fields.size() == fields.size());
+    for (size_t i = 0; i < n; ++i) REQUIRE(c.x[i] == static_cast<float>(i));
+    for (size_t f = 0; f < fields.size(); ++f) {
+      INFO("field " << fields[f].first);
+      CHECK(c.scalar_fields[f].name == fields[f].second);
+      CHECK(c.scalar_fields[f].values[n - 1] == static_cast<float>(100 * (f + 1) + n - 1));
+    }
   }
 }
 

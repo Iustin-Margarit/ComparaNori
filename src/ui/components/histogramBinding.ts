@@ -39,6 +39,9 @@ export function scalarHudTitle(cloud: HistogramCloudLike): string {
       : displayedHistogramField(cloud);
   if (field === 'Z') return 'Z (M)';
   if (field === 'Intensity') return 'INTENSITY';
+  if (field === 'GpsTime') return 'GPS TIME (S)';
+  if (field === 'TimeStamp') return 'TIMESTAMP (S)';
+  if (field === 'ScanAngle') return 'SCAN ANGLE (°)';
   return field ? field.toUpperCase() : 'SCALAR';
 }
 
@@ -62,19 +65,23 @@ export function initialHistogramField(cloud: HistogramCloudLike, available: read
 export interface KeyedHistogram {
   entityId: string;
   cloudId: number;
+  /** The cloud version it was computed from: an edit, undo or redo changes the values. */
+  version: number;
   field: string;
   result: ScalarHistogramResult;
 }
 
-/** A histogram counts only for the cloud and field it was computed for (never a stale one). */
+/** A histogram counts only for the cloud, version and field it was computed for (never a stale one). */
 export function histogramFor(
   keyed: KeyedHistogram | null,
   entityId: string,
   cloudId: number | null,
+  version: number,
   field: string
 ): ScalarHistogramResult | null {
   if (!keyed || cloudId === null) return null;
   if (keyed.entityId !== entityId || keyed.cloudId !== cloudId || keyed.field !== field) return null;
+  if (keyed.version !== version) return null;
   return keyed.result.valid ? keyed.result : null;
 }
 

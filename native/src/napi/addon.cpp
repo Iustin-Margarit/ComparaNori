@@ -2673,7 +2673,7 @@ public:
     if (mode_ == "spatial" && cloud_) {
       res_ = cnori::subsample_spatial(*cloud_, min_dist_, token_.get(), &reporter);
     } else if (mode_ == "octree" && octree_) {
-      res_ = cnori::subsample_octree_level(*octree_, max_level_, token_.get(), &reporter);
+      res_ = cnori::subsample_octree_level(*octree_, max_level_, token_.get(), &reporter, cloud_.get());
     } else if (cloud_) {
       res_ = cnori::subsample_random(*cloud_, target_count_, seed_, token_.get(), &reporter);
     } else {

@@ -7,75 +7,37 @@
  * single-file whole-workspace snapshot preserving folders, styling, transforms, camera, and picks.
  */
 import { APP_NAME, PROJECT_EXT, defaultCloudExportExt } from '@shared/appIdentity';
-import type {
-  BatchExportItemSpec,
-  CloudDisplaySettings,
-  ProjectAssetSpec,
-} from '@shared/ipc';
-import type { ProjectionMode } from '@engine/camera/cadCamera';
+import type { BatchExportItemSpec, BatchExportPlan, ProjectAssetSpec } from '@shared/ipc';
 import { useAlignResultStore } from '@ui/stores/alignResultStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import {
   IDENTITY_MAT4,
   collectSaveableEntityIds,
   defaultDisplayForOctree,
+  newEntityId,
   useSceneStore,
-  type MeshDisplaySettings,
   type SceneEntity,
-  type VectorLayerData,
 } from '@ui/stores/sceneStore';
+import { carriedScalarField } from '@ui/components/histogramBinding';
 import { notifyToast } from '@ui/stores/toastStore';
-import { useToolStore, type PersistentAnnotation } from '@ui/stores/toolStore';
+import { useToolStore } from '@ui/stores/toolStore';
 import { jobApi } from './jobApi';
-import { getViewportEngine } from './workspaceActions';
+import {
+  buildProjectTree,
+  scalarFieldToRestore,
+  toVec3,
+  transformForShift,
+  type ProjectCameraManifest,
+  type ProjectEntityManifest,
+  type ProjectManifestV1,
+} from './projectManifest';
+import { getViewportEngine, warnExportLosses } from './workspaceActions';
 
-export interface ProjectCameraManifest {
-  target: [number, number, number];
-  yaw: number;
-  pitch: number;
-  distance: number;
-  fovDeg: number;
-  projection: ProjectionMode;
-  sceneRadius: number;
-}
+const fileNameOf = (filePath: string): string => filePath.split(/[\\/]/).pop() ?? '';
 
-export interface ProjectPolylineDataManifest {
-  sourcePath: string;
-  crsWkt: string;
-  polylineCount: number;
-  vertexCount: number;
-  globalShift: [number, number, number];
-  layers: string[];
-  vertices: number[];
-  lineIndices: number[];
-  localBounds: VectorLayerData['geometry']['localBounds'];
-}
-
-export interface ProjectEntityManifest {
-  id: string;
-  kind: SceneEntity['kind'];
-  name: string;
-  parentId: string | null;
-  visible: boolean;
-  expanded: boolean;
-  transform: number[];
-  display: CloudDisplaySettings;
-  meshDisplay?: MeshDisplaySettings;
-  /** Archive entry name inside `.cnoriproj`, e.g. `assets/a_0_ent_1.cnori` */
-  assetEntry?: string;
-  /** Inline vector polyline geometry (DXF/SHP contours). */
-  vectorData?: ProjectPolylineDataManifest;
-}
-
-export interface ProjectManifestV1 {
-  formatVersion: 1;
-  appName: string;
-  savedAt: string;
-  rootOrder: string[];
-  childOrder: Record<string, string[]>;
-  entities: ProjectEntityManifest[];
-  camera?: ProjectCameraManifest;
-  annotations?: PersistentAnnotation[];
+/** The file an entity came from: remembered by a reopened project, whose assets are temporary files. */
+export function entitySourceName(ent: SceneEntity): string {
+  return ent.sourceName ?? fileNameOf(ent.cloudSummary?.sourcePath ?? ent.meshSummary?.sourcePath ?? '');
 }
 
 function defaultMeshExportExt(sourcePath: string): 'glb' | 'obj' | 'stl' | 'ply' {
@@ -92,6 +54,18 @@ function defaultProjectFileName(currentProjectPath: string | null, rootOrder: st
   }
   const first = rootOrder.length > 0 ? entities[rootOrder[0]]?.name : undefined;
   return first ? first.replace(/\.[a-z0-9]{1,8}$/i, '') || 'workspace' : 'workspace';
+}
+
+/**
+ * Annotations are part of a project but live in the tool store: a change to them makes the workspace
+ * unsaved, like any scene edit. Returns the unsubscribe function.
+ */
+export function trackAnnotationEdits(): () => void {
+  return useToolStore.subscribe((s, prev) => {
+    if (s.annotations === prev.annotations) return;
+    const scene = useSceneStore.getState();
+    if (Object.keys(scene.entities).length > 0 && !scene.projectDirty) scene.setProjectState(true);
+  });
 }
 
 /**
@@ -151,7 +125,7 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
         id: ent.id,
         name: ent.name,
         kind: 'pointcloud',
-        ext: defaultCloudExportExt(ent.cloudSummary?.sourcePath ?? ''),
+        ext: defaultCloudExportExt(entitySourceName(ent)),
       });
     } else if (ent.kind === 'mesh') {
       if (ent.meshId == null) {
@@ -162,7 +136,7 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
         id: ent.id,
         name: ent.name,
         kind: 'mesh',
-        ext: defaultMeshExportExt(ent.meshSummary?.sourcePath ?? ''),
+        ext: defaultMeshExportExt(entitySourceName(ent)),
       });
     }
   }
@@ -177,7 +151,13 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
     return false;
   }
 
-  const plan = await window.cnori.chooseBatchExportPaths(specs);
+  let plan: BatchExportPlan | null;
+  try {
+    plan = await window.cnori.chooseBatchExportPaths(specs);
+  } catch (err) {
+    scene.log('error', `Batch export failed: ${err instanceof Error ? err.message : String(err)}`); // e.g. an unreadable folder
+    return false;
+  }
   if (!plan) return false;
 
   const jobs = useJobStore.getState();
@@ -186,7 +166,7 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
     `Writing standard files to ${plan.directory}...`
   );
   const t0 = performance.now();
-  let exported = 0;
+  const exported: Array<{ ent: SceneEntity; filePath: string }> = [];
 
   try {
     const n = plan.targets.length;
@@ -201,18 +181,19 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
 
       if (ent.kind === 'pointcloud' && ent.cloudId != null) {
         await jobApi(jid, from, to).saveCloudFile(ent.cloudId, target.filePath, true);
-        exported++;
+        exported.push({ ent, filePath: target.filePath });
       } else if (ent.kind === 'mesh' && ent.meshId != null) {
         await jobApi(jid, from, to).saveMesh(ent.meshId, target.filePath);
-        exported++;
+        exported.push({ ent, filePath: target.filePath });
       }
     }
 
     const elapsedMs = performance.now() - t0;
     jobs.finishJob(jid, elapsedMs);
-    const msg = `Exported ${exported} file${exported > 1 ? 's' : ''} in standard format(s) to ${plan.directory}`;
+    const msg = `Exported ${exported.length} file${exported.length > 1 ? 's' : ''} in standard format(s) to ${plan.directory}`;
     scene.log('ok', `${msg} (${elapsedMs.toFixed(0)} ms).`);
     notifyToast({ kind: 'success', title: 'Export Complete', message: msg });
+    warnExportLosses(exported);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -248,8 +229,9 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       assetIndex++;
     } else if (ent.kind === 'mesh') {
       if (ent.meshId == null) continue;
-      assets.push({ id: ent.id, ext: 'glb' });
-      entityArchiveName.set(ent.id, `assets/a_${assetIndex}_${ent.id}.glb`);
+      // BL-114: PLY keeps vertex colours and double coordinates; our GLB is positions only.
+      assets.push({ id: ent.id, ext: 'ply' });
+      entityArchiveName.set(ent.id, `assets/a_${assetIndex}_${ent.id}.ply`);
       assetIndex++;
     } else if (ent.kind === 'polylines' && ent.vectorData) {
       // Polylines are stored inline in the manifest (compact JSON); no binary asset needed.
@@ -261,6 +243,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
   if (!begin) return false;
 
   const jobs = useJobStore.getState();
+  const annotationsAtStart = useToolStore.getState().annotations;
   const jid = jobs.startJob(
     `Save Project (${begin.projectPath.split(/[\\/]/).pop()})`,
     'Staging project assets...'
@@ -305,6 +288,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       : undefined;
 
     const latestScene = useSceneStore.getState();
+    const annotations = useToolStore.getState().annotations;
     const manifestEntities: ProjectEntityManifest[] = Object.values(latestScene.entities).map((e) => ({
       id: e.id,
       kind: e.kind,
@@ -318,6 +302,9 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
         ? { meshDisplay: { ...e.meshDisplay, uniformColor: [...e.meshDisplay.uniformColor] } }
         : {}),
       ...(entityArchiveName.has(e.id) ? { assetEntry: entityArchiveName.get(e.id) } : {}),
+      ...(e.octreeMeta?.scalarName ? { scalarField: e.octreeMeta.scalarName } : {}),
+      ...(entitySourceName(e) ? { sourceName: entitySourceName(e) } : {}),
+      ...(e.meshSummary ? { globalShift: [...e.meshSummary.globalShift] as [number, number, number] } : {}),
       ...(e.kind === 'polylines' && e.vectorData
         ? {
             vectorData: {
@@ -345,16 +332,24 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       ),
       entities: manifestEntities,
       camera,
-      annotations: useToolStore.getState().annotations,
+      sceneOrigin: latestScene.sceneOrigin,
+      annotations,
     };
 
     const committed = await window.cnori.commitProjectSave(begin.token, JSON.stringify(manifest));
     const elapsedMs = performance.now() - t0;
     jobs.finishJob(jid, elapsedMs);
 
-    useSceneStore.getState().setProjectState(false, committed.projectPath);
+    // Edits made while the save ran are not in the file (its assets were written one by one from the
+    // start), so the workspace stays unsaved for them.
+    const editedMeanwhile =
+      useSceneStore.getState().entities !== scene.entities || useToolStore.getState().annotations !== annotationsAtStart;
+    useSceneStore.getState().setProjectState(editedMeanwhile, committed.projectPath);
     if (typeof window !== 'undefined' && window.cnori?.setDirtyState) {
-      void window.cnori.setDirtyState(false);
+      void window.cnori.setDirtyState(editedMeanwhile);
+    }
+    if (editedMeanwhile) {
+      scene.log('warn', 'The workspace changed while the project was being saved; save again to include those changes.');
     }
 
     const mb = (committed.fileBytes / (1024 * 1024)).toFixed(1);
@@ -362,7 +357,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
     scene.log('ok', `Saved project ${fname} (${mb} MB, ${manifestEntities.length} items) in ${elapsedMs.toFixed(0)} ms.`);
     notifyToast({ kind: 'success', title: 'Project Saved', message: `${fname} (${mb} MB)` });
 
-    if (opts?.closeAfterSave) {
+    if (opts?.closeAfterSave && !editedMeanwhile) {
       await window.cnori.confirmCloseNow();
     }
     return true;
@@ -414,23 +409,31 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
     // Clear current workspace before loading the project's entities cleanly.
     newSceneAction({ skipConfirm: true });
 
+    // BL-114: the saved ids belong to the session that wrote the file. Keeping them let the next
+    // file opened here take the same id and silently replace a project item, so every item gets a
+    // new one and all references follow.
+    const ids = new Map<string, string>();
+    for (const m of manifest.entities) ids.set(m.id, newEntityId(m.kind === 'group' ? 'grp' : 'ent'));
+    const idOf = (saved: string | null | undefined): string | null => (saved ? (ids.get(saved) ?? null) : null);
+
     const restoredEntities: Record<string, SceneEntity> = {};
     const total = Math.max(1, manifest.entities.length);
 
     for (let i = 0; i < manifest.entities.length; i++) {
       const m = manifest.entities[i];
+      const id = ids.get(m.id)!;
       const from = 0.05 + (i / total) * 0.95;
       const to = 0.05 + ((i + 1) / total) * 0.95;
       jobs.updateJob(jid, { stage: `Loading ${i + 1}/${manifest.entities.length}: ${m.name}` });
 
-      const transform = Array.isArray(m.transform) && m.transform.length === 16 ? [...m.transform] : [...IDENTITY_MAT4];
+      const transform = Array.isArray(m.transform) && m.transform.length === 16 && m.transform.every(Number.isFinite) ? [...m.transform] : [...IDENTITY_MAT4];
 
       if (m.kind === 'group') {
-        restoredEntities[m.id] = {
-          id: m.id,
+        restoredEntities[id] = {
+          id,
           kind: 'group',
           name: m.name,
-          parentId: m.parentId ?? null,
+          parentId: idOf(m.parentId),
           visible: m.visible ?? true,
           expanded: m.expanded ?? true,
           cloudId: null,
@@ -450,33 +453,45 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
       } else if (m.kind === 'pointcloud' && m.assetEntry) {
         const filePath = extracted.extractedPaths[m.assetEntry];
         if (!filePath) throw new Error(`Project is missing cloud asset '${m.assetEntry}'`);
-        const opened = await jobApi(jid, from, to).openCnoriCache(filePath);
+        const mid = from + (to - from) * 0.5;
+        const opened = await jobApi(jid, from, mid).openCnoriCache(filePath);
         const cloud = opened.cloud ?? null;
+        // BL-114: a `.cnori` opens on intensity; show the field the project was saved with.
+        const field = scalarFieldToRestore(m, opened.meta, cloud);
+        const octreeMeta =
+          field && cloud ? (await jobApi(jid, mid, to).buildOctree(cloud.id, { scalarField: field })).meta : opened.meta;
+        let display = m.display ?? defaultDisplayForOctree(octreeMeta);
+        if (m.scalarField && m.scalarField !== carriedScalarField(octreeMeta) && display.colorMode !== 'elevation') {
+          const { scalarDisplayMin, scalarDisplayMax } = defaultDisplayForOctree(octreeMeta);
+          display = { ...display, scalarDisplayMin, scalarDisplayMax }; // the saved range is another field's
+        }
         const labels = cloud?.hasLabels ? await window.cnori.getCloudLabels(cloud.id) : [];
-        restoredEntities[m.id] = {
-          id: m.id,
+        restoredEntities[id] = {
+          id,
           kind: 'pointcloud',
           name: m.name,
-          parentId: m.parentId ?? null,
+          parentId: idOf(m.parentId),
           visible: m.visible ?? true,
           expanded: m.expanded ?? true,
           cloudId: cloud?.id ?? null,
-          octreeMeta: opened.meta,
+          octreeMeta,
           cloudSummary: cloud,
           labels,
           transform,
-          display: m.display ?? defaultDisplayForOctree(opened.meta),
+          display,
+          ...(m.sourceName ? { sourceName: m.sourceName } : {}),
         };
       } else if (m.kind === 'mesh' && m.assetEntry) {
         const filePath = extracted.extractedPaths[m.assetEntry];
         if (!filePath) throw new Error(`Project is missing mesh asset '${m.assetEntry}'`);
         const loadedMesh = await jobApi(jid, from, to).loadMesh(filePath);
         const meshSummary = loadedMesh.mesh;
-        restoredEntities[m.id] = {
-          id: m.id,
+        const savedShift = toVec3(m.globalShift);
+        restoredEntities[id] = {
+          id,
           kind: 'mesh',
           name: m.name,
-          parentId: m.parentId ?? null,
+          parentId: idOf(m.parentId),
           visible: m.visible ?? true,
           expanded: m.expanded ?? true,
           cloudId: null,
@@ -492,7 +507,8 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
             uniformColor: [0.68, 0.78, 0.88],
           },
           labels: [],
-          transform,
+          transform: savedShift ? transformForShift(transform, savedShift, meshSummary.globalShift) : transform,
+          ...(m.sourceName ? { sourceName: m.sourceName } : {}),
           display: m.display ?? {
             colorMode: 'auto',
             colorRamp: 'bgyr',
@@ -503,11 +519,11 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
           },
         };
       } else if (m.kind === 'polylines' && m.vectorData) {
-        restoredEntities[m.id] = {
-          id: m.id,
+        restoredEntities[id] = {
+          id,
           kind: 'polylines',
           name: m.name,
-          parentId: m.parentId ?? null,
+          parentId: idOf(m.parentId),
           visible: m.visible ?? true,
           expanded: m.expanded ?? true,
           cloudId: null,
@@ -540,31 +556,34 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
       }
     }
 
-    // Keep only valid IDs in rootOrder and childOrder
-    const validRoot = (manifest.rootOrder ?? []).filter((id) => Boolean(restoredEntities[id]));
-    for (const ent of Object.values(restoredEntities)) {
-      if (ent.parentId && !restoredEntities[ent.parentId]) {
-        ent.parentId = null;
-      }
-      if (ent.parentId === null && !validRoot.includes(ent.id)) {
-        validRoot.push(ent.id);
-      }
-    }
-    const validChildOrder: Record<string, string[]> = {};
-    for (const [gid, list] of Object.entries(manifest.childOrder ?? {})) {
-      if (!restoredEntities[gid] || !Array.isArray(list)) continue;
-      validChildOrder[gid] = list.filter((cid) => restoredEntities[cid]?.parentId === gid);
-    }
+    const mapIds = (list: unknown): string[] =>
+      Array.isArray(list) ? list.map((x) => idOf(x as string)).filter((x): x is string => x !== null) : [];
+    const { rootOrder, childOrder } = buildProjectTree(
+      restoredEntities,
+      mapIds(manifest.rootOrder),
+      Object.fromEntries(
+        Object.entries(manifest.childOrder ?? {}).flatMap(([gid, list]) => {
+          const g = idOf(gid);
+          return g ? [[g, mapIds(list)]] : [];
+        })
+      )
+    );
 
+    // BL-114: the camera and the annotations were saved in this frame. Items deleted before the save
+    // may have set it, so it cannot be worked out again from the items in the file.
     useSceneStore.getState().restoreProjectTree({
       entities: restoredEntities,
-      rootOrder: validRoot,
-      childOrder: validChildOrder,
+      rootOrder,
+      childOrder,
       projectPath,
+      sceneOrigin: toVec3(manifest.sceneOrigin),
     });
 
     if (Array.isArray(manifest.annotations)) {
-      useToolStore.getState().setAnnotations(manifest.annotations);
+      useToolStore
+        .getState()
+        .setAnnotations(manifest.annotations.map((a) => ({ ...a, entityId: idOf(a.entityId) ?? a.entityId })));
+      useSceneStore.getState().setProjectState(false); // restoring them is not an edit (trackAnnotationEdits)
     }
 
     if (manifest.camera) {
@@ -580,7 +599,7 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
         eng.camera.sceneRadius = c.sceneRadius;
         useSceneStore.getState().setProjection(c.projection);
       }
-    } else if (validRoot.length > 0) {
+    } else if (rootOrder.length > 0) {
       setTimeout(() => {
         getViewportEngine()?.fitToEntities();
       }, 40);

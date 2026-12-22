@@ -1243,8 +1243,8 @@ RansacResult detect_ransac_primitives(
   res.labeled_cloud = working;
   res.labeled_cloud.name = cloud.name + "_RANSAC";
   res.labeled_cloud.enable_rgb_uninitialized(n);
-  res.labeled_cloud.add_scalar_field("PrimitiveID", n);
-  res.labeled_cloud.add_scalar_field("PrimitiveDist", n);
+  res.labeled_cloud.replace_scalar_field("PrimitiveID", n);
+  res.labeled_cloud.replace_scalar_field("PrimitiveDist", n);
   auto& sf_id = *res.labeled_cloud.find_scalar_field("PrimitiveID");
   auto& sf_dist = *res.labeled_cloud.find_scalar_field("PrimitiveDist");
 
@@ -1455,9 +1455,9 @@ FacetsResult extract_facets(
   res.labeled_cloud = cloud;
   res.labeled_cloud.name = cloud.name + "_Facets";
   res.labeled_cloud.enable_rgb_uninitialized(n);
-  res.labeled_cloud.add_scalar_field("FacetID", n);
-  res.labeled_cloud.add_scalar_field("Dip_Deg", n);
-  res.labeled_cloud.add_scalar_field("DipDir_Deg", n);
+  res.labeled_cloud.replace_scalar_field("FacetID", n);
+  res.labeled_cloud.replace_scalar_field("Dip_Deg", n);
+  res.labeled_cloud.replace_scalar_field("DipDir_Deg", n);
   auto& sf_fid = *res.labeled_cloud.find_scalar_field("FacetID");
   auto& sf_dip = *res.labeled_cloud.find_scalar_field("Dip_Deg");
   auto& sf_dir = *res.labeled_cloud.find_scalar_field("DipDir_Deg");
@@ -1752,14 +1752,14 @@ VirtualBroomResult run_virtual_broom(
   res.removed_cloud = extract_subset_simple(cloud, rem_idx, cloud.name + "_BroomClutter");
   if (is_cancelled()) return cancelled_result();
 
-  auto& sf_c = res.clean_cloud.add_scalar_field("BroomDist", clean_idx.size());
+  auto& sf_c = res.clean_cloud.replace_scalar_field("BroomDist", clean_idx.size());
   for (size_t i = 0; i < clean_idx.size(); ++i) {
     const float d = best_dist[clean_idx[i]];
     sf_c.values[i] = std::isfinite(d) ? d : 0.0f;
   }
   sf_c.recompute_stats();
 
-  auto& sf_r = res.removed_cloud.add_scalar_field("BroomDist", rem_idx.size());
+  auto& sf_r = res.removed_cloud.replace_scalar_field("BroomDist", rem_idx.size());
   for (size_t i = 0; i < rem_idx.size(); ++i) {
     const float d = best_dist[rem_idx[i]];
     sf_r.values[i] = std::isfinite(d) ? d : 0.0f;
@@ -1901,7 +1901,7 @@ LabelConnectedSurfacesResult label_connected_surfaces(
       res.labeled_cloud.b[i] = 100;
     }
   }
-  auto& sf_sid = res.labeled_cloud.add_scalar_field("SurfaceID", n);
+  auto& sf_sid = res.labeled_cloud.replace_scalar_field("SurfaceID", n);
   for (size_t i = 0; i < n; ++i) sf_sid.values[i] = -1.0f;
 
   size_t assigned = 0;

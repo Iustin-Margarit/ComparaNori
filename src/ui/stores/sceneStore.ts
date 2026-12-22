@@ -198,6 +198,8 @@ export interface SceneEntity {
   labels: LabeledPoint[];
   transform: number[];
   display: CloudDisplaySettings;
+  /** File name of the original source when the engine only knows a temporary copy (reopened projects). */
+  sourceName?: string;
 }
 
 /** H-34: what a polyline entity keeps of a `VectorLoadResult`. */
@@ -254,6 +256,8 @@ interface SceneState {
     rootOrder: string[];
     childOrder: Record<string, string[]>;
     projectPath: string;
+    /** The scene origin the project was saved with (it stays while any item has a shift). */
+    sceneOrigin?: [number, number, number] | null;
   }) => void;
   clearScene: () => void;
   setSysInfo: (info: NativeSystemInfo) => void;
@@ -363,6 +367,11 @@ interface SceneState {
 }
 
 let nextEntitySeq = 1;
+
+/** A new entity id: unique for the session, never reused. */
+export function newEntityId(prefix: 'ent' | 'grp'): string {
+  return `${prefix}-${nextEntitySeq++}`;
+}
 let nextLogSeq = 1;
 
 function nowTimeStr(): string {
@@ -602,6 +611,11 @@ export function entityGlobalShift(e: SceneEntity): [number, number, number] | un
   }
 }
 
+/** True when the entity was moved in the scene only (gizmo, scene-node transform): its data was not. */
+export function hasUnbakedTransform(e: SceneEntity): boolean {
+  return e.transform.some((v, i) => Math.abs(v - IDENTITY_MAT4[i]) > 1e-9);
+}
+
 /**
  * BL-074: the model matrix that places an entity in the viewport's scene frame,
  * `T(shift − sceneOrigin) · transform`. Use it wherever local coordinates meet viewport world space:
@@ -726,8 +740,9 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
       ...(projectPath !== undefined ? { currentProjectPath: projectPath } : { currentProjectPath: s.currentProjectPath }),
     })),
 
-  restoreProjectTree: ({ entities, rootOrder, childOrder, projectPath }) => {
+  restoreProjectTree: ({ entities, rootOrder, childOrder, projectPath, sceneOrigin }) => {
     useHistoryStore.getState().clear();
+    set({ sceneOrigin: sceneOrigin ?? null });
     set({
       entities,
       rootOrder: [...rootOrder],
@@ -808,12 +823,14 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
     recordUndo = true,
     transform = IDENTITY_MAT4,
   }) => {
-    const id = `ent-${nextEntitySeq++}`;
+    const id = newEntityId('ent');
     const entity: SceneEntity = {
       id,
       kind: 'pointcloud',
       name,
-      parentId,
+      // A job's source folder may have been deleted while it ran: the output goes to the root then,
+      // instead of under a parent the DB Tree cannot show.
+      parentId: parentId !== null && get().entities[parentId] ? parentId : null,
       visible: true,
       expanded: true,
       cloudId,
@@ -864,12 +881,14 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   },
 
   addMeshEntity: ({ name, meshSummary, parentId = null, recordUndo = true, transform = IDENTITY_MAT4 }) => {
-    const id = `ent-${nextEntitySeq++}`;
+    const id = newEntityId('ent');
     const entity: SceneEntity = {
       id,
       kind: 'mesh',
       name,
-      parentId,
+      // A job's source folder may have been deleted while it ran: the output goes to the root then,
+      // instead of under a parent the DB Tree cannot show.
+      parentId: parentId !== null && get().entities[parentId] ? parentId : null,
       visible: true,
       expanded: true,
       cloudId: null,
@@ -933,7 +952,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   },
 
   addPolylineEntity: ({ name, vectorData, parentId = null, recordUndo = true }) => {
-    const id = `ent-${nextEntitySeq++}`;
+    const id = newEntityId('ent');
     const b = vectorData.geometry.localBounds;
     const entity: SceneEntity = {
       id,
@@ -1410,7 +1429,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   },
 
   createGroup: (name = 'New Group', childIds = []) => {
-    const id = `grp-${nextEntitySeq++}`;
+    const id = newEntityId('grp');
     const snap = get().entities;
     const prunedChildren = pruneNestedIds(snap, childIds);
     const prevParents: Record<string, string | null> = {};

@@ -36,11 +36,16 @@ SubsampleResult subsample_spatial(
     const CancellationToken* cancel = nullptr,
     ProgressReporter* progress = nullptr);
 
+/// The points of the octree nodes up to `max_level`. The octree itself only knows position, colour
+/// and intensity; with `cloud`, the cloud it was built from, every attribute is copied (normals,
+/// classification, LAS fields, scalar fields, labels). A `cloud` whose points are not the ones the
+/// octree indexes (moved or edited since) is ignored.
 SubsampleResult subsample_octree_level(
     const OctreeIndex& octree,
     uint32_t max_level,
     const CancellationToken* cancel = nullptr,
-    ProgressReporter* progress = nullptr);
+    ProgressReporter* progress = nullptr,
+    const PointCloud* cloud = nullptr);
 
 // -----------------------------------------------------------------------------
 // 5.2 Outlier & Noise Filtering Suite (SOR, ROR, Plane/Quadric Noise, Duplicates)

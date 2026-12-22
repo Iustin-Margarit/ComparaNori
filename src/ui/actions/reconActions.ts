@@ -3,11 +3,19 @@ import type {
   CsfParams,
   CsfResult,
   Delaunay2d5Params,
+  FacetsParams,
+  FacetsResult,
+  LabelConnectedSurfacesParams,
+  LabelConnectedSurfacesResult,
   MeshSummary,
   OctreeMeta,
   RansacParams,
   RansacResult,
+  RasterizeParams,
+  RasterizeResult,
   ScreenedPoissonParams,
+  VirtualBroomParams,
+  VirtualBroomResult,
 } from '@shared/ipc';
 import { isEntityEffectivelyVisible, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
@@ -39,20 +47,41 @@ function cloudEntity(entityId: string): CloudEntity | null {
   return e as CloudEntity;
 }
 
-/**
- * Builds the octree of a job's output cloud inside the job and adds it to the scene next to
- * `src`, with `src`'s transform: the outputs are in `src`'s local frame (BL-079).
- */
-async function mountJobCloud(api: EngineApi, cloud: CloudSummary, src: SceneEntity): Promise<string> {
-  const oct = await api.buildOctree(cloud.id);
+interface BuiltCloud {
+  cloud: CloudSummary;
+  oct: OctreeMeta;
+}
+
+/** Builds the octrees of a job's output clouds inside the job (nothing is added to the scene yet). */
+async function buildJobClouds(api: EngineApi, clouds: ReadonlyArray<CloudSummary | null | undefined>): Promise<BuiltCloud[]> {
+  const built: BuiltCloud[] = [];
+  for (const cloud of clouds) {
+    if (cloud) built.push({ cloud, oct: (await api.buildOctree(cloud.id)).meta });
+  }
+  return built;
+}
+
+/** Adds an output cloud next to `src`, with its transform: outputs are in `src`'s local frame (BL-079). */
+function addDerivedCloud({ cloud, oct }: BuiltCloud, src: SceneEntity): string {
   return useSceneStore.getState().addPointCloudEntity({
     name: cloud.name,
     cloudId: cloud.id,
-    octreeMeta: oct.meta,
+    octreeMeta: oct,
     cloudSummary: cloud,
     parentId: src.parentId,
     transform: src.transform,
     recordUndo: true,
+  });
+}
+
+/**
+ * Adds everything a run produced as one undo step. Called once all octrees are built, so a run that
+ * fails or is cancelled half way adds nothing (the job then releases what it made).
+ */
+function mountOutputs(label: string, src: SceneEntity, clouds: BuiltCloud[], mesh?: MeshSummary | null): void {
+  runInUndoGroup(`${label} ${src.name}`, () => {
+    for (const c of clouds) addDerivedCloud(c, src);
+    if (mesh) addDerivedMesh(mesh, src);
   });
 }
 
@@ -100,11 +129,7 @@ export async function runCsfAction(entityId: string, params: CsfParams): Promise
     'CSF',
     async (api, mountApi) => {
       const res = await api.runCsf(src.cloudId, params);
-      await mountJobCloud(mountApi, res.groundCloud, src);
-      await mountJobCloud(mountApi, res.offGroundCloud, src);
-      if (res.clothMesh) {
-        addDerivedMesh(res.clothMesh, src);
-      }
+      mountOutputs('CSF', src, await buildJobClouds(mountApi, [res.groundCloud, res.offGroundCloud]), res.clothMesh);
       return res;
     },
     (res) =>
@@ -162,43 +187,109 @@ export async function detectRansacAction(entityId: string, params: RansacParams)
     'RANSAC',
     async (api, mountApi) => {
       const res = await api.detectRansacPrimitives(src.cloudId, params);
-      const labeledOct = await mountApi.buildOctree(res.labeledCloud.id);
-      const subsetBuilt: Array<{ c: CloudSummary; oct: OctreeMeta }> = [];
-      for (const sc of res.subsetClouds) {
-        const oct = await mountApi.buildOctree(sc.id);
-        subsetBuilt.push({ c: sc, oct: oct.meta });
-      }
+      const [labeled, ...subsets] = await buildJobClouds(mountApi, [res.labeledCloud, ...res.subsetClouds]);
       runInUndoGroup(`RANSAC ${src.name}`, () => {
-        const scene = useSceneStore.getState();
-        scene.addPointCloudEntity({
-          name: res.labeledCloud.name,
-          cloudId: res.labeledCloud.id,
-          octreeMeta: labeledOct.meta,
-          cloudSummary: res.labeledCloud,
-          parentId: src.parentId,
-          transform: src.transform,
-          recordUndo: true,
-        });
+        addDerivedCloud(labeled, src);
         const shapeIds: string[] = [];
         for (const m of res.primitiveMeshes) shapeIds.push(addDerivedMesh(m, src));
-        for (const { c, oct } of subsetBuilt) {
-          shapeIds.push(
-            scene.addPointCloudEntity({
-              name: c.name,
-              cloudId: c.id,
-              octreeMeta: oct,
-              cloudSummary: c,
-              parentId: src.parentId,
-              transform: src.transform,
-              recordUndo: true,
-            })
-          );
-        }
+        for (const c of subsets) shapeIds.push(addDerivedCloud(c, src));
         if (shapeIds.length > 1) useSceneStore.getState().createGroup(`${src.name}_RANSAC_Shapes`, shapeIds);
         if (useSceneStore.getState().entities[src.id]) useSceneStore.getState().selectEntity(src.id, false);
       });
       return res;
     },
     (res) => `RANSAC found ${res.primitives.length} primitives (${res.assignedPoints.toLocaleString()} assigned pts) in ${res.elapsedMs.toFixed(1)} ms`
+  );
+}
+
+export async function rasterizeCloudAction(
+  entityId: string,
+  params: RasterizeParams
+): Promise<RasterizeResult | null> {
+  const src = cloudEntity(entityId);
+  if (!src) return null;
+  return runAsJob(
+    '2.5D Rasterize / DEM',
+    'Projecting grid, filling gaps & hillshading...',
+    'Rasterize',
+    async (api, mountApi) => {
+      const res = await api.rasterizeCloud(src.cloudId, params);
+      let clouds: BuiltCloud[];
+      try {
+        clouds = await buildJobClouds(mountApi, [res.rasterCloud]);
+      } catch (err) {
+        // The caller owns the raster, but only sees it when the run succeeds; unlike clouds and
+        // meshes, the job does not collect it (H-07).
+        void window.cnori.removeRaster(res.rasterId);
+        throw err;
+      }
+      mountOutputs('Rasterize', src, clouds, res.rasterMesh);
+      return res;
+    },
+    (res) =>
+      `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} m, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`
+  );
+}
+
+export async function extractFacetsAction(
+  entityId: string,
+  params: FacetsParams
+): Promise<FacetsResult | null> {
+  const src = cloudEntity(entityId);
+  if (!src) return null;
+  return runAsJob(
+    '3D Facets (Dip / Dip-Dir)',
+    'Subdividing & merging coplanar facets...',
+    '3D Facets',
+    async (api, mountApi) => {
+      const res = await api.extractFacets(src.cloudId, params);
+      mountOutputs('3D Facets', src, await buildJobClouds(mountApi, [res.labeledCloud]), res.facetsMesh);
+      return res;
+    },
+    (res) => `Extracted ${res.facets.length} 3D facets in ${res.elapsedMs.toFixed(1)} ms`
+  );
+}
+
+export async function runVirtualBroomAction(
+  entityId: string,
+  params: VirtualBroomParams
+): Promise<VirtualBroomResult | null> {
+  const src = cloudEntity(entityId);
+  if (!src) return null;
+  return runAsJob(
+    'Virtual Broom',
+    'Sweeping surface corridor & separating clutter...',
+    'Virtual Broom',
+    async (api, mountApi) => {
+      const res = await api.runVirtualBroom(src.cloudId, params);
+      mountOutputs(
+        'Virtual Broom',
+        src,
+        await buildJobClouds(mountApi, [res.cleanCloud, res.removedCount > 0 ? res.removedCloud : null])
+      );
+      return res;
+    },
+    (res) =>
+      `Virtual Broom (${res.windowsSwept} windows): ${res.cleanCount.toLocaleString()} clean / ${res.removedCount.toLocaleString()} clutter in ${res.elapsedMs.toFixed(1)} ms`
+  );
+}
+
+export async function labelConnectedSurfacesAction(
+  entityId: string,
+  params: LabelConnectedSurfacesParams
+): Promise<LabelConnectedSurfacesResult | null> {
+  const src = cloudEntity(entityId);
+  if (!src) return null;
+  return runAsJob(
+    'Label Connected Surfaces',
+    'Growing normal-consistent surfaces...',
+    'Label Connected Surfaces',
+    async (api, mountApi) => {
+      const res = await api.labelConnectedSurfaces(src.cloudId, params);
+      mountOutputs('Connected surfaces', src, await buildJobClouds(mountApi, [res.labeledCloud]));
+      return res;
+    },
+    (res) =>
+      `Labeled ${res.surfaces.length} connected surfaces (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
   );
 }

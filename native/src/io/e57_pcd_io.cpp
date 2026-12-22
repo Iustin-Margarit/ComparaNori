@@ -711,6 +711,7 @@ struct E57Scan {
   int c0 = -1, c1 = -1, c2 = -1, finv = -1;
   int fcr = -1, fcg = -1, fcb = -1, fint = -1;
   int fnx = -1, fny = -1, fnz = -1;
+  int fts = -1, ftsinv = -1;
   double rlo = 0, rhi = 255, glo = 0, ghi = 255, blo = 0, bhi = 255;
   uint64_t data_log = 0;  // logical offset of the first packet
   uint64_t sec_end = 0;   // logical end of the section, clamped to the file
@@ -832,6 +833,8 @@ E57Setup setup_e57_scan(
   sc.fny = field_index("normalY");
   sc.fnz = field_index("normalZ");
   sc.has_nrm = sc.fnx >= 0 && sc.fny >= 0 && sc.fnz >= 0;
+  sc.fts = field_index("timeStamp");
+  sc.ftsinv = field_index("isTimeStampInvalid");
 
   // H-13 / H-11b: a record count is only trusted as far as the section can hold it. Each record
   // takes `bits()` in every stored stream, and the streams occupy disjoint bytes, so the sum over
@@ -844,6 +847,10 @@ E57Setup setup_e57_scan(
   if (sc.has_rgb) used[static_cast<size_t>(sc.fcr)] = used[static_cast<size_t>(sc.fcg)] = used[static_cast<size_t>(sc.fcb)] = true;
   if (sc.fint >= 0) used[static_cast<size_t>(sc.fint)] = true;
   if (sc.has_nrm) used[static_cast<size_t>(sc.fnx)] = used[static_cast<size_t>(sc.fny)] = used[static_cast<size_t>(sc.fnz)] = true;
+  if (sc.fts >= 0) {
+    used[static_cast<size_t>(sc.fts)] = true;
+    if (sc.ftsinv >= 0) used[static_cast<size_t>(sc.ftsinv)] = true;
+  }
   uint64_t sum_bits = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
     E57FieldDecoder d;
@@ -907,6 +914,7 @@ E57Setup setup_e57_scan(
   sc.schema.rgb = sc.has_rgb;
   sc.schema.intensity = sc.fint >= 0;
   sc.schema.normals = sc.has_nrm;
+  if (sc.fts >= 0) sc.schema.scalar_fields.push_back("TimeStamp");
   return E57Setup::Ok;
 }
 
@@ -1043,6 +1051,8 @@ struct E57ScanCursor {
   uint64_t packets = 0;
   bool shift_set = false;
   std::array<double, 3> shift{0.0, 0.0, 0.0};
+  bool ts_shift_set = false;
+  double ts_shift = 0.0;
 
   explicit E57ScanCursor(const E57Scan& scan) : sc(&scan) {
     dec.resize(scan.fields.size());
@@ -1058,6 +1068,10 @@ struct E57ScanCursor {
     if (scan.has_nrm) {
       dec[static_cast<size_t>(scan.fnx)].used = dec[static_cast<size_t>(scan.fny)].used =
           dec[static_cast<size_t>(scan.fnz)].used = true;
+    }
+    if (scan.fts >= 0) {
+      dec[static_cast<size_t>(scan.fts)].used = true;
+      if (scan.ftsinv >= 0) dec[static_cast<size_t>(scan.ftsinv)].used = true;
     }
     cur_log = scan.data_log;
     shift_set = !scan.auto_shift;
@@ -1082,6 +1096,7 @@ struct E57ScanCursor {
     float* onx = s.has_nrm ? out.nx.data() : nullptr;
     float* ony = s.has_nrm ? out.ny.data() : nullptr;
     float* onz = s.has_nrm ? out.nz.data() : nullptr;
+    float* ots = (s.fts >= 0 && !out.scalar_fields.empty()) ? out.scalar_fields[0].values.data() : nullptr;
     const Mat4 pm = s.proto.sensor.transform;
 
     auto col = [&](int fi) -> const double* { return fi >= 0 ? scratch[static_cast<size_t>(fi)].data() : nullptr; };
@@ -1106,6 +1121,9 @@ struct E57ScanCursor {
       const double *a0 = col(s.c0), *a1 = col(s.c1), *a2 = col(s.c2), *inv = col(s.finv);
       const double *cr = col(s.fcr), *cg = col(s.fcg), *cb = col(s.fcb), *in = col(s.fint);
       const double *vx = col(s.fnx), *vy = col(s.fny), *vz = col(s.fnz);
+      const double *ts = col(s.fts), *tsinv = col(s.ftsinv);
+      bool tset = ts_shift_set;
+      double tsh = ts_shift;
       for (size_t i = 0; i < k; ++i) {
         if (inv && inv[i] != 0.0) continue;
         double gx = 0.0, gy = 0.0, gz = 0.0;
@@ -1143,6 +1161,19 @@ struct E57ScanCursor {
           onx[n] = static_cast<float>(nx);
           ony[n] = static_cast<float>(ny);
           onz[n] = static_cast<float>(nz);
+        }
+        if (ots) {
+          if (tsinv && tsinv[i] != 0.0) {
+            ots[n] = std::numeric_limits<float>::quiet_NaN();
+          } else {
+            const double tv = ts[i];
+            if (!tset && std::isfinite(tv)) {
+              tsh = (std::abs(tv) > 100'000.0) ? (std::floor(tv / 100.0) * 100.0) : 0.0;
+              ts_shift = tsh;
+              ts_shift_set = tset = true;
+            }
+            ots[n] = static_cast<float>(tv - tsh);
+          }
         }
         ++n;
       }
@@ -1221,6 +1252,7 @@ void prepare_e57_columns(const E57Scan& s, size_t rows, PointCloud& cloud) {
   if (s.has_rgb) cloud.enable_rgb_uninitialized(rows);
   if (s.fint >= 0) cloud.enable_intensity_uninitialized(rows);
   if (s.has_nrm) cloud.enable_normals_uninitialized(rows);
+  if (s.fts >= 0) cloud.add_scalar_field("TimeStamp", rows);
 }
 
 /// Cuts the columns to the `n` valid points, releasing the rows of invalid records when they
@@ -1247,6 +1279,7 @@ void fit_e57_columns(PointCloud& cloud, size_t n) {
   fit(cloud.nx);
   fit(cloud.ny);
   fit(cloud.nz);
+  for (auto& sf : cloud.scalar_fields) fit(sf.values);
 }
 
 std::string e57_truncated_error(uint64_t produced, uint64_t record_count, const std::string& path) {
@@ -1376,6 +1409,7 @@ LoadResult load_e57(
     cloud.global_shift = cur.shift;
     fit_e57_columns(cloud, n);
     if (n > 0) cloud.recompute_bounds();
+    for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
 
     result.clouds.push_back(std::move(cloud));
     if (progress) {
@@ -1423,6 +1457,7 @@ bool save_e57_multi(
     bool has_rgb = false;
     bool has_intensity = false;
     bool has_normals = false;
+    bool has_timestamp = false;
     bool local_pose = false;  // H-11: scanner-local points + pose (else world points, no pose)
     AABB3d stored_bounds;     // bounds of the coordinates as written (cartesianBounds)
   };
@@ -1441,6 +1476,8 @@ bool save_e57_multi(
     info.has_rgb = c.has_rgb();
     info.has_intensity = c.has_intensity();
     info.has_normals = c.has_normals();
+    const ScalarField* sf_ts = c.find_scalar_field("TimeStamp");
+    info.has_timestamp = (sf_ts != nullptr && sf_ts->values.size() == c.size());
     // H-11: a rigid pose is written as the scan pose with scanner-local points (inverse pose),
     // so a re-import applies it exactly once. A non-rigid one cannot be an E57 pose.
     info.local_pose = c.sensor.has_pose && pose_is_rigid(c.sensor.transform);
@@ -1460,11 +1497,12 @@ bool save_e57_multi(
 
     const uint64_t data_phys_offset = writer.current_physical_offset();
 
-    // Bytestreams: X(f64), Y(f64), Z(f64) [, intensity(f32)] [, R(u8), G(u8), B(u8)] [, nx(f32), ny(f32), nz(f32)]
+    // Bytestreams: X(f64), Y(f64), Z(f64) [, intensity(f32)] [, R(u8), G(u8), B(u8)] [, nx(f32), ny(f32), nz(f32)] [, timeStamp(f32)]
     uint16_t bs_count = 3;
     if (info.has_intensity) bs_count += 1;
     if (info.has_rgb) bs_count += 3;
     if (info.has_normals) bs_count += 3;
+    if (info.has_timestamp) bs_count += 1;
 
     // Max chunk size keeps every DataPacket <= ~56 KB (< 65536 E57 packet limit)
     constexpr size_t kChunkPts = 1024;
@@ -1528,6 +1566,7 @@ bool save_e57_multi(
         bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
         bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
       }
+      if (info.has_timestamp) bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
 
       size_t payload_bytes = 6u + bs_count * 2u;
       for (uint16_t l : bs_lens) payload_bytes += l;
@@ -1561,6 +1600,7 @@ bool save_e57_multi(
         writer.write(c.ny.data() + offset, cnt * 4);
         writer.write(c.nz.data() + offset, cnt * 4);
       }
+      if (info.has_timestamp) writer.write(sf_ts->values.data() + offset, cnt * 4);
       if (pkt_pad) writer.write_zeros(pkt_pad);
     }
 
@@ -1656,6 +1696,7 @@ bool save_e57_multi(
       xml << "          <nor:normalY type=\"Float\" precision=\"single\"/>\n";
       xml << "          <nor:normalZ type=\"Float\" precision=\"single\"/>\n";
     }
+    if (info.has_timestamp) xml << "          <timeStamp type=\"Float\" precision=\"single\"/>\n";
     xml << "        </prototype>\n";
     xml << "        <codecs type=\"Vector\" allowHeterogeneousChildren=\"1\"/>\n";
     xml << "      </points>\n";

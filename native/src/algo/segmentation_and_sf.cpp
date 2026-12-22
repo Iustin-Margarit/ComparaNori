@@ -1,3 +1,4 @@
+#include "cnori/cloud_ops.hpp"
 #include "cnori/processing.hpp"
 #include "cnori/kdtree.hpp"
 #include "cnori/platform.hpp"
@@ -178,7 +179,7 @@ SegmentationGroupResult extract_connected_components(
 
   res.region_count = static_cast<uint32_t>(kept_comps.size());
   res.labeled_cloud = clone_cloud(src, src.name + ".components");
-  auto& sf_comp = res.labeled_cloud.add_scalar_field("ComponentID", n);
+  auto& sf_comp = res.labeled_cloud.replace_scalar_field("ComponentID", n);
   std::fill(sf_comp.values.data(), sf_comp.values.data() + n, -1.0f);
 
   if (opts.auto_color) {
@@ -394,7 +395,7 @@ SegmentationGroupResult region_grow_smooth_surfaces(
   });
 
   res.region_count = static_cast<uint32_t>(regions.size());
-  auto& sf_reg = res.labeled_cloud.add_scalar_field("RegionID", n);
+  auto& sf_reg = res.labeled_cloud.replace_scalar_field("RegionID", n);
   std::fill(sf_reg.values.data(), sf_reg.values.data() + n, -1.0f);
 
   if (opts.auto_color) {
@@ -565,34 +566,39 @@ bool resolve_variable_array(const PointCloud& cloud, const std::string& name, st
     else std::fill(dst.begin(), dst.end(), 0.0f);
     return true;
   }
-  // H-12: LAS attributes. GPS time is given relative to the cloud's earliest time, since an f32
-  // cannot hold absolute GPS seconds (~1e9) to better than a minute.
-  if (lo == "return_number" || lo == "number_of_returns" || lo == "scan_angle" || lo == "point_source_id" ||
-      lo == "user_data") {
+  // H-12: LAS attributes (accept both snake_case and camelCase names shown in the UI).
+  if (lo == "return_number" || lo == "returnnumber" ||
+      lo == "number_of_returns" || lo == "numberofreturns" ||
+      lo == "scan_angle" || lo == "scanangle" ||
+      lo == "point_source_id" || lo == "pointsourceid" ||
+      lo == "user_data" || lo == "userdata") {
+    const bool is_ret = (lo == "return_number" || lo == "returnnumber");
+    const bool is_nret = (lo == "number_of_returns" || lo == "numberofreturns");
+    const bool is_ang = (lo == "scan_angle" || lo == "scanangle");
+    const bool is_ps = (lo == "point_source_id" || lo == "pointsourceid");
     if (!cloud.has_las_info()) {
-      std::fill(dst.begin(), dst.end(), (lo == "return_number" || lo == "number_of_returns") ? 1.0f : 0.0f);
+      std::fill(dst.begin(), dst.end(), (is_ret || is_nret) ? 1.0f : 0.0f);
       return true;
     }
     const LasPointInfo* li = cloud.las_info.data();
     for (size_t i = 0; i < n; ++i) {
       const LasPointInfo& p = li[i];
-      dst[i] = lo == "return_number"       ? static_cast<float>(p.return_number())
-             : lo == "number_of_returns"   ? static_cast<float>(p.number_of_returns())
-             : lo == "scan_angle"          ? static_cast<float>(p.scan_angle * 0.006)
-             : lo == "point_source_id"     ? static_cast<float>(p.point_source_id)
-                                           : static_cast<float>(p.user_data);
+      dst[i] = is_ret  ? static_cast<float>(p.return_number())
+             : is_nret ? static_cast<float>(p.number_of_returns())
+             : is_ang  ? static_cast<float>(p.scan_angle * 0.006)
+             : is_ps   ? static_cast<float>(p.point_source_id)
+                       : static_cast<float>(p.user_data);
     }
     return true;
   }
-  if (lo == "gps_time") {
+  if (lo == "gps_time" || lo == "gpstime") {
     if (!cloud.has_gps_time() || n == 0) {
       std::fill(dst.begin(), dst.end(), 0.0f);
       return true;
     }
+    const double shift = compute_gps_time_display_shift(cloud);
     const double* t = cloud.gps_time.data();
-    double t0 = t[0];
-    for (size_t i = 1; i < n; ++i) t0 = t[i] < t0 ? t[i] : t0;
-    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(t[i] - t0);
+    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(t[i] - shift);
     return true;
   }
   if (lo == "pi") {
@@ -992,7 +998,8 @@ SfCalcResult evaluate_sf_expression(
   }
 
   const std::string out_name = output_field_name.empty() ? "SF_Calc" : output_field_name;
-  auto& sf = cloud.add_scalar_field(out_name, cloud.size());
+  // `values` is already evaluated, so an expression may read the field it overwrites ("SF * 2").
+  auto& sf = cloud.replace_scalar_field(out_name, cloud.size());
   std::copy(values.begin(), values.end(), sf.values.data());
   sf.recompute_stats();
 

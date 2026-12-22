@@ -27,7 +27,7 @@ import {
   requestViewportRemount,
   getViewportReadyEpochMs,
 } from '@ui/actions/workspaceActions';
-import { saveProjectAction } from '@ui/actions/projectActions';
+import { saveProjectAction, trackAnnotationEdits } from '@ui/actions/projectActions';
 import { handleAppKeyDown } from '@ui/shortcuts';
 import {
   applyLeftColumnConstraints,
@@ -294,30 +294,27 @@ export const App: React.FC = () => {
       }
     });
 
+    const offAnnotations = trackAnnotationEdits();
+
     const offCloseSave = window.cnori?.onCloseSaveRequested
       ? window.cnori.onCloseSaveRequested(() => {
           void saveProjectAction({ closeAfterSave: true });
         })
       : () => {};
 
-    const offLaunch = window.cnori?.onLaunchFiles
-      ? window.cnori.onLaunchFiles((paths) => {
-          if (!isSmokeRef.current && paths.length > 0) {
-            void openFilesAction(paths);
-          }
-        })
-      : () => {};
-
-    if (!isSmokeRef.current && window.cnori?.consumeLaunchFiles) {
+    // Subscribe first, then fetch what is already waiting: no launch file can fall in between.
+    const openWaitingLaunchFiles = (): void => {
+      if (isSmokeRef.current || !window.cnori?.consumeLaunchFiles) return;
       void window.cnori.consumeLaunchFiles().then((paths) => {
-        if (!isSmokeRef.current && paths.length > 0) {
-          void openFilesAction(paths);
-        }
+        if (paths.length > 0) void openFilesAction(paths);
       });
-    }
+    };
+    const offLaunch = window.cnori?.onLaunchFiles ? window.cnori.onLaunchFiles(openWaitingLaunchFiles) : () => {};
+    openWaitingLaunchFiles();
 
     return () => {
       unsubDirty();
+      offAnnotations();
       offCloseSave();
       offLaunch();
     };

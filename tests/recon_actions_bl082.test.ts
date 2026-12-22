@@ -12,6 +12,7 @@ import { useJobStore } from '@ui/stores/jobStore';
 import { installNativeResourceGc } from '@ui/stores/nativeResources';
 import {
   detectRansacAction,
+  rasterizeCloudAction,
   reconstructDelaunayAction,
   reconstructPoissonAction,
   runCsfAction,
@@ -131,7 +132,7 @@ describe('BL-082: reconstruction quick actions run as jobs', () => {
     expect(bound).toEqual(['0-0.8', '0.8-1', '0.8-1']);
   });
 
-  it('CSF failing on the second octree fails the job and releases only the unmounted cloud', async () => {
+  it('CSF failing on the second octree fails the job, adds nothing and releases both clouds', async () => {
     engine.runCsf = async () => ({
       ok: true,
       groundCloud: cloud(20),
@@ -152,8 +153,56 @@ describe('BL-082: reconstruction quick actions run as jobs', () => {
     const [job] = jobs().jobs;
     expect(job.status).toBe('error');
     expect(job.error).toBe('octree out of memory');
-    expect(entityCloudIds()).toEqual([1, 20]);
-    expect(released).toEqual(['cloud21']);
+    // BL-115: it used to leave the ground cloud behind, without its other half.
+    expect(entityCloudIds()).toEqual([1]);
+    expect(released.sort()).toEqual(['cloud20', 'cloud21', 'octree120']);
+  });
+
+  it('BL-115: the outputs of one CSF run are one undo step', async () => {
+    engine.runCsf = async () => ({
+      ok: true,
+      groundCloud: cloud(20),
+      offGroundCloud: cloud(21),
+      clothMesh: mesh(22),
+      groundCount: 5,
+      offGroundCount: 5,
+      clothCols: 1,
+      clothRows: 1,
+      iterationsRun: 1,
+      elapsedMs: 2,
+    });
+    expect(await runCsfAction(srcId, { preset: 'relief' })).not.toBeNull();
+    expect(entityCloudIds()).toEqual([1, 20, 21]);
+    useHistoryStore.getState().undo();
+    expect(Object.keys(scene().entities)).toEqual([srcId]);
+    useHistoryStore.getState().redo();
+    expect(entityCloudIds()).toEqual([1, 20, 21]);
+    expect(Object.values(scene().entities).some((e) => e.meshId === 22)).toBe(true);
+  });
+
+  it('BL-115: a Rasterize run that fails after the raster was made releases it', async () => {
+    const rasters: number[] = [];
+    engine.removeRaster = async (id) => rasters.push(id as number);
+    engine.rasterizeCloud = async () => ({
+      rasterId: 77,
+      rasterCloud: cloud(40),
+      width: 2,
+      height: 2,
+      gridStep: 1,
+      minHeight: 0,
+      maxHeight: 1,
+      contourCount: 0,
+      elapsedMs: 1,
+    });
+    // Kept: the caller owns the raster of a successful run (GeoTIFF / contour export).
+    expect((await rasterizeCloudAction(srcId, { gridStep: 1 }))?.rasterId).toBe(77);
+    expect(rasters).toEqual([]);
+
+    engine.buildOctree = async () => {
+      throw new Error('[cancelled] octree');
+    };
+    expect(await rasterizeCloudAction(srcId, { gridStep: 1 })).toBeNull();
+    expect(rasters).toEqual([77]);
   });
 
   it('a rejected Delaunay fails its job (no unhandled rejection)', async () => {

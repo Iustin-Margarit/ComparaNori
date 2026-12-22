@@ -19,7 +19,14 @@ import {
   sampleSelectedMeshAction,
   subsampleSelectedAction,
 } from '@ui/actions/workspaceActions';
-import { detectRansacAction, reconstructDelaunayAction } from '@ui/actions/reconActions';
+import {
+  detectRansacAction,
+  extractFacetsAction,
+  labelConnectedSurfacesAction,
+  rasterizeCloudAction,
+  reconstructDelaunayAction,
+  runVirtualBroomAction,
+} from '@ui/actions/reconActions';
 import type { CloudSummary, MeshSummary, OctreeMeta } from '@shared/ipc';
 import type { ViewportEngine } from '../src/engine/viewportEngine';
 
@@ -123,6 +130,39 @@ describe('BL-079: derived entities keep the source transform', () => {
         elapsedMs: 1,
       }),
       reconstructDelaunay2d5: async () => ({ mesh: mesh(nextId++), trimmedTriangles: 0, elapsedMs: 1 }),
+      rasterizeCloud: async () => ({
+        rasterId: 1,
+        width: 4,
+        height: 4,
+        gridStep: 0.5,
+        minHeight: 0,
+        maxHeight: 1,
+        contourCount: 0,
+        rasterCloud: fresh(),
+        rasterMesh: mesh(nextId++),
+        elapsedMs: 1,
+      }),
+      extractFacets: async () => ({
+        facets: [{}],
+        labeledCloud: fresh(),
+        facetsMesh: mesh(nextId++),
+        elapsedMs: 1,
+      }),
+      runVirtualBroom: async () => ({
+        cleanCloud: fresh(),
+        removedCloud: fresh(),
+        cleanCount: 8,
+        removedCount: 2,
+        windowsSwept: 3,
+        elapsedMs: 1,
+      }),
+      labelConnectedSurfaces: async () => ({
+        surfaces: [{}],
+        labeledCloud: fresh(),
+        splitClouds: [],
+        assignedPoints: 10,
+        elapsedMs: 1,
+      }),
       samplePointsOnMesh: async () => ({ cloud: fresh(), elapsedMs: 1 }),
     };
     vi.stubGlobal('window', { cnori: new Proxy({}, { get: (_t, k: string) => engine[k] }) });
@@ -170,6 +210,30 @@ describe('BL-079: derived entities keep the source transform', () => {
     await reconstructDelaunayAction(srcId, {});
     expect(outputs().filter((e) => e.kind === 'mesh')).toHaveLength(2);
     expectAllMoved(4);
+  });
+
+  it('GeoRecon outputs: rasterize cloud+mesh, 3D facets cloud+mesh, virtual broom, connected surfaces', async () => {
+    await rasterizeCloudAction(srcId, {
+      gridStep: 0.5,
+      projectionAxis: 2,
+      heightStat: 'mean',
+      emptyFill: 'linear',
+      generateCloud: true,
+      generateMesh: true,
+      generateHillshade: true,
+      contourInterval: 0,
+    });
+    await extractFacetsAction(srcId, { maxDistance: 0.05, maxAngleDeg: 20, minPoints: 10, generateMesh: true });
+    await runVirtualBroomAction(srcId, { broomWidth: 5, stepLength: 2, aboveThickness: 0.15, belowThickness: 0.15 });
+    await labelConnectedSurfacesAction(srcId, {
+      maxGap: 0.25,
+      maxNormalAngleDeg: 25,
+      minPoints: 10,
+      autoColor: true,
+      splitClouds: false,
+    });
+    expect(outputs().filter((e) => e.kind === 'mesh')).toHaveLength(2);
+    expectAllMoved(7);
   });
 
   it('points sampled on a moved mesh', async () => {

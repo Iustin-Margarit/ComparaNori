@@ -1207,7 +1207,7 @@ export const IPC_CHANNELS = {
 
 export interface ProjectAssetSpec {
   id: string;
-  ext: 'cnori' | 'glb' | 'json';
+  ext: 'cnori' | 'ply' | 'glb' | 'json';
 }
 
 export interface BeginProjectSaveResult {
@@ -1506,8 +1506,11 @@ export interface CnoriBridgeApi {
   confirmCloseNow(): Promise<void>;
   /** Returns & clears any file paths passed via Windows "Open With" / command line on startup. */
   consumeLaunchFiles(): Promise<string[]>;
-  /** Fired when a second instance forwards files to the running window. */
-  onLaunchFiles(cb: (paths: string[]) => void): () => void;
+  /**
+   * Fired when launch files are waiting (a second instance forwarded some, or the startup ones were
+   * resolved late): fetch them with `consumeLaunchFiles`.
+   */
+  onLaunchFiles(cb: () => void): () => void;
 
   // ---- H-02 / H-03: job binding (served by the renderer engine client) ----
   /**

@@ -1,4 +1,5 @@
 #include "cnori/checked_parse.hpp"
+#include "cnori/cloud_ops.hpp"
 #include "cnori/file_io.hpp"
 #include "cnori/io.hpp"
 #include "cnori/mapped_streambuf.hpp"
@@ -836,6 +837,10 @@ LoadResult load_las_laz(
                                    : las_rgb_low_bytes_zero(r16.data(), g16.data(), b16.data(), n)
                                        ? LasMetadata::RgbEncoding::Shift8
                                        : LasMetadata::RgbEncoding::Spec257;
+    }
+
+    if (s.layout.has_gps && n > 0) {
+      cloud.las_meta.gps_time_shift = compute_gps_time_display_shift(cloud);
     }
 
     cloud.recompute_bounds();

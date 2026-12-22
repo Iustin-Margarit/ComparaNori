@@ -1,6 +1,7 @@
 #include "cnori/cloud_registry.hpp"
 
 #include "cnori/cache_budget.hpp"
+#include "cnori/cloud_ops.hpp"
 #include "cnori/kdtree.hpp"
 
 #include <limits>
@@ -301,10 +302,11 @@ CloudSummary CloudRegistry::summarize_cloud(uint32_t id, const PointCloud& cloud
   s.has_sensor_pose = cloud.sensor.has_pose;
   s.grid_cols = cloud.sensor.grid_cols;
   s.grid_rows = cloud.sensor.grid_rows;
-  s.scalar_field_names.reserve(cloud.scalar_fields.size());
+  s.scalar_field_names.reserve(cloud.scalar_fields.size() + 7);
   for (const auto& sf : cloud.scalar_fields) {
     s.scalar_field_names.push_back(sf.name);
   }
+  append_non_constant_builtin_scalar_names(cloud, s.scalar_field_names);
   return s;
 }
 

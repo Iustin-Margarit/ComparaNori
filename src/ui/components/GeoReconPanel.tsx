@@ -25,34 +25,23 @@ import { useSceneStore } from '@ui/stores/sceneStore';
 import { useActiveCloudTarget } from '@ui/stores/activeTarget';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { useJobStore } from '@ui/stores/jobStore';
+import { runInUndoGroup } from '@ui/stores/historyStore';
 import { jobApi } from '../actions/jobApi';
 import {
   detectRansacAction,
+  extractFacetsAction,
+  labelConnectedSurfacesAction,
+  rasterizeCloudAction,
   reconstructDelaunayAction,
   reconstructPoissonAction,
   runCsfAction,
+  runVirtualBroomAction,
 } from '@ui/actions/reconActions';
+import { saveSelectedAction } from '@ui/actions/workspaceActions';
 import { CollapsibleSection, WorkbenchHeader } from '@ui/components/ui';
 import { operatorClouds } from './pairPicker';
 
 type TabId = 'csf' | 'raster' | 'volume' | 'reconstruct' | 'analytics';
-
-async function mountNativeCloud(
-  cloudSummary: import('@shared/ipc').CloudSummary,
-  parentId: string | null = null,
-  transform?: readonly number[]
-): Promise<string> {
-  const oct = await window.cnori.buildOctree(cloudSummary.id);
-  return useSceneStore.getState().addPointCloudEntity({
-    name: cloudSummary.name,
-    cloudId: cloudSummary.id,
-    octreeMeta: oct.meta,
-    cloudSummary,
-    parentId,
-    transform,
-    recordUndo: true,
-  });
-}
 
 export const GeoReconPanel: React.FC = () => {
   const entities = useSceneStore((s) => s.entities);
@@ -199,12 +188,9 @@ export const GeoReconPanel: React.FC = () => {
 
   const handleRasterize = async () => {
     if (!activeCloud?.cloudId) return;
-    const scene = useSceneStore.getState();
-    const jobs = useJobStore.getState();
-    const jid = jobs.startJob('2.5D Rasterize / DEM', 'Projecting grid, filling gaps & hillshading...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).rasterizeCloud(activeCloud.cloudId, {
+      const res = await rasterizeCloudAction(activeCloud.id, {
         gridStep: rastStep,
         projectionAxis: 2,
         heightStat: rastStat,
@@ -214,20 +200,7 @@ export const GeoReconPanel: React.FC = () => {
         generateHillshade: true,
         contourInterval: contourInterval > 0 ? contourInterval : 0,
       });
-      adoptRaster(res);
-      if (res.rasterCloud) await mountNativeCloud(res.rasterCloud, activeCloud.parentId, activeCloud.transform);
-      if (res.rasterMesh) {
-        scene.addMeshEntity({ name: res.rasterMesh.name, meshSummary: res.rasterMesh, parentId: activeCloud.parentId, transform: activeCloud.transform });
-      }
-      jobs.finishJob(jid, res.elapsedMs);
-      scene.log(
-        'ok',
-        `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} m, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      jobs.failJob(jid, msg);
-      scene.log('error', `Rasterize failed: ${msg}`);
+      if (res) adoptRaster(res);
     } finally {
       setBusy(false);
     }
@@ -271,7 +244,7 @@ export const GeoReconPanel: React.FC = () => {
     const jid = jobs.startJob('2.5D Volume Cut/Fill', 'Rasterizing surfaces & integrating volume...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).computeVolume2d5(
+      const res = await jobApi(jid, 0, 0.8).computeVolume2d5(
         groundEnt?.cloudId ?? null,
         ceilEnt.cloudId,
         {
@@ -284,9 +257,21 @@ export const GeoReconPanel: React.FC = () => {
         }
       );
       void window.cnori.removeRaster(res.rasterId); // H-07: the difference grid is not used after this
+      const { diffCloud, diffMesh } = res;
+      const oct = diffCloud ? await jobApi(jid, 0.8, 1).buildOctree(diffCloud.id) : null;
       setVolOut(res);
-      if (res.diffCloud) await mountNativeCloud(res.diffCloud);
-      if (res.diffMesh) scene.addMeshEntity({ name: res.diffMesh.name, meshSummary: res.diffMesh });
+      runInUndoGroup('2.5D volume difference', () => {
+        if (diffCloud && oct) {
+          scene.addPointCloudEntity({
+            name: diffCloud.name,
+            cloudId: diffCloud.id,
+            octreeMeta: oct.meta,
+            cloudSummary: diffCloud,
+            recordUndo: true,
+          });
+        }
+        if (diffMesh) scene.addMeshEntity({ name: diffMesh.name, meshSummary: diffMesh });
+      });
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
@@ -351,28 +336,15 @@ export const GeoReconPanel: React.FC = () => {
 
   const handleFacets = async () => {
     if (!activeCloud?.cloudId) return;
-    const scene = useSceneStore.getState();
-    const jobs = useJobStore.getState();
-    const jid = jobs.startJob('3D Facets (Dip / Dip-Dir)', 'Subdividing & merging coplanar facets...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).extractFacets(activeCloud.cloudId, {
+      const res = await extractFacetsAction(activeCloud.id, {
         maxDistance: facetDist,
         maxAngleDeg: facetAngle,
         minPoints: facetMinPts,
         generateMesh: true,
       });
-      setFacetsOut(res);
-      await mountNativeCloud(res.labeledCloud, activeCloud.parentId, activeCloud.transform);
-      if (res.facetsMesh) {
-        scene.addMeshEntity({ name: res.facetsMesh.name, meshSummary: res.facetsMesh, parentId: activeCloud.parentId, transform: activeCloud.transform });
-      }
-      jobs.finishJob(jid, res.elapsedMs);
-      scene.log('ok', `Extracted ${res.facets.length} 3D facets in ${res.elapsedMs.toFixed(1)} ms`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      jobs.failJob(jid, msg);
-      scene.log('error', `3D Facets failed: ${msg}`);
+      if (res) setFacetsOut(res);
     } finally {
       setBusy(false);
     }
@@ -380,29 +352,15 @@ export const GeoReconPanel: React.FC = () => {
 
   const handleVirtualBroom = async () => {
     if (!activeCloud?.cloudId) return;
-    const scene = useSceneStore.getState();
-    const jobs = useJobStore.getState();
-    const jid = jobs.startJob('Virtual Broom', 'Sweeping surface corridor & separating clutter...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).runVirtualBroom(activeCloud.cloudId, {
+      const res = await runVirtualBroomAction(activeCloud.id, {
         broomWidth,
         stepLength: broomStep,
         aboveThickness: broomThick,
         belowThickness: broomThick,
       });
-      setBroomOut(res);
-      await mountNativeCloud(res.cleanCloud, activeCloud.parentId, activeCloud.transform);
-      if (res.removedCount > 0) await mountNativeCloud(res.removedCloud, activeCloud.parentId, activeCloud.transform);
-      jobs.finishJob(jid, res.elapsedMs);
-      scene.log(
-        'ok',
-        `Virtual Broom (${res.windowsSwept} windows): ${res.cleanCount.toLocaleString()} clean / ${res.removedCount.toLocaleString()} clutter in ${res.elapsedMs.toFixed(1)} ms`
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      jobs.failJob(jid, msg);
-      scene.log('error', `Virtual Broom failed: ${msg}`);
+      if (res) setBroomOut(res);
     } finally {
       setBusy(false);
     }
@@ -410,41 +368,18 @@ export const GeoReconPanel: React.FC = () => {
 
   const handleLabelSurfaces = async () => {
     if (!activeCloud?.cloudId) return;
-    const scene = useSceneStore.getState();
-    const jobs = useJobStore.getState();
-    const jid = jobs.startJob('Label Connected Surfaces', 'Growing normal-consistent surfaces...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).labelConnectedSurfaces(activeCloud.cloudId, {
+      const res = await labelConnectedSurfacesAction(activeCloud.id, {
         maxGap: surfGap,
         maxNormalAngleDeg: surfAngle,
         minPoints: surfMinPts,
         autoColor: true,
         splitClouds: false,
       });
-      setSurfOut(res);
-      await mountNativeCloud(res.labeledCloud, activeCloud.parentId, activeCloud.transform);
-      jobs.finishJob(jid, res.elapsedMs);
-      scene.log('ok', `Labeled ${res.surfaces.length} connected surfaces (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      jobs.failJob(jid, msg);
-      scene.log('error', `Label Connected Surfaces failed: ${msg}`);
+      if (res) setSurfOut(res);
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleExportCloudFormat = async () => {
-    if (!activeCloud?.cloudId) return;
-    const scene = useSceneStore.getState();
-    const outPath = await window.cnori.saveGisDialog(`${activeCloud.name}.e57`, 'cloud');
-    if (!outPath) return;
-    try {
-      const res = await window.cnori.saveCloudFile(activeCloud.cloudId, outPath, true);
-      scene.log('ok', `Exported ${activeCloud.name} -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`);
-    } catch (err) {
-      scene.log('error', `Cloud export failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -465,7 +400,7 @@ export const GeoReconPanel: React.FC = () => {
             <button
               type="button"
               className="btn-compact"
-              onClick={() => void handleExportCloudFormat()}
+              onClick={() => void saveSelectedAction(activeCloud.id)}
               title="Export as E57, PCD, PLY, LAS/LAZ, XYZ"
             >
               <Download size={12} />

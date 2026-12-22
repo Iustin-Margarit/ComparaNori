@@ -267,6 +267,9 @@ if(CNORI_BUILD_TESTS)
   tests/test_review_11_0_u.cpp
     tests/test_gltf_bl055.cpp
     tests/test_laz_direct_bl077.cpp
+    tests/test_las_e57_scalars.cpp
+    tests/test_e57_bl056.cpp
+    tests/test_operator_outputs_bl112.cpp
   )
   target_link_libraries(cnori_tests PRIVATE cnori_core Catch2::Catch2WithMain)
   target_compile_definitions(cnori_tests PRIVATE CNORI_REPO_ROOT_STR="${CNORI_REPO_ROOT_CMAKE}")

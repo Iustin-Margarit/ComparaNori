@@ -81,7 +81,7 @@ const shell: ShellApi = {
   confirmCloseNow: () => ipcRenderer.invoke(IPC_CHANNELS.CONFIRM_CLOSE_NOW),
   consumeLaunchFiles: () => ipcRenderer.invoke(IPC_CHANNELS.CONSUME_LAUNCH_FILES),
   onLaunchFiles: (cb) => {
-    const listener = (_e: Electron.IpcRendererEvent, paths: string[]) => cb(paths);
+    const listener = () => cb();
     ipcRenderer.on(IPC_CHANNELS.LAUNCH_FILES, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.LAUNCH_FILES, listener);

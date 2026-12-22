@@ -42,8 +42,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
       const cmpEnt = entities[req.compareEntityId];
       if (!refEnt?.cloudId || !cmpEnt?.cloudId) return null;
       jid = jobs.startJob('C2C Distance', `${cmpEnt.name} vs ${refEnt.name}`);
-      const res = await jobApi(jid).computeC2CDistance(refEnt.cloudId, cmpEnt.cloudId, req.params);
-      await refreshCloudAfterNativeEdit(cmpEnt.id, res.cloud, res.primaryScalarField, `C2C distance ${cmpEnt.name}`);
+      const res = await jobApi(jid, 0, 0.8).computeC2CDistance(refEnt.cloudId, cmpEnt.cloudId, req.params);
+      await refreshCloudAfterNativeEdit(cmpEnt.id, res.cloud, res.primaryScalarField, `C2C distance ${cmpEnt.name}`, jobApi(jid, 0.8, 1));
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
@@ -56,8 +56,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
       const cmpEnt = entities[req.compareEntityId];
       if (!meshEnt?.meshId || !cmpEnt?.cloudId) return null;
       jid = jobs.startJob('Signed C2M Distance', `${cmpEnt.name} vs ${meshEnt.name}`);
-      const res = await jobApi(jid).computeC2MDistance(meshEnt.meshId, cmpEnt.cloudId, req.params);
-      await refreshCloudAfterNativeEdit(cmpEnt.id, res.cloud, res.primaryScalarField, `C2M distance ${cmpEnt.name}`);
+      const res = await jobApi(jid, 0, 0.8).computeC2MDistance(meshEnt.meshId, cmpEnt.cloudId, req.params);
+      await refreshCloudAfterNativeEdit(cmpEnt.id, res.cloud, res.primaryScalarField, `C2M distance ${cmpEnt.name}`, jobApi(jid, 0.8, 1));
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
@@ -69,8 +69,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
     const c2 = entities[req.cloud2EntityId];
     if (!c1?.cloudId || !c2?.cloudId) return null;
     jid = jobs.startJob('M3C2 Distance', `${c1.name} vs ${c2.name}`);
-    const res = await jobApi(jid).computeM3C2Distance(c1.cloudId, c2.cloudId, req.params);
-    await refreshCloudAfterNativeEdit(c1.id, res.cloud, res.primaryScalarField, `M3C2 distance ${c1.name}`);
+    const res = await jobApi(jid, 0, 0.8).computeM3C2Distance(c1.cloudId, c2.cloudId, req.params);
+    await refreshCloudAfterNativeEdit(c1.id, res.cloud, res.primaryScalarField, `M3C2 distance ${c1.name}`, jobApi(jid, 0.8, 1));
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',

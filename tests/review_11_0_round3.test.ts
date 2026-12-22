@@ -180,8 +180,8 @@ describe('U-01 / U-05: the cloud is coloured by the field the user computed', ()
 
   it('C2C / C2M / M3C2 build the new octree with the computed field; later edits keep the shown field', () => {
     const ws = src('src/ui/actions/workspaceActions.ts');
-    expect(ws).toMatch(/activateScalarField \?\? \(shown && updatedSummary\.scalarFieldNames\.includes\(shown\) \? shown : undefined\)/);
-    expect(ws).toMatch(/window\.cnori\.buildOctree\(ent\.cloudId, scalarField \? \{ scalarField \} : undefined\)/);
+    // The kept field and the rebuild itself are covered by tests/field_edits_bl112.test.ts.
+    expect(ws).toMatch(/activateScalarField \?\? keptScalarField\(ent, updatedSummary\)/);
     expect(src('src/ui/actions/compareActions.ts').match(/res\.primaryScalarField/g)?.length).toBe(3);
   });
 

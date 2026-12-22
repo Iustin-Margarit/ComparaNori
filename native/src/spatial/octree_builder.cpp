@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -397,8 +398,12 @@ OctreeBuildResult build_morton_octree(
 
   // Scalar range (intensity if present, else Z elevation) for GPU LUT normalisation, and the
   // cubic root cell. Shared with the streaming ingest (octree_internal.hpp).
-  // 11.0 review U-01: a named scalar field (a distance just computed, say) replaces intensity / Z.
+  // 11.0 review U-01: a named scalar field (a distance just computed, say) or a built-in LAS
+  // virtual scalar (GpsTime, Classification, ...) replaces intensity / Z.
   const ScalarField* shown_field = nullptr;
+  BuiltinScalarKind shown_builtin = BuiltinScalarKind::None;
+  std::string shown_builtin_name;
+  double shown_gps_shift = 0.0;
   if (!opts.scalar_field.empty()) {
     for (const auto& sf : cloud.scalar_fields) {
       if (sf.name == opts.scalar_field && sf.values.size() == n) {
@@ -406,10 +411,54 @@ OctreeBuildResult build_morton_octree(
         break;
       }
     }
+    if (!shown_field) {
+      std::string canonical;
+      const BuiltinScalarKind bk = parse_builtin_scalar_name(opts.scalar_field, &canonical);
+      if (bk != BuiltinScalarKind::None && has_builtin_scalar(cloud, bk)) {
+        shown_builtin = bk;
+        shown_builtin_name = std::move(canonical);
+        if (bk == BuiltinScalarKind::GpsTime) {
+          shown_gps_shift = compute_gps_time_display_shift(cloud);
+        }
+      }
+    }
   }
   if (shown_field) {
     octree_detail::scalar_range(true, compute_minmax_f32(shown_field->values.data(), n), bounds, tree->scalar_min,
                                 tree->scalar_max);
+  } else if (shown_builtin != BuiltinScalarKind::None) {
+    MinMaxResult bmm{};
+    bmm.min_val = std::numeric_limits<float>::infinity();
+    bmm.max_val = -std::numeric_limits<float>::infinity();
+    auto& pool = ThreadPool::global();
+    const uint32_t nb = static_cast<uint32_t>(std::max<size_t>(1, pool.block_count(n, 32768)));
+    std::vector<float> bmin(nb, std::numeric_limits<float>::infinity());
+    std::vector<float> bmax(nb, -std::numeric_limits<float>::infinity());
+    std::vector<uint8_t> bvalid(nb, 0);
+    pool.parallel_for(n, 32768, [&](size_t b, size_t e, uint32_t widx) {
+      float mn = std::numeric_limits<float>::infinity();
+      float mx = -std::numeric_limits<float>::infinity();
+      bool any = false;
+      for (size_t i = b; i < e; ++i) {
+        const float v = eval_builtin_scalar(cloud, shown_builtin, shown_gps_shift, i);
+        if (!std::isfinite(v)) continue;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+        any = true;
+      }
+      if (any) {
+        bmin[widx] = mn;
+        bmax[widx] = mx;
+        bvalid[widx] = 1;
+      }
+    });
+    for (uint32_t b = 0; b < nb; ++b) {
+      if (!bvalid[b]) continue;
+      if (bmin[b] < bmm.min_val) bmm.min_val = bmin[b];
+      if (bmax[b] > bmm.max_val) bmm.max_val = bmax[b];
+      bmm.valid = true;
+    }
+    octree_detail::scalar_range(true, bmm, bounds, tree->scalar_min, tree->scalar_max);
   } else {
     octree_detail::scalar_range(tree->has_intensity,
                                 tree->has_intensity ? compute_minmax_f32(cloud.intensity.data(), n) : MinMaxResult{},
@@ -557,6 +606,18 @@ OctreeBuildResult build_morton_octree(
     snapshot->scalar_fields.push_back(std::move(sf));
     tree->scalar_field_index = 0;
     tree->scalar_field_name = shown_field->name;
+  } else if (shown_builtin != BuiltinScalarKind::None) {
+    if (shown_builtin == BuiltinScalarKind::Classification) {
+      snapshot->classification = cloud.classification;  // copy-on-write share, no copy
+    } else if (shown_builtin == BuiltinScalarKind::GpsTime) {
+      snapshot->gps_time = cloud.gps_time;
+      snapshot->las_meta.gps_time_shift = shown_gps_shift;
+    } else {
+      snapshot->las_info = cloud.las_info;
+    }
+    tree->scalar_builtin = shown_builtin;
+    tree->scalar_gps_shift = shown_gps_shift;
+    tree->scalar_field_name = shown_builtin_name;
   }
   snapshot->freeze();
   tree->source = std::move(snapshot);
@@ -683,16 +744,40 @@ uint32_t OctreeIndex::copy_node_points(uint32_t node_id, GpuPoint20* dst, bool u
   const uint8_t* pr = has_rgb ? c.r.data() : nullptr;
   const uint8_t* pg = has_rgb ? c.g.data() : nullptr;
   const uint8_t* pb = has_rgb ? c.b.data() : nullptr;
-  const float* pint = scalar_field_index >= 0 ? c.scalar_fields[static_cast<size_t>(scalar_field_index)].values.data()
-                     : has_intensity        ? c.intensity.data()
-                                            : nullptr;
-  if (identity_order) {
-    // H-27c: a v2 open is in node order, so slot first + k is point first + k.
-    const uint32_t base = static_cast<uint32_t>(first);
-    pack_tiles(px, py, pz, pr, pg, pb, pint, [base](uint32_t k) { return base + k; }, cnt, dst);
+  if (scalar_builtin != BuiltinScalarKind::None) {
+    const BuiltinScalarKind bk = scalar_builtin;
+    const double gs = scalar_gps_shift;
+    if (identity_order) {
+      const uint32_t base = static_cast<uint32_t>(first);
+      for (uint32_t k = 0; k < cnt; ++k) {
+        const uint32_t id = base + k;
+        const uint32_t rgba = pr ? (0xFF000000u | static_cast<uint32_t>(pr[id]) | (static_cast<uint32_t>(pg[id]) << 8) |
+                                    (static_cast<uint32_t>(pb[id]) << 16))
+                                 : 0x00FFFFFFu;
+        dst[k] = GpuPoint20{px[id], py[id], pz[id], rgba, eval_builtin_scalar(c, bk, gs, id)};
+      }
+    } else {
+      const uint32_t* ids = point_order.data() + first;
+      for (uint32_t k = 0; k < cnt; ++k) {
+        const uint32_t id = ids[k];
+        const uint32_t rgba = pr ? (0xFF000000u | static_cast<uint32_t>(pr[id]) | (static_cast<uint32_t>(pg[id]) << 8) |
+                                    (static_cast<uint32_t>(pb[id]) << 16))
+                                 : 0x00FFFFFFu;
+        dst[k] = GpuPoint20{px[id], py[id], pz[id], rgba, eval_builtin_scalar(c, bk, gs, id)};
+      }
+    }
   } else {
-    const uint32_t* ids = point_order.data() + first;
-    pack_tiles(px, py, pz, pr, pg, pb, pint, [ids](uint32_t k) { return ids[k]; }, cnt, dst);
+    const float* pint = scalar_field_index >= 0 ? c.scalar_fields[static_cast<size_t>(scalar_field_index)].values.data()
+                       : has_intensity        ? c.intensity.data()
+                                              : nullptr;
+    if (identity_order) {
+      // H-27c: a v2 open is in node order, so slot first + k is point first + k.
+      const uint32_t base = static_cast<uint32_t>(first);
+      pack_tiles(px, py, pz, pr, pg, pb, pint, [base](uint32_t k) { return base + k; }, cnt, dst);
+    } else {
+      const uint32_t* ids = point_order.data() + first;
+      pack_tiles(px, py, pz, pr, pg, pb, pint, [ids](uint32_t k) { return ids[k]; }, cnt, dst);
+    }
   }
   if (use_cache && tile_cache) tile_cache->insert(node_id, dst, cnt);
   return cnt;
@@ -712,9 +797,11 @@ bool OctreeIndex::node_point(uint32_t node_id, uint32_t index, GpuPoint20& out) 
   const uint32_t rgba = has_rgb ? (0xFF000000u | static_cast<uint32_t>(c.r[pid]) | (static_cast<uint32_t>(c.g[pid]) << 8) |
                                    (static_cast<uint32_t>(c.b[pid]) << 16))
                                 : 0x00FFFFFFu;
-  const float scalar = scalar_field_index >= 0 ? c.scalar_fields[static_cast<size_t>(scalar_field_index)].values[pid]
-                       : has_intensity        ? c.intensity[pid]
-                                              : c.z[pid];
+  const float scalar =
+      scalar_builtin != BuiltinScalarKind::None ? eval_builtin_scalar(c, scalar_builtin, scalar_gps_shift, pid)
+      : scalar_field_index >= 0                 ? c.scalar_fields[static_cast<size_t>(scalar_field_index)].values[pid]
+      : has_intensity                           ? c.intensity[pid]
+                                                : c.z[pid];
   out = GpuPoint20{c.x[pid], c.y[pid], c.z[pid], rgba, scalar};
   return true;
 }

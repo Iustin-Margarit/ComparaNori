@@ -4,6 +4,7 @@
 #include "cnori/platform.hpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -117,6 +118,8 @@ struct LasMetadata {
   /// Spec257: value * 257 (the LAS convention, and the default for any other source).
   enum class RgbEncoding : uint8_t { Spec257 = 0, Raw8 = 1, Shift8 = 2 };
   RgbEncoding rgb_encoding = RgbEncoding::Spec257;
+  /// Display/filter shift subtracted from double gps_time when projected to float32 (0 when small).
+  double gps_time_shift = 0.0;
 };
 
 struct ScanImageMetadata {
@@ -207,6 +210,23 @@ public:
   // Optional per-point text labels (e.g., TargetIDs in sw1-pc.txt / sw2-pc.txt)
   std::vector<std::string> point_labels;
 
+  /// Lock-free cache for non-constant built-in LAS scalar mask (reset on copy, preserved on move).
+  struct BuiltinSfMaskCache {
+    mutable std::atomic<uint16_t> bits{0};
+    BuiltinSfMaskCache() noexcept = default;
+    BuiltinSfMaskCache(const BuiltinSfMaskCache&) noexcept : bits(0) {}
+    BuiltinSfMaskCache& operator=(const BuiltinSfMaskCache&) noexcept {
+      bits.store(0, std::memory_order_relaxed);
+      return *this;
+    }
+    BuiltinSfMaskCache(BuiltinSfMaskCache&& o) noexcept : bits(o.bits.load(std::memory_order_relaxed)) {}
+    BuiltinSfMaskCache& operator=(BuiltinSfMaskCache&& o) noexcept {
+      bits.store(o.bits.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      return *this;
+    }
+  };
+  BuiltinSfMaskCache builtin_sf_mask_cache_;
+
   size_t size() const noexcept { return x.size(); }
   bool empty() const noexcept { return x.empty(); }
 
@@ -252,7 +272,13 @@ public:
 
   void enable_classification_uninitialized(size_t count) { classification.resize_uninitialized(count); }
 
+  /// Appends a field (readers and copies: the source's fields are kept one to one).
   ScalarField& add_scalar_field(const std::string& field_name, size_t count);
+  /// The output field of an operator: a field of that name is replaced by a fresh one of `count`
+  /// uninitialised values, otherwise one is appended. Fields are looked up by name, first match
+  /// wins, so appending a second "PrimitiveID" on a re-run left every reader on the old values.
+  /// Appending may move the other fields, as with `add_scalar_field`.
+  ScalarField& replace_scalar_field(const std::string& field_name, size_t count);
   const ScalarField* find_scalar_field(const std::string& field_name) const noexcept;
   ScalarField* find_scalar_field(const std::string& field_name) noexcept;
 

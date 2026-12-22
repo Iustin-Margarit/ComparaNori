@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cnori/cloud_ops.hpp"
 #include "cnori/platform.hpp"
 #include "cnori/point_cloud.hpp"
 #include "cnori/thread_pool.hpp"
@@ -112,12 +113,16 @@ public:
   bool has_rgb = false;
   bool has_intensity = false;
   /// 11.0 review U-01: index into `source->scalar_fields` of the field the tiles carry as their
-  /// scalar (-1: intensity, else Z), and its name. Only in-memory builds set it.
+  /// scalar (-1: built-in LAS scalar if `scalar_builtin != None`, else intensity, else Z), and its name.
   int32_t scalar_field_index = -1;
+  BuiltinScalarKind scalar_builtin = BuiltinScalarKind::None;
+  double scalar_gps_shift = 0.0;
   std::string scalar_field_name;
   /// Name of what the tiles' scalar holds: the field, "Intensity" or "Z".
   std::string scalar_name() const {
-    return scalar_field_index >= 0 ? scalar_field_name : (has_intensity ? "Intensity" : "Z");
+    return (scalar_field_index >= 0 || scalar_builtin != BuiltinScalarKind::None)
+               ? scalar_field_name
+               : (has_intensity ? "Intensity" : "Z");
   }
   bool is_mmap_backed = false;
 

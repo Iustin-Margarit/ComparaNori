@@ -30,6 +30,27 @@ export function defaultCloudExportExt(sourcePath: string): string {
   return 'laz';
 }
 
+/** Fields read from the LAS point record itself (native `BuiltinScalarKind`), as LAS / LAZ keeps them. */
+const LAS_RECORD_FIELDS = [
+  'GpsTime',
+  'Classification',
+  'ReturnNumber',
+  'NumberOfReturns',
+  'ScanAngle',
+  'PointSourceID',
+  'UserData',
+];
+
+/** Which of a cloud's scalar `fields` our writer of `.ext` leaves out (BL-118: only PLY stores named fields). */
+export function scalarFieldsNotSaved(ext: string, fields: readonly string[]): string[] {
+  const e = ext.toLowerCase();
+  if (e === 'las' || e === 'laz') return fields.filter((f) => !LAS_RECORD_FIELDS.includes(f));
+  if (e === 'ply') return fields.filter((f) => f !== 'Classification' && LAS_RECORD_FIELDS.includes(f));
+  if (e === 'e57') return fields.filter((f) => f !== 'TimeStamp');
+  if (e === 'pcd') return fields.filter((f) => f !== 'Classification');
+  return [...fields];
+}
+
 /**
  * 11.0 review F-05: the save dialog's filters with the format of `defaultName` first, so Windows'
  * "Save as type" starts on it (it starts on the first filter and appends its extension when the
@@ -47,9 +68,23 @@ export function cloudExportFiltersFor(defaultName: string): Array<{ name: string
 /** Known point-cloud file extensions a cloud's name may already end with (`autzen.laz`). */
 const CLOUD_NAME_EXTS = ['las', 'laz', 'e57', 'ply', 'xyz', 'pcd', 'ptx', 'pts', 'txt', 'csv', 'asc', 'neu', 'cnori'];
 
-/** The suggested file name for saving cloud `name` as `.ext`, without doubling an extension. */
-export function cloudSaveFileName(name: string, ext: string): string {
+/** Known mesh file extensions a mesh's name may already end with (`bunny.ply`). */
+const MESH_NAME_EXTS = ['obj', 'stl', 'ply', 'glb', 'gltf'];
+
+/**
+ * The suggested file name for saving `name` as `.ext`, without doubling an extension. Only a known
+ * file extension is dropped: `scan.extract` and `wall_0.25` keep their endings.
+ */
+function saveFileName(name: string, ext: string, known: readonly string[]): string {
   const m = /^(.*)\.([a-z0-9]+)$/i.exec(name);
-  const base = m && m[1] && CLOUD_NAME_EXTS.includes(m[2].toLowerCase()) ? m[1] : name;
+  const base = m && m[1] && known.includes(m[2].toLowerCase()) ? m[1] : name;
   return `${base}.${ext}`;
+}
+
+export function cloudSaveFileName(name: string, ext: string): string {
+  return saveFileName(name, ext, CLOUD_NAME_EXTS);
+}
+
+export function meshSaveFileName(name: string, ext: string): string {
+  return saveFileName(name, ext, MESH_NAME_EXTS);
 }

@@ -22,6 +22,16 @@ ScalarField& PointCloud::add_scalar_field(const std::string& field_name, size_t 
   return scalar_fields.back();
 }
 
+ScalarField& PointCloud::replace_scalar_field(const std::string& field_name, size_t count) {
+  ScalarField* old = find_scalar_field(field_name);
+  if (!old) return add_scalar_field(field_name, count);
+  ScalarField fresh;  // a new column: the old one may be shared with another version (ADR-0002)
+  fresh.name = field_name;
+  fresh.values.resize_uninitialized(count);
+  *old = std::move(fresh);
+  return *old;
+}
+
 const ScalarField* PointCloud::find_scalar_field(const std::string& field_name) const noexcept {
   for (const auto& sf : scalar_fields) {
     if (sf.name == field_name) return &sf;

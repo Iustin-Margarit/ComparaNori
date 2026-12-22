@@ -247,7 +247,8 @@ export const useToolStore = create<ToolState>((set, get) => ({
     });
   },
 
-  setAnnotations: (annotations) => set({ annotations: [...annotations] }),
+  // New ids: the saved ones would collide with the labels this session adds next.
+  setAnnotations: (annotations) => set({ annotations: annotations.map((a) => ({ ...a, id: `ann-${nextAnnSeq++}` })) }),
 
   pushMeasurePoint: (pt) =>
     set((s) => {

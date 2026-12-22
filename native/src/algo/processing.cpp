@@ -515,17 +515,66 @@ SubsampleResult subsample_spatial(
   return res;
 }
 
+namespace {
+
+/// True when `cloud` holds the very points `octree` indexes: same count, same coordinate columns
+/// (versions share a column until one of them writes it, ADR-0002).
+bool octree_indexes_cloud(const OctreeIndex& octree, const PointCloud& cloud) noexcept {
+  if (!octree.source || octree.is_mmap_backed) return false;
+  const PointCloud& s = *octree.source;
+  return s.size() == cloud.size() && s.x.data() == cloud.x.data() && s.y.data() == cloud.y.data() &&
+         s.z.data() == cloud.z.data();
+}
+
+std::string damaged_node_error(size_t nid) {
+  return "Octree subsampling: node " + std::to_string(nid) + " could not be read (damaged file)";
+}
+
+}  // namespace
+
 SubsampleResult subsample_octree_level(
     const OctreeIndex& octree,
     uint32_t max_level,
     const CancellationToken* cancel,
-    ProgressReporter* progress) {
+    ProgressReporter* progress,
+    const PointCloud* cloud) {
   const double t0 = now_seconds();
   SubsampleResult res{};
+  const auto cancelled = []() {
+    SubsampleResult r{};
+    r.cancelled = true;
+    r.error = "Octree subsampling cancelled";
+    return r;
+  };
 
   size_t total = 0;
   for (const auto& n : octree.nodes) {
     if (n.level <= max_level) total += n.point_count;
+  }
+
+  if (cloud && total > 0 && octree_indexes_cloud(octree, *cloud)) {
+    // BL-052: gather from the cloud itself, so no attribute is lost.
+    std::vector<uint32_t> ids;
+    ids.reserve(total);
+    for (size_t nid = 0; nid < octree.nodes.size(); ++nid) {
+      if (cancel && cancel->is_cancelled()) return cancelled();
+      const auto& node = octree.nodes[nid];
+      if (node.level > max_level || node.point_count == 0) continue;
+      const uint32_t cnt = octree.node_point_count(static_cast<uint32_t>(nid));
+      if (cnt != node.point_count || !octree.node_intact(static_cast<uint32_t>(nid))) {
+        res.error = damaged_node_error(nid);  // BL-076
+        return res;
+      }
+      const uint64_t first = node.payload_byte_offset / sizeof(GpuPoint20);
+      for (uint32_t i = 0; i < cnt; ++i) ids.push_back(octree.order_at(first + i));
+    }
+    StageProgress gather(progress, "Copying octree levels", ids.size(), 0.0f, 1.0f);
+    res.cloud.name = octree.name + ".octree_L" + std::to_string(max_level);
+    copy_cloud_subset(*cloud, ids, res.cloud, cancel, &gather);
+    if (cancel && cancel->is_cancelled()) return cancelled();
+    res.ok = true;
+    res.elapsed_ms = (now_seconds() - t0) * 1000.0;
+    return res;
   }
 
   res.cloud.name = octree.name + ".octree_L" + std::to_string(max_level);
@@ -538,20 +587,18 @@ SubsampleResult subsample_octree_level(
 
   res.cloud.resize_xyz_uninitialized(total);
   if (octree.has_rgb) res.cloud.enable_rgb_uninitialized(total);
-  // 11.0 review U-01: tiles carrying another field's values would write it in as intensity.
-  if (octree.has_intensity && octree.scalar_field_index < 0) res.cloud.enable_intensity_uninitialized(total);
+  // 11.0 review U-01: tiles carrying another field's values (a scalar field or a built-in LAS one)
+  // would write it in as intensity.
+  const bool tiles_hold_intensity =
+      octree.has_intensity && octree.scalar_field_index < 0 && octree.scalar_builtin == BuiltinScalarKind::None;
+  if (tiles_hold_intensity) res.cloud.enable_intensity_uninitialized(total);
 
   StageProgress copy(progress, "Copying octree levels", total, 0.0f, 1.0f);
   std::vector<GpuPoint20> scratch;  // H-08: in-memory octrees pack node points on demand
   copy.begin();
   size_t off = 0;
   for (size_t nid = 0; nid < octree.nodes.size(); ++nid) {
-    if (cancel && cancel->is_cancelled()) {
-      res = SubsampleResult{};
-      res.cancelled = true;
-      res.error = "Octree subsampling cancelled";
-      return res;
-    }
+    if (cancel && cancel->is_cancelled()) return cancelled();
     copy.set(off);
     const auto& node = octree.nodes[nid];
     if (node.level > max_level || node.point_count == 0) continue;
@@ -560,7 +607,7 @@ SubsampleResult subsample_octree_level(
     if (!pts || cnt != node.point_count) {
       // BL-076: a node that fails its checksum reads as empty; the output was sized for it.
       res = SubsampleResult{};
-      res.error = "Octree subsampling: node " + std::to_string(nid) + " could not be read (damaged file)";
+      res.error = damaged_node_error(nid);
       return res;
     }
     for (uint32_t i = 0; i < cnt; ++i) {
@@ -572,9 +619,7 @@ SubsampleResult subsample_octree_level(
         res.cloud.g[off] = static_cast<uint8_t>((pts[i].rgba_u32 >> 8u) & 0xFFu);
         res.cloud.b[off] = static_cast<uint8_t>((pts[i].rgba_u32 >> 16u) & 0xFFu);
       }
-      if (octree.has_intensity && octree.scalar_field_index < 0) {
-        res.cloud.intensity[off] = pts[i].scalar;
-      }
+      if (tiles_hold_intensity) res.cloud.intensity[off] = pts[i].scalar;
       ++off;
     }
   }
@@ -1320,13 +1365,9 @@ NormalEstimationResult estimate_normals(
   // Optional Dip / Dip-Direction scalar fields & HSV RGB color mapping
   report_progress(progress, 0.95f, "Dip / dip direction");
   if (opts.convert_to_dip_hsv) {
-    cloud.scalar_fields.reserve(cloud.scalar_fields.size() + 2);
-    const size_t dip_idx = cloud.scalar_fields.size();
-    cloud.add_scalar_field("Dip (deg)", n);
-    const size_t dir_idx = cloud.scalar_fields.size();
-    cloud.add_scalar_field("DipDir (deg)", n);
-    auto& sf_dip = cloud.scalar_fields[dip_idx];
-    auto& sf_dir = cloud.scalar_fields[dir_idx];
+    cloud.scalar_fields.reserve(cloud.scalar_fields.size() + 2);  // keeps both references valid
+    auto& sf_dip = cloud.replace_scalar_field("Dip (deg)", n);
+    auto& sf_dir = cloud.replace_scalar_field("DipDir (deg)", n);
     if (!cloud.has_rgb()) cloud.enable_rgb_uninitialized(n);
 
     ThreadPool::global().parallel_for(n, 32768, [&](size_t b, size_t e, uint32_t) {
@@ -1401,7 +1442,7 @@ GeometricFeaturesResult compute_geometric_features(
   auto alloc_sf = [&](uint32_t flag, const char* name) -> float* {
     if ((mask & flag) == 0) return nullptr;
     res.created_fields.emplace_back(name);
-    return cloud.add_scalar_field(name, n).values.data();
+    return cloud.replace_scalar_field(name, n).values.data();
   };
 
   float* f_nb_cnt   = alloc_sf(GF_NeighborCount, "NumberOfNeighbors");

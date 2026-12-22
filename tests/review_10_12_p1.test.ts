@@ -107,12 +107,14 @@ describe('10.12 P1-1: Scalar Histogram field and range always belong together', 
   });
 
   it('a histogram never counts for another cloud or field', () => {
-    const keyed = { entityId: 'sw2', cloudId: 7, field: 'Z', result: hist(-1, 1) };
-    expect(histogramFor(keyed, 'sw2', 7, 'Z')).not.toBeNull();
-    expect(histogramFor(keyed, 'sw2', 7, 'Intensity')).toBeNull();
-    expect(histogramFor(keyed, 'other', 7, 'Z')).toBeNull();
-    expect(histogramFor(keyed, 'sw2', 8, 'Z')).toBeNull();
-    expect(histogramFor({ ...keyed, result: { ...hist(0, 1), valid: false } }, 'sw2', 7, 'Z')).toBeNull();
+    const keyed = { entityId: 'sw2', cloudId: 7, version: 1, field: 'Z', result: hist(-1, 1) };
+    expect(histogramFor(keyed, 'sw2', 7, 1, 'Z')).not.toBeNull();
+    expect(histogramFor(keyed, 'sw2', 7, 1, 'Intensity')).toBeNull();
+    expect(histogramFor(keyed, 'other', 7, 1, 'Z')).toBeNull();
+    expect(histogramFor(keyed, 'sw2', 8, 1, 'Z')).toBeNull();
+    // BL-112: a re-run SF calculation, a baked transform, undo and redo change the values.
+    expect(histogramFor(keyed, 'sw2', 7, 2, 'Z')).toBeNull();
+    expect(histogramFor({ ...keyed, result: { ...hist(0, 1), valid: false } }, 'sw2', 7, 1, 'Z')).toBeNull();
   });
 });
 

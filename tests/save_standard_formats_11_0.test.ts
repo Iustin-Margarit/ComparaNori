@@ -6,6 +6,7 @@ import {
   cloudExportFiltersFor,
   cloudSaveFileName,
   defaultCloudExportExt,
+  scalarFieldsNotSaved,
 } from '../src/shared/appIdentity';
 import { handleAppKeyDown } from '../src/ui/shortcuts';
 import { useSceneStore } from '../src/ui/stores/sceneStore';
@@ -93,6 +94,64 @@ describe('11.0a: Save writes industry formats', () => {
     const tree = readFileSync('src/ui/components/SceneTreePanel.tsx', 'utf8');
     expect(tree).toMatch(/void saveSelectedAction\(ent\.id\)/);
     expect(tree).toMatch(/void saveSelectedCnoriAction\(ent\.id\)/);
+  });
+
+  it('the GeoRecon Export button saves like every other Save: as a job, without a doubled extension', () => {
+    const panel = readFileSync('src/ui/components/GeoReconPanel.tsx', 'utf8');
+    expect(panel).toContain('void saveSelectedAction(activeCloud.id)');
+    expect(panel).not.toContain('saveCloudFile');
+  });
+
+  it('BL-118: a save says which scalar fields the chosen format leaves out', async () => {
+    const all = ['GpsTime', 'Classification', 'C2C distance', 'TimeStamp'];
+    expect(scalarFieldsNotSaved('LAZ', all)).toEqual(['C2C distance', 'TimeStamp']);
+    expect(scalarFieldsNotSaved('ply', all)).toEqual(['GpsTime']);
+    expect(scalarFieldsNotSaved('e57', all)).toEqual(['GpsTime', 'Classification', 'C2C distance']);
+    expect(scalarFieldsNotSaved('pcd', all)).toEqual(['GpsTime', 'C2C distance', 'TimeStamp']);
+    expect(scalarFieldsNotSaved('xyz', all)).toEqual(all);
+
+    let target = 'C:/out/a.las';
+    vi.stubGlobal('window', {
+      cnori: { saveGisDialog: async () => target, saveCloudFile: async () => ({ elapsedMs: 1 }), bindNextCall: vi.fn() },
+    });
+    useSceneStore.setState({
+      logs: [],
+      entities: {
+        a: {
+          id: 'a', kind: 'pointcloud', name: 'a', cloudId: 1, parentId: null, visible: true, expanded: true,
+          octreeMeta: null, labels: [], transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], display: {},
+          cloudSummary: { sourcePath: 'C:/a.las', scalarFieldNames: ['Classification', 'C2C distance'] },
+        },
+      } as never,
+      rootOrder: ['a'],
+      selectedIds: ['a'],
+    });
+    const { saveSelectedAction } = await import('../src/ui/actions/workspaceActions');
+    const warnings = (): string[] => useSceneStore.getState().logs.filter((l) => l.level === 'warn').map((l) => l.message);
+    await saveSelectedAction('a');
+    expect(warnings()).toEqual(['a: .las does not store C2C distance. PLY keeps computed fields.']);
+    target = 'C:/out/a.ply';
+    await saveSelectedAction('a');
+    expect(warnings()).toHaveLength(1); // the PLY holds both
+  });
+
+  it('BL-114: a cloud from a reopened project is offered the format it was first opened from', async () => {
+    const saveGisDialog = vi.fn(async () => null);
+    vi.stubGlobal('window', { cnori: { saveGisDialog } });
+    useSceneStore.setState({
+      entities: {
+        a: {
+          id: 'a', kind: 'pointcloud', name: 'a', cloudId: 1, parentId: null, visible: true, expanded: true,
+          octreeMeta: null, labels: [], transform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], display: {},
+          sourceName: 'a.e57', cloudSummary: { sourcePath: 'C:/Temp/cnori-project/a.cnori' },
+        },
+      } as never,
+      rootOrder: ['a'],
+      selectedIds: ['a'],
+    });
+    const { saveSelectedAction } = await import('../src/ui/actions/workspaceActions');
+    await saveSelectedAction('a');
+    expect(saveGisDialog).toHaveBeenCalledWith('a.e57', 'cloud');
   });
 
   it('11.0 review F-05: the dialog starts on the suggested format and names are not doubled', () => {

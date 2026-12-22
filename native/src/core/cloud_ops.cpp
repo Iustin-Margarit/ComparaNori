@@ -4,10 +4,267 @@
 #include "cnori/simd_probe.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace cnori {
+
+namespace {
+
+constexpr double kGpsTimeShiftThreshold = 100'000.0;
+constexpr uint16_t kBuiltinMaskComputedBit = 1u << 15;
+
+constexpr uint16_t kBitClassification = 1u << 0;
+constexpr uint16_t kBitGpsTime = 1u << 1;
+constexpr uint16_t kBitReturnNumber = 1u << 2;
+constexpr uint16_t kBitNumberOfReturns = 1u << 3;
+constexpr uint16_t kBitScanAngle = 1u << 4;
+constexpr uint16_t kBitPointSourceID = 1u << 5;
+constexpr uint16_t kBitUserData = 1u << 6;
+
+std::string normalize_field_key(const std::string& name) {
+  std::string k;
+  k.reserve(name.size());
+  for (unsigned char ch : name) {
+    if (ch == '_' || ch == ' ' || ch == '-') continue;
+    k.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return k;
+}
+
+MinMaxResult compute_minmax_view(const ScalarChannelView& view, size_t n) {
+  if (n == 0 || !view.valid()) return MinMaxResult{};
+  if (view.direct) return compute_minmax_f32(view.direct, n);
+
+  auto& pool = ThreadPool::global();
+  const uint32_t nb = static_cast<uint32_t>(std::max<size_t>(1, pool.block_count(n, 32768)));
+  std::vector<float> bmin(nb, std::numeric_limits<float>::infinity());
+  std::vector<float> bmax(nb, -std::numeric_limits<float>::infinity());
+  std::vector<uint8_t> bvalid(nb, 0);
+
+  pool.parallel_for(n, 32768, [&](size_t begin, size_t end, uint32_t widx) {
+    float mn = std::numeric_limits<float>::infinity();
+    float mx = -std::numeric_limits<float>::infinity();
+    bool any = false;
+    for (size_t i = begin; i < end; ++i) {
+      const float v = view.at(i);
+      if (!std::isfinite(v)) continue;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+      any = true;
+    }
+    if (any) {
+      bmin[widx] = mn;
+      bmax[widx] = mx;
+      bvalid[widx] = 1;
+    }
+  });
+
+  MinMaxResult mm{};
+  mm.min_val = std::numeric_limits<float>::infinity();
+  mm.max_val = -std::numeric_limits<float>::infinity();
+  for (uint32_t b = 0; b < nb; ++b) {
+    if (!bvalid[b]) continue;
+    if (bmin[b] < mm.min_val) mm.min_val = bmin[b];
+    if (bmax[b] > mm.max_val) mm.max_val = bmax[b];
+    mm.valid = true;
+  }
+  return mm;
+}
+
+uint16_t compute_non_constant_builtin_mask(const PointCloud& cloud) noexcept {
+  const uint16_t cached = cloud.builtin_sf_mask_cache_.bits.load(std::memory_order_acquire);
+  if (cached & kBuiltinMaskComputedBit) return static_cast<uint16_t>(cached & ~kBuiltinMaskComputedBit);
+
+  const size_t n = cloud.size();
+  uint16_t mask = 0;
+  if (n >= 2) {
+    if (cloud.has_classification()) {
+      const uint8_t* cls = cloud.classification.data();
+      const uint8_t c0 = cls[0];
+      for (size_t i = 1; i < n; ++i) {
+        if (cls[i] != c0) {
+          mask |= kBitClassification;
+          break;
+        }
+      }
+    }
+    if (cloud.has_gps_time()) {
+      const double* gt = cloud.gps_time.data();
+      double first = 0.0;
+      bool have_first = false;
+      for (size_t i = 0; i < n; ++i) {
+        const double v = gt[i];
+        if (!std::isfinite(v)) continue;
+        if (!have_first) {
+          first = v;
+          have_first = true;
+        } else if (v != first) {
+          mask |= kBitGpsTime;
+          break;
+        }
+      }
+    }
+    if (cloud.has_las_info()) {
+      const LasPointInfo* li = cloud.las_info.data();
+      const uint8_t rn0 = li[0].return_number();
+      const uint8_t nr0 = li[0].number_of_returns();
+      const int16_t sa0 = li[0].scan_angle;
+      const uint16_t ps0 = li[0].point_source_id;
+      const uint8_t ud0 = li[0].user_data;
+      constexpr uint16_t kAllLasInfo =
+          kBitReturnNumber | kBitNumberOfReturns | kBitScanAngle | kBitPointSourceID | kBitUserData;
+      uint16_t li_mask = 0;
+      for (size_t i = 1; i < n && li_mask != kAllLasInfo; ++i) {
+        const LasPointInfo& p = li[i];
+        if (!(li_mask & kBitReturnNumber) && p.return_number() != rn0) li_mask |= kBitReturnNumber;
+        if (!(li_mask & kBitNumberOfReturns) && p.number_of_returns() != nr0) li_mask |= kBitNumberOfReturns;
+        if (!(li_mask & kBitScanAngle) && p.scan_angle != sa0) li_mask |= kBitScanAngle;
+        if (!(li_mask & kBitPointSourceID) && p.point_source_id != ps0) li_mask |= kBitPointSourceID;
+        if (!(li_mask & kBitUserData) && p.user_data != ud0) li_mask |= kBitUserData;
+      }
+      mask |= li_mask;
+    }
+  }
+
+  cloud.builtin_sf_mask_cache_.bits.store(
+      static_cast<uint16_t>(mask | kBuiltinMaskComputedBit), std::memory_order_release);
+  return mask;
+}
+
+} // namespace
+
+double compute_gps_time_display_shift(const PointCloud& cloud) noexcept {
+  if (!cloud.has_gps_time() || cloud.empty()) return 0.0;
+  if (cloud.las_meta.gps_time_shift != 0.0) return cloud.las_meta.gps_time_shift;
+  const double* t = cloud.gps_time.data();
+  const size_t n = cloud.size();
+  double min_t = std::numeric_limits<double>::infinity();
+  double max_abs = 0.0;
+  bool any = false;
+  for (size_t i = 0; i < n; ++i) {
+    const double v = t[i];
+    if (!std::isfinite(v)) continue;
+    if (v < min_t) min_t = v;
+    const double a = std::abs(v);
+    if (a > max_abs) max_abs = a;
+    any = true;
+  }
+  if (!any || max_abs <= kGpsTimeShiftThreshold) return 0.0;
+  return std::floor(min_t / 100.0) * 100.0;
+}
+
+BuiltinScalarKind parse_builtin_scalar_name(
+    const std::string& name,
+    std::string* out_canonical_name) noexcept {
+  if (name.empty()) return BuiltinScalarKind::None;
+  const std::string k = normalize_field_key(name);
+  auto match = [&](BuiltinScalarKind kind, const char* canonical) {
+    if (out_canonical_name) *out_canonical_name = canonical;
+    return kind;
+  };
+  if (k == "classification") return match(BuiltinScalarKind::Classification, "Classification");
+  if (k == "gpstime") return match(BuiltinScalarKind::GpsTime, "GpsTime");
+  if (k == "returnnumber") return match(BuiltinScalarKind::ReturnNumber, "ReturnNumber");
+  if (k == "numberofreturns") return match(BuiltinScalarKind::NumberOfReturns, "NumberOfReturns");
+  if (k == "scanangle") return match(BuiltinScalarKind::ScanAngle, "ScanAngle");
+  if (k == "pointsourceid") return match(BuiltinScalarKind::PointSourceID, "PointSourceID");
+  if (k == "userdata") return match(BuiltinScalarKind::UserData, "UserData");
+  return BuiltinScalarKind::None;
+}
+
+bool has_builtin_scalar(const PointCloud& cloud, BuiltinScalarKind kind) noexcept {
+  switch (kind) {
+    case BuiltinScalarKind::Classification:
+      return cloud.has_classification();
+    case BuiltinScalarKind::GpsTime:
+      return cloud.has_gps_time();
+    case BuiltinScalarKind::ReturnNumber:
+    case BuiltinScalarKind::NumberOfReturns:
+    case BuiltinScalarKind::ScanAngle:
+    case BuiltinScalarKind::PointSourceID:
+    case BuiltinScalarKind::UserData:
+      return cloud.has_las_info();
+    case BuiltinScalarKind::None:
+      return false;
+  }
+  return false;
+}
+
+ScalarChannelView resolve_scalar_view(
+    const PointCloud& cloud,
+    const std::string& field_name,
+    bool fallback_to_z) noexcept {
+  ScalarChannelView v{};
+  if (cloud.empty()) return v;
+
+  if (field_name == "Elevation (Z)" || field_name == "Z" || field_name == "z") {
+    v.direct = cloud.z.data();
+    v.resolved_name = "Elevation (Z)";
+    return v;
+  }
+  if (field_name == "Intensity" || field_name == "intensity" || field_name.empty()) {
+    if (cloud.has_intensity()) {
+      v.direct = cloud.intensity.data();
+      v.resolved_name = "Intensity";
+      return v;
+    }
+    if (!field_name.empty()) {
+      if (const auto* sf = cloud.find_scalar_field(field_name)) {
+        v.direct = sf->values.data();
+        v.resolved_name = sf->name;
+        return v;
+      }
+    }
+    if (fallback_to_z) {
+      v.direct = cloud.z.data();
+      v.resolved_name = "Elevation (Z)";
+    }
+    return v;
+  }
+  // Explicit named scalar fields take precedence over built-in virtual fields of the same name.
+  if (const auto* sf = cloud.find_scalar_field(field_name)) {
+    v.direct = sf->values.data();
+    v.resolved_name = sf->name;
+    return v;
+  }
+  std::string canonical;
+  const BuiltinScalarKind bk = parse_builtin_scalar_name(field_name, &canonical);
+  if (bk != BuiltinScalarKind::None && has_builtin_scalar(cloud, bk)) {
+    v.builtin = bk;
+    v.cloud = &cloud;
+    v.gps_shift = (bk == BuiltinScalarKind::GpsTime) ? compute_gps_time_display_shift(cloud) : 0.0;
+    v.resolved_name = std::move(canonical);
+    return v;
+  }
+  if (fallback_to_z) {
+    v.direct = cloud.z.data();
+    v.resolved_name = "Elevation (Z)";
+  }
+  return v;
+}
+
+void append_non_constant_builtin_scalar_names(
+    const PointCloud& cloud,
+    std::vector<std::string>& out) {
+  const uint16_t mask = compute_non_constant_builtin_mask(cloud);
+  if (mask == 0) return;
+  auto push_unique = [&](const char* name) {
+    for (const auto& existing : out) {
+      if (existing == name) return;
+    }
+    out.emplace_back(name);
+  };
+  if (mask & kBitGpsTime) push_unique("GpsTime");
+  if (mask & kBitClassification) push_unique("Classification");
+  if (mask & kBitReturnNumber) push_unique("ReturnNumber");
+  if (mask & kBitNumberOfReturns) push_unique("NumberOfReturns");
+  if (mask & kBitScanAngle) push_unique("ScanAngle");
+  if (mask & kBitPointSourceID) push_unique("PointSourceID");
+  if (mask & kBitUserData) push_unique("UserData");
+}
 
 const float* resolve_scalar_channel(
     const PointCloud& cloud,
@@ -44,15 +301,14 @@ ScalarHistogramResult compute_scalar_histogram(
   const size_t n = cloud.size();
   if (n == 0) return res;
 
-  std::string resolved;
-  const float* vals = resolve_scalar_channel(cloud, field_name, &resolved);
-  if (!vals) return res;
+  const ScalarChannelView view = resolve_scalar_view(cloud, field_name, true);
+  if (!view.valid()) return res;
 
-  res.field_name = resolved;
+  res.field_name = view.resolved_name;
   const uint32_t nbins = std::clamp<uint32_t>(bin_count, 8, 1024);
   res.bins.assign(nbins, 0);
 
-  const auto mm = compute_minmax_f32(vals, n);
+  const auto mm = compute_minmax_view(view, n);
   if (!mm.valid) return res;
 
   res.min_val = mm.min_val;
@@ -73,7 +329,7 @@ ScalarHistogramResult compute_scalar_histogram(
     double s = 0.0, sq = 0.0;
     uint64_t cnt = 0;
     for (size_t i = begin; i < end; ++i) {
-      const float v = vals[i];
+      const float v = view.at(i);
       if (!std::isfinite(v)) continue;
       s += v;
       sq += static_cast<double>(v) * static_cast<double>(v);
@@ -246,8 +502,8 @@ ScalarFilterResult filter_cloud_by_scalar(
     return res;
   }
 
-  const float* vals = resolve_scalar_channel(src, field_name);
-  if (!vals) {
+  const ScalarChannelView view = resolve_scalar_view(src, field_name, true);
+  if (!view.valid()) {
     res.error = "Scalar channel not found: " + field_name;
     return res;
   }
@@ -277,7 +533,7 @@ ScalarFilterResult filter_cloud_by_scalar(
             if (cancel && cancel->is_cancelled()) return;
             classify.add(65536);
           }
-          const float v = vals[i];
+          const float v = view.at(i);
           if (v >= lo && v <= hi) {
             vin.push_back(static_cast<uint32_t>(i));
           } else if (split_outside) {
@@ -350,10 +606,16 @@ PointCloud merge_clouds(
   bool any_cls = false;
   bool any_las = false;
   bool any_gps = false;
+  bool any_lbl = false;
   bool all_norm = true;
+  std::vector<std::string> field_names;  // BL-052: union of the scalar fields, in first-seen order
 
   for (const auto& c : clouds) {
     if (!c || c->empty()) continue;
+    any_lbl = any_lbl || c->has_labels();
+    for (const auto& sf : c->scalar_fields) {
+      if (std::find(field_names.begin(), field_names.end(), sf.name) == field_names.end()) field_names.push_back(sf.name);
+    }
     total += c->size();
     any_rgb = any_rgb || c->has_rgb();
     any_int = any_int || c->has_intensity();
@@ -370,6 +632,16 @@ PointCloud merge_clouds(
       out.global_shift = c->global_shift;
       out.crs_wkt = c->crs_wkt;
       out.las_meta = c->las_meta;
+      // The GPS clock (week seconds or adjusted standard time) is that of the first cloud with times.
+      if (any_gps && !c->has_gps_time()) {
+        for (const auto& g : clouds) {
+          if (!g || g->empty() || !g->has_gps_time()) continue;
+          out.las_meta.global_encoding =
+              static_cast<uint16_t>((out.las_meta.global_encoding & ~1u) | (g->las_meta.global_encoding & 1u));
+          out.las_meta.gps_time_shift = compute_gps_time_display_shift(*g);
+          break;
+        }
+      }
       break;
     }
   }
@@ -381,6 +653,8 @@ PointCloud merge_clouds(
   if (any_las) out.las_info.resize_uninitialized(total);
   if (any_gps) out.gps_time.resize_uninitialized(total);
   if (all_norm) out.enable_normals_uninitialized(total);
+  if (any_lbl) out.point_labels.resize(total);
+  for (const auto& name : field_names) out.add_scalar_field(name, total);
 
   size_t off = 0;
   for (const auto& c : clouds) {
@@ -447,10 +721,22 @@ PointCloud merge_clouds(
       std::memcpy(out.ny.data() + off, c->ny.data(), n * sizeof(float));
       std::memcpy(out.nz.data() + off, c->nz.data(), n * sizeof(float));
     }
+    if (any_lbl && c->has_labels()) {
+      std::copy(c->point_labels.begin(), c->point_labels.end(), out.point_labels.begin() + static_cast<std::ptrdiff_t>(off));
+    }
+    for (auto& dst : out.scalar_fields) {
+      const ScalarField* sf = c->find_scalar_field(dst.name);
+      if (sf && sf->values.size() == n) {
+        std::memcpy(dst.values.data() + off, sf->values.data(), n * sizeof(float));
+      } else {
+        std::fill(dst.values.data() + off, dst.values.data() + off + n, std::numeric_limits<float>::quiet_NaN());
+      }
+    }
     off += n;
   }
 
   out.recompute_bounds();
+  for (auto& sf : out.scalar_fields) sf.recompute_stats();
   return out;
 }
 

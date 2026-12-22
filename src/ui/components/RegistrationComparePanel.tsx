@@ -306,7 +306,7 @@ export const RegistrationComparePanel: React.FC = () => {
     const jid = jobs.startJob('TargetID Auto-Align', 'Matching TargetIDs & solving Horn transform...');
     setBusy(true);
     try {
-      const res = await jobApi(jid).alignByTargetLabels(
+      const res = await jobApi(jid, 0, 0.7).alignByTargetLabels(
         refEnt.cloudId,
         aliEnt.cloudId,
         scanEnt?.cloudId ?? 0,
@@ -322,15 +322,20 @@ export const RegistrationComparePanel: React.FC = () => {
       useAlignResultStore.getState().setResult(res, pair);
       const applied: Record<string, number> = {};
       if (scanEnt && res.updatedScan) {
-        await refreshCloudAfterNativeEdit(scanEnt.id, res.updatedScan, undefined, `Align ${scanEnt.name} (TargetID)`);
+        await refreshCloudAfterNativeEdit(scanEnt.id, res.updatedScan, undefined, `Align ${scanEnt.name} (TargetID)`, jobApi(jid, 0.7, 0.95));
         const v = versionOf(scanEnt.id);
-        if (v !== undefined) applied[scanEnt.id] = v;
+        if (v !== undefined) {
+          applied[scanEnt.id] = v;
+          // Recorded now: if moving the targets fails or is cancelled, the scan must not be offered
+          // (and moved) a second time.
+          useAlignResultStore.getState().markApplied(scanEnt.id, v);
+        }
       }
       // 10.13 L3: the aligned targets move with the scan, so their IDs sit on the reference targets
       // and a second run solves the identity instead of moving the scan twice.
       if (aliEnt.id !== scanEnt?.id) {
         const movedTargets = await window.cnori.applyTransformToCloud(aliEnt.cloudId, res.transform, true);
-        await refreshCloudAfterNativeEdit(aliEnt.id, movedTargets, undefined, `Align ${aliEnt.name} (TargetID)`);
+        await refreshCloudAfterNativeEdit(aliEnt.id, movedTargets, undefined, `Align ${aliEnt.name} (TargetID)`, jobApi(jid, 0.95, 1));
         const v = versionOf(aliEnt.id);
         if (v !== undefined) applied[aliEnt.id] = v;
       }
@@ -451,7 +456,7 @@ export const RegistrationComparePanel: React.FC = () => {
     const jid = jobs.startJob(`ICP (${icpMode})`, `Aligning ${aliEnt.name} -> ${refEnt.name}...`);
     setBusy(true);
     try {
-      const res = await jobApi(jid).runIcp(
+      const res = await jobApi(jid, 0, 0.8).runIcp(
         refEnt.cloudId,
         aliEnt.cloudId,
         {
@@ -468,10 +473,10 @@ export const RegistrationComparePanel: React.FC = () => {
         },
         true
       );
-      setIcpResult(res);
       if (res.cloud) {
-        await refreshCloudAfterNativeEdit(aliEnt.id, res.cloud, undefined, `ICP (${icpMode}) ${aliEnt.name}`);
+        await refreshCloudAfterNativeEdit(aliEnt.id, res.cloud, undefined, `ICP (${icpMode}) ${aliEnt.name}`, jobApi(jid, 0.8, 1));
       }
+      setIcpResult(res); // after the move is in the scene: a cancelled run reports nothing
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',

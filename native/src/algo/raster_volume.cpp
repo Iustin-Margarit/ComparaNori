@@ -1,3 +1,4 @@
+#include "cnori/cloud_ops.hpp"
 #include "cnori/file_io.hpp"
 #include "cnori/gis_lidar.hpp"
 #include "cnori/platform.hpp"
@@ -476,15 +477,12 @@ RasterizeResult rasterize_cloud(
   grid.stddevs.assign(total, 0.0f);
   grid.counts.assign(total, 0u);
 
-  const float* sf_ptr = nullptr;
+  ScalarChannelView sf_view{};
   if (!params.scalar_field_name.empty()) {
-    if (params.scalar_field_name == "Intensity" && cloud.has_intensity()) {
-      sf_ptr = cloud.intensity.data();
-    } else if (const ScalarField* sf = cloud.find_scalar_field(params.scalar_field_name)) {
-      sf_ptr = sf->values.data();
-    }
+    sf_view = resolve_scalar_view(cloud, params.scalar_field_name, false);
   }
-  if (sf_ptr) grid.scalar_values.assign(total, grid.nodata_value);
+  const bool has_sf = sf_view.valid();
+  if (has_sf) grid.scalar_values.assign(total, grid.nodata_value);
 
   const float inv_step = 1.0f / step;
   if (progress) progress->report(0.10f, "Rasterize: Binning points into 2.5D grid...");
@@ -501,7 +499,7 @@ RasterizeResult rasterize_cloud(
     for (size_t i = 0; i < total; ++i) offsets[i + 1] = offsets[i] + grid.counts[i];
     std::vector<uint32_t> cursor = offsets;
     std::vector<float> bucket_h(n);
-    std::vector<double> sf_sum(sf_ptr ? total : 0, 0.0);
+    std::vector<double> sf_sum(has_sf ? total : 0, 0.0);
 
     for (size_t i = 0; i < n; ++i) {
       if ((i & 0x3FFFFu) == 0 && is_cancelled()) return cancelled_result();
@@ -509,7 +507,7 @@ RasterizeResult rasterize_cloud(
       const uint32_t r = std::min(h - 1u, static_cast<uint32_t>(std::max(0.0f, (v_ptr[i] - v_min) * inv_step)));
       const size_t idx = static_cast<size_t>(r) * w + c;
       bucket_h[cursor[idx]++] = h_ptr[i];
-      if (sf_ptr) sf_sum[idx] += static_cast<double>(sf_ptr[i]);
+      if (has_sf) sf_sum[idx] += static_cast<double>(sf_view.at(i));
     }
     ThreadPool::global().parallel_for(total, 4096, [&](size_t b0, size_t b1, uint32_t) {
       if (is_cancelled()) return;
@@ -527,7 +525,7 @@ RasterizeResult rasterize_cloud(
         }
         const double mean = sum / cnt;
         grid.stddevs[idx] = static_cast<float>(std::sqrt(std::max(0.0, sum2 / cnt - mean * mean)));
-        if (sf_ptr) grid.scalar_values[idx] = static_cast<float>(sf_sum[idx] / cnt);
+        if (has_sf) grid.scalar_values[idx] = static_cast<float>(sf_sum[idx] / cnt);
       }
     });
   } else {
@@ -535,7 +533,7 @@ RasterizeResult rasterize_cloud(
     std::vector<float> cell_max(total, -std::numeric_limits<float>::infinity());
     std::vector<double> cell_sum(total, 0.0);
     std::vector<double> cell_sum2(total, 0.0);
-    std::vector<double> sf_sum(sf_ptr ? total : 0, 0.0);
+    std::vector<double> sf_sum(has_sf ? total : 0, 0.0);
 
     for (size_t i = 0; i < n; ++i) {
       if ((i & 0x3FFFFu) == 0 && is_cancelled()) return cancelled_result();
@@ -548,7 +546,7 @@ RasterizeResult rasterize_cloud(
       if (hv > cell_max[idx]) cell_max[idx] = hv;
       cell_sum[idx] += hv;
       cell_sum2[idx] += static_cast<double>(hv) * hv;
-      if (sf_ptr) sf_sum[idx] += sf_ptr[i];
+      if (has_sf) sf_sum[idx] += static_cast<double>(sf_view.at(i));
     }
 
     for (size_t idx = 0; idx < total; ++idx) {
@@ -565,7 +563,7 @@ RasterizeResult rasterize_cloud(
         case RasterStat::StdDev: grid.heights[idx] = sd; break;
         default:                 grid.heights[idx] = static_cast<float>(mean); break;
       }
-      if (sf_ptr) grid.scalar_values[idx] = static_cast<float>(sf_sum[idx] / cnt);
+      if (has_sf) grid.scalar_values[idx] = static_cast<float>(sf_sum[idx] / cnt);
     }
   }
 

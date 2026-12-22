@@ -1,5 +1,5 @@
 import type { ViewportEngine } from '@engine/viewportEngine';
-import { PROJECT_EXT, cloudSaveFileName, defaultCloudExportExt } from '@shared/appIdentity';
+import { PROJECT_EXT, cloudSaveFileName, defaultCloudExportExt, scalarFieldsNotSaved } from '@shared/appIdentity';
 import type { StandardView } from '@engine/camera/cadCamera';
 import type {
   Aabb3,
@@ -32,16 +32,18 @@ import {
   collectSaveableEntityIds,
   displayTransformOf,
   expandGroupSelection,
+  hasUnbakedTransform,
   isEntityEffectivelyVisible,
   preferredSceneShift,
   useSceneStore,
+  type SceneEntity,
 } from '@ui/stores/sceneStore';
-import { batchExportSelectionAction, openProjectFromPathAction } from './projectActions';
+import { batchExportSelectionAction, entitySourceName, openProjectFromPathAction } from './projectActions';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
 import { commitCloudEdit } from './cloudEdits';
 import { classifyFile, shouldIngest } from './fileRouting';
 import { useToolStore } from '@ui/stores/toolStore';
-import { jobApi } from './jobApi';
+import { jobApi, type EngineApi } from './jobApi';
 
 // Shared controller reference to the active 3D ViewportEngine instance
 let activeEngine: ViewportEngine | null = null;
@@ -140,8 +142,12 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
   const jobs = useJobStore.getState();
   const newlyAddedIds: string[] = [];
 
-  for (const filePath of paths) {
-    if (filePath.toLowerCase().endsWith(`.${PROJECT_EXT}`)) {
+  // A project replaces the workspace: opened after other files of the same drop, it discarded them.
+  const isProject = (p: string): boolean => p.toLowerCase().endsWith(`.${PROJECT_EXT}`);
+  const ordered = [...paths.filter(isProject), ...paths.filter((p) => !isProject(p))];
+
+  for (const filePath of ordered) {
+    if (isProject(filePath)) {
       await openProjectFromPathAction(filePath);
       continue;
     }
@@ -399,6 +405,27 @@ export async function generateSyntheticAction(pointCount: number): Promise<void>
 }
 
 /**
+ * Says what the files just written do not hold: a scene transform (BL-086: exports write the
+ * engine's data, which a gizmo move does not change) and scalar fields the format has no place for
+ * (BL-118). Without it the item silently jumps back, or the distances just computed are gone.
+ */
+export function warnExportLosses(exported: ReadonlyArray<{ ent: SceneEntity; filePath: string }>): void {
+  const { log } = useSceneStore.getState();
+  const moved = exported.filter(({ ent }) => hasUnbakedTransform(ent)).map(({ ent }) => ent.name);
+  if (moved.length > 0) {
+    log('warn', `Saved with original coordinates: ${moved.join(', ')}. The scene transform shown in Properties is not written to the file.`);
+  }
+  for (const { ent, filePath } of exported) {
+    const ext = /\.([a-z0-9]+)$/i.exec(filePath)?.[1] ?? '';
+    const lost = scalarFieldsNotSaved(ext, ent.cloudSummary?.scalarFieldNames ?? []);
+    if (lost.length > 0) {
+      const hint = ext.toLowerCase() === 'ply' ? 'LAS / LAZ keeps them.' : 'PLY keeps computed fields.';
+      log('warn', `${ent.name}: .${ext} does not store ${lost.join(', ')}. ${hint}`);
+    }
+  }
+}
+
+/**
  * 11.0a: the main Save (toolbar, File menu, Ctrl+S). Always prioritizes industry-standard formats
  * usable in CloudCompare, QGIS, Blender, etc.:
  *   - 1 cloud (directly selected or sole item in a selected folder) -> LAS/LAZ, E57, PLY, XYZ, PCD
@@ -432,7 +459,7 @@ export async function saveSelectedAction(entityId?: string): Promise<void> {
     scene.log('warn', `${sel.name} is still loading; save it once it is ready.`);
     return;
   }
-  const ext = defaultCloudExportExt(sel.cloudSummary?.sourcePath ?? '');
+  const ext = defaultCloudExportExt(entitySourceName(sel));
   const outPath = await window.cnori.saveGisDialog(cloudSaveFileName(sel.name, ext), 'cloud');
   if (!outPath) return;
   const jobs = useJobStore.getState();
@@ -442,6 +469,7 @@ export async function saveSelectedAction(entityId?: string): Promise<void> {
     const res = await jobApi(jid).saveCloudFile(sel.cloudId, outPath, true);
     jobs.finishJob(jid, res.elapsedMs);
     scene.log('ok', `Saved ${sel.name} to ${outPath} (${res.elapsedMs.toFixed(0)} ms).`);
+    warnExportLosses([{ ent: sel, filePath: outPath }]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     jobs.failJob(jid, msg);
@@ -1256,7 +1284,9 @@ export async function estimateNormalsSelectedAction(params: NormalEstimationPara
   const jid = jobs.startJob(`Normals (${params.model}) ${sel.name}`, 'AVX2 3x3 eigensolver + orient...');
   try {
     const res = await jobApi(jid, 0, 0.7).estimateNormals(sel.cloudId, params);
-    const oct = params.convertToDipHsv ? (await jobApi(jid, 0.7, 1).buildOctree(sel.cloudId)).meta : undefined;
+    const oct = params.convertToDipHsv
+      ? await rebuildAfterEdit(sel, keptScalarField(sel, res.cloud), jobApi(jid, 0.7, 1))
+      : undefined;
     commitCloudEdit(sel.id, `Normals (${params.model}) ${sel.name}`, { cloudSummary: res.cloud, octreeMeta: oct });
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
@@ -1283,8 +1313,8 @@ export async function computeGeomFeaturesSelectedAction(
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`Geometric Features (r=${radius}m)`, 'Computing KD-Tree + AVX2 eigen-features...');
   try {
-    const res = await jobApi(jid).computeGeometricFeatures(sel.cloudId, radius, featureMask);
-    commitCloudEdit(sel.id, `Geometric features (r=${radius} m) ${sel.name}`, { cloudSummary: res.cloud });
+    const res = await jobApi(jid, 0, 0.8).computeGeometricFeatures(sel.cloudId, radius, featureMask);
+    await commitFieldEdit(jid, sel, `Geometric features (r=${radius} m) ${sel.name}`, res.cloud, res.createdFields);
     jobs.finishJob(jid, res.elapsedMs);
     // 11.0 review U-01: show the first new feature, as CloudCompare does.
     if (res.createdFields[0]) await showScalarFieldAction(sel.id, res.createdFields[0]);
@@ -1440,8 +1470,8 @@ export async function evalSfCalcSelectedAction(
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`SF Calc: ${outputFieldName}`, `Evaluating ${expression}...`);
   try {
-    const res = await jobApi(jid).evaluateSfExpression(sel.cloudId, expression, outputFieldName);
-    commitCloudEdit(sel.id, `SF Calculator "${res.fieldName}" ${sel.name}`, { cloudSummary: res.cloud });
+    const res = await jobApi(jid, 0, 0.8).evaluateSfExpression(sel.cloudId, expression, outputFieldName);
+    await commitFieldEdit(jid, sel, `SF Calculator "${res.fieldName}" ${sel.name}`, res.cloud, [res.fieldName]);
     jobs.finishJob(jid, res.elapsedMs);
     await showScalarFieldAction(sel.id, res.fieldName);
     scene.log(
@@ -1460,14 +1490,65 @@ export async function evalSfCalcSelectedAction(
 // =============================================================================
 
 /**
+ * Rebuilds a cloud's display tiles after a native edit committed a new version. When the rebuild
+ * fails or is cancelled the edit is taken back in the engine too: the scene still shows the version
+ * before it, and must not differ from what the next operator reads.
+ */
+async function rebuildAfterEdit(
+  ent: SceneEntity,
+  scalarField: string | undefined,
+  api: Pick<EngineApi, 'buildOctree'> = window.cnori
+): Promise<OctreeMeta> {
+  const cloudId = ent.cloudId!;
+  try {
+    return (await api.buildOctree(cloudId, scalarField ? { scalarField } : undefined)).meta;
+  } catch (err) {
+    if (ent.cloudSummary && useSceneStore.getState().entities[ent.id]) {
+      await window.cnori.restoreCloudVersion(cloudId, ent.cloudSummary.version).catch((e: unknown) => {
+        useSceneStore
+          .getState()
+          .log('error', `${ent.name} could not be put back as it was: ${e instanceof Error ? e.message : String(e)}`);
+      });
+    }
+    throw err;
+  }
+}
+
+/** The field the tiles must keep showing after an edit: the one they carry, while the cloud has it. */
+function keptScalarField(ent: SceneEntity, updated: CloudSummary): string | undefined {
+  const shown = ent.octreeMeta?.scalarName;
+  return shown && updated.scalarFieldNames.includes(shown) ? shown : undefined;
+}
+
+/**
+ * BL-112: mounts an edit that wrote the scalar fields `written`. The tiles hold a copy of one
+ * field: when it is among them, they are rebuilt within the same undo step (on `written[0]`, which
+ * the caller shows next), or the cloud would go on showing the values of the earlier run.
+ */
+async function commitFieldEdit(
+  jid: string,
+  ent: SceneEntity,
+  label: string,
+  cloudSummary: CloudSummary,
+  written: readonly string[]
+): Promise<void> {
+  const shown = ent.octreeMeta?.scalarName;
+  const octreeMeta =
+    shown && written.includes(shown) ? await rebuildAfterEdit(ent, written[0], jobApi(jid, 0.8, 1)) : undefined;
+  commitCloudEdit(ent.id, label, { cloudSummary, octreeMeta });
+}
+
+/**
  * Mounts a native edit's result (rebuilding the octree) and records it as an undoable step (H-28).
- * `label` names the step in the history; it defaults to "Edit <cloud name>".
+ * `label` names the step in the history; it defaults to "Edit <cloud name>". Pass the job's `api`
+ * (BL-085) so the rebuild reports progress and can be cancelled; a cancel undoes the edit.
  */
 export async function refreshCloudAfterNativeEdit(
   entityId: string,
   updatedSummary: CloudSummary,
   activateScalarField?: string,
-  label?: string
+  label?: string,
+  api?: Pick<EngineApi, 'buildOctree'>
 ): Promise<void> {
   const scene = useSceneStore.getState();
   const ent = scene.entities[entityId];
@@ -1475,25 +1556,22 @@ export async function refreshCloudAfterNativeEdit(
 
   // 11.0 review U-01: the tiles carry the field just computed, else keep the field the cloud
   // already shows (a baked transform must not swap a distance field back to intensity).
-  const shown = ent.octreeMeta?.scalarName;
-  const scalarField =
-    activateScalarField ?? (shown && updatedSummary.scalarFieldNames.includes(shown) ? shown : undefined);
+  const scalarField = activateScalarField ?? keptScalarField(ent, updatedSummary);
   // 10.13 L3: an edit can move labeled target points (a baked alignment), so re-read the labels.
-  const [oct, labels] = await Promise.all([
-    window.cnori.buildOctree(ent.cloudId, scalarField ? { scalarField } : undefined),
+  const [meta, labels] = await Promise.all([
+    rebuildAfterEdit(ent, scalarField, api),
     updatedSummary.hasLabels ? window.cnori.getCloudLabels(ent.cloudId) : Promise.resolve(undefined),
   ]);
   const stepLabel = label ?? `Edit ${ent.name}`;
-  if (!commitCloudEdit(entityId, stepLabel, { cloudSummary: updatedSummary, octreeMeta: oct.meta, labels })) return; // deleted meanwhile
+  if (!commitCloudEdit(entityId, stepLabel, { cloudSummary: updatedSummary, octreeMeta: meta, labels })) return; // deleted meanwhile
   if (activateScalarField) {
     scene.updateCloudDisplay(
       entityId,
       {
         colorMode: 'scalar',
         colorRamp: 'turbo',
-        scalarDisplayMin: oct.meta.scalarMin,
-        scalarDisplayMax:
-          oct.meta.scalarMax > oct.meta.scalarMin ? oct.meta.scalarMax : oct.meta.scalarMin + 1,
+        scalarDisplayMin: meta.scalarMin,
+        scalarDisplayMax: meta.scalarMax > meta.scalarMin ? meta.scalarMax : meta.scalarMin + 1,
       },
       false
     );
@@ -1641,6 +1719,7 @@ export async function exportSelectedMeshAction(meshEntityId: string): Promise<vo
     const res = await jobApi(jid).saveMesh(ent.meshId, outPath);
     jobs.finishJob(jid, res.elapsedMs);
     scene.log('ok', `Exported mesh ${ent.name} -> ${outPath} in ${res.elapsedMs.toFixed(1)} ms`);
+    warnExportLosses([{ ent, filePath: outPath }]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     jobs.failJob(jid, msg);

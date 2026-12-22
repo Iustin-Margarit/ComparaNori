@@ -110,7 +110,8 @@ export const ScalarHistogramPanel: React.FC = () => {
   const [busyFilter, setBusyFilter] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Fetch C++20 SIMD histogram when cloud or active scalar field changes
+  // Fetch C++20 SIMD histogram when the cloud, its data (an edit, undo or redo) or the field changes
+  const version = selectedCloud?.cloudSummary?.version ?? 0;
   useEffect(() => {
     if (!selectedCloud || selectedCloud.cloudId === null) return;
     const entityId = selectedCloud.id;
@@ -121,7 +122,7 @@ export const ScalarHistogramPanel: React.FC = () => {
     window.cnori
       .computeScalarHistogram(cloudId, field, 128)
       .then((result) => {
-        if (!cancelled) setKeyedHist({ entityId, cloudId, field, result });
+        if (!cancelled) setKeyedHist({ entityId, cloudId, version, field, result });
       })
       .catch((err) => {
         if (!cancelled) {
@@ -136,9 +137,9 @@ export const ScalarHistogramPanel: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedCloud?.id, selectedCloud?.cloudId, activeField, log]);
+  }, [selectedCloud?.id, selectedCloud?.cloudId, version, activeField, log]);
 
-  const hist = selectedCloud ? histogramFor(keyedHist, selectedCloud.id, selectedCloud.cloudId, activeField) : null;
+  const hist = selectedCloud ? histogramFor(keyedHist, selectedCloud.id, selectedCloud.cloudId, version, activeField) : null;
   const rangeState = selectedCloud
     ? resolveHistogramRange(selectedCloud, activeField, hist, localRange)
     : { linked: false, bounds: null, range: null };

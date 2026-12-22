@@ -31,6 +31,7 @@ import {
 } from '@shared/security';
 import { EngineHost } from './engineHost';
 import { prepareCacheDir } from './cnoriCache';
+import { planBatchExportNames } from './batchExport';
 import { extractProjectArchive, writeProjectArchive } from './projectArchive';
 import { parseSmokeArgs } from './smokeArgs';
 import {
@@ -172,6 +173,17 @@ async function resolveAndGrantLaunchFiles(argv: readonly string[]): Promise<stri
   return existing;
 }
 
+/**
+ * Queues files for the page and tells it to fetch them. The files never travel with the event: one
+ * sent after the page loaded but before React subscribed was lost, and the double-clicked file
+ * never opened. The page also fetches once when it subscribes, so each file is taken exactly once.
+ */
+function queueLaunchFiles(files: string[]): void {
+  if (files.length === 0) return;
+  pendingLaunchFiles.push(...files);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES);
+}
+
 function cleanupAllProjectSessions(): void {
   for (const s of projectSaveSessions.values()) {
     void fs.rm(s.stageDir, { recursive: true, force: true }).catch(() => {});
@@ -193,14 +205,7 @@ if (!hasSingleInstanceLock) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
     }
-    void resolveAndGrantLaunchFiles(commandLine).then((files) => {
-      if (files.length === 0) return;
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
-        mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES, files);
-      } else {
-        pendingLaunchFiles.push(...files);
-      }
-    });
+    void resolveAndGrantLaunchFiles(commandLine).then(queueLaunchFiles);
   });
 }
 
@@ -399,7 +404,7 @@ function registerIpcHandlers(): void {
       if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seenIds.has(id)) {
         throw new IpcArgumentError(`invalid or duplicate asset id '${id}'`);
       }
-      if (ext !== 'cnori' && ext !== 'glb' && ext !== 'json') {
+      if (ext !== 'cnori' && ext !== 'ply' && ext !== 'glb' && ext !== 'json') {
         throw new IpcArgumentError(`invalid asset ext '${ext}'`);
       }
       seenIds.add(id);
@@ -542,19 +547,29 @@ function registerIpcHandlers(): void {
     if (res.canceled || res.filePaths.length === 0) return null;
     const directory = res.filePaths[0];
 
-    const usedLower = new Set<string>();
-    const targets: Array<{ id: string; filePath: string }> = [];
-    for (const s of specs) {
-      const stripped = s.name.replace(/\.[a-z0-9]{1,8}$/i, '') || 'item';
-      let candidate = `${stripped}.${s.ext}`;
-      let n = 2;
-      while (usedLower.has(candidate.toLowerCase())) {
-        candidate = `${stripped}_${n}.${s.ext}`;
-        n++;
-      }
-      usedLower.add(candidate.toLowerCase());
-      targets.push({ id: s.id, filePath: path.join(directory, candidate) });
+    // BL-113: a folder dialog, unlike a save dialog, never warns about files it would replace.
+    const existing = await fs.readdir(directory);
+    let plan = planBatchExportNames(specs, existing, 'replace');
+    if (plan.conflicts.length > 0) {
+      const shown = plan.conflicts.slice(0, 8).join('\n');
+      const more = plan.conflicts.length > 8 ? `\n… and ${plan.conflicts.length - 8} more` : '';
+      const { response } = await dialog.showMessageBox(mainWindow ?? undefined!, {
+        type: 'warning',
+        buttons: ['Keep Both', 'Replace', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+        title: 'Files Already Exist',
+        message:
+          plan.conflicts.length === 1
+            ? 'This folder already has a file with the same name.'
+            : `This folder already has ${plan.conflicts.length} files with the same names.`,
+        detail: `${shown}${more}\n\nKeep Both adds a number to the new files.`,
+      });
+      if (response === 2) return null;
+      if (response === 0) plan = planBatchExportNames(specs, existing, 'keep-both');
     }
+    const targets = specs.map((s, i) => ({ id: s.id, filePath: path.join(directory, plan.names[i]) }));
 
     await engine.grant(
       targets.map((t) => t.filePath),
@@ -784,14 +799,7 @@ app.whenReady().then(() => {
     engine.start();
     registerIpcHandlers();
     if (!isSmokeTest) {
-      void resolveAndGrantLaunchFiles(process.argv).then((files) => {
-        if (files.length === 0) return;
-        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading()) {
-          mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES, files);
-        } else {
-          pendingLaunchFiles.push(...files);
-        }
-      });
+      void resolveAndGrantLaunchFiles(process.argv).then(queueLaunchFiles);
     }
     createMainWindow();
     void engine

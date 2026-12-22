@@ -14,8 +14,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
+#include <string>
+#include <vector>
 
 namespace cnori {
 
@@ -629,6 +632,35 @@ LoadResult load_ply(
   return res;
 }
 
+namespace {
+
+/// BL-117: PLY property names for the cloud's scalar fields, in order. A name ends at the first
+/// space, so "x offset" was read back as a second `x` (wrong coordinates) and "Dip (deg)" lost its
+/// unit. Spaces become '_'; a name that readers take for a standard property gets "scalar_" in
+/// front, and names that became equal are numbered.
+std::vector<std::string> ply_scalar_property_names(const PointCloud& cloud) {
+  static constexpr const char* kStandard[] = {
+      "x", "y", "z", "red", "green", "blue", "r", "g", "b", "alpha", "a", "diffuse_red", "diffuse_green",
+      "diffuse_blue", "nx", "ny", "nz", "intensity", "classification", "scalar_Intensity", "scalar_Classification"};
+  std::vector<std::string> names;
+  names.reserve(cloud.scalar_fields.size());
+  for (const auto& sf : cloud.scalar_fields) {
+    std::string base = sf.name.empty() ? std::string("scalar") : sf.name;
+    for (char& ch : base) {
+      if (static_cast<unsigned char>(ch) <= ' ' || ch == 0x7f) ch = '_';
+    }
+    if (std::find(std::begin(kStandard), std::end(kStandard), base) != std::end(kStandard)) base.insert(0, "scalar_");
+    std::string name = base;
+    for (int n = 2; std::find(names.begin(), names.end(), name) != names.end(); ++n) {
+      name = base + "_" + std::to_string(n);
+    }
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
+}  // namespace
+
 bool save_ply(const PointCloud& cloud, const std::string& path, bool binary, std::string* err,
               const CancellationToken* cancel, ProgressReporter* progress) {
   StagedFile staged(path);
@@ -670,8 +702,8 @@ bool save_ply(const PointCloud& cloud, const std::string& path, bool binary, std
   if (has_class) {
     hdr << "property uchar classification\n";
   }
-  for (const auto& sf : cloud.scalar_fields) {
-    hdr << "property float " << sf.name << "\n";
+  for (const std::string& name : ply_scalar_property_names(cloud)) {
+    hdr << "property float " << name << "\n";
   }
   hdr << "end_header\n";
 
