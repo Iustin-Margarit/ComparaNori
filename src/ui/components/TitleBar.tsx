@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { APP_NAME, CACHE_EXT, PROJECT_EXT } from '@shared/appIdentity';
 import {
   Activity,
@@ -7,11 +7,14 @@ import {
   Box,
   Camera,
   Clock,
+  Combine,
   Compass,
   Copy,
   Crosshair,
+  DatabaseZap,
   DraftingCompass,
   Eye,
+  FilePlus2,
   Filter,
   Focus,
   FolderOpen,
@@ -29,7 +32,10 @@ import {
   Mountain,
   MousePointer2,
   Move,
+  Package,
+  PackageOpen,
   Paintbrush,
+  Pencil,
   Redo2,
   Ruler,
   Save,
@@ -37,8 +43,8 @@ import {
   Settings,
   Shapes,
   Sigma,
-  SlidersHorizontal,
   Sparkles,
+  SquareDashed,
   Sun,
   Terminal,
   Trash2,
@@ -46,6 +52,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { RecentFileEntry } from '@shared/ipc';
+import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
@@ -84,8 +91,14 @@ import {
 import {
   ClipBoxIcon,
   ComparaNoriMark,
+  MenuBar,
+  MeshTriangleIcon,
+  PointCloudIcon,
   ScissorsLassoIcon,
   TransformGizmoIcon,
+  ViewFaceIcon,
+  type MenuDef,
+  type MenuEntry,
 } from '@ui/components/ui';
 
 export interface TitleBarProps {
@@ -93,11 +106,10 @@ export interface TitleBarProps {
   onResetLayout: () => void;
 }
 
-type MenuId = 'file' | 'edit' | 'tools' | 'process' | 'compare' | 'gis' | 'view' | 'help';
-
 export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
   const theme = useUiPrefsStore((s) => s.theme);
   const zenMode = useUiPrefsStore((s) => s.zenMode);
+  const consoleOpen = useUiPrefsStore((s) => s.consoleOpen);
   const showPivotReticle = useUiPrefsStore((s) => s.showPivotReticle);
   const showSelectionBBox = useUiPrefsStore((s) => s.showSelectionBBox);
   const toggleDarkLight = useUiPrefsStore((s) => s.toggleDarkLight);
@@ -111,86 +123,217 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
 
   const setCommandPaletteOpen = useSceneStore((s) => s.setCommandPaletteOpen);
   const edlEnabled = useSceneStore((s) => s.renderSettings.edlEnabled);
+  const projection = useSceneStore((s) => s.projection);
   const updateRenderSettings = useSceneStore((s) => s.updateRenderSettings);
   const selectedIds = useSceneStore((s) => s.selectedIds);
   const createGroup = useSceneStore((s) => s.createGroup);
-  const removeEntities = useSceneStore((s) => s.removeEntities);
   const toggleVisibility = useSceneStore((s) => s.toggleVisibility);
   const setTransformModalOpen = useSceneStore((s) => s.setTransformModalOpen);
 
+  const activeTool = useToolStore((s) => s.activeTool);
   const setActiveTool = useToolStore((s) => s.setActiveTool);
   const clipBoxEnabled = useToolStore((s) => s.clipBoxEnabled);
   const setClipBoxEnabled = useToolStore((s) => s.setClipBoxEnabled);
 
-  const canUndo = useHistoryStore((s) => s.undoStack.length > 0);
-  const canRedo = useHistoryStore((s) => s.redoStack.length > 0);
+  const undoLabel = useHistoryStore((s) => s.undoStack[s.undoStack.length - 1]?.label);
+  const redoLabel = useHistoryStore((s) => s.redoStack[s.redoStack.length - 1]?.label);
 
-  const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
-  const barRef = useRef<HTMLDivElement | null>(null);
 
   const light = isLightTheme(theme);
+  const none = selectedIds.length === 0;
 
-  useEffect(() => {
-    if (!openMenu) return;
-    let active = true;
-    if (openMenu === 'file') {
-      void window.cnori
-        .getRecentFiles()
-        .then((list) => {
-          if (active) setRecentFiles(list);
-        })
-        .catch(() => {
-          if (active) setRecentFiles([]);
-        });
-    }
+  const onMenuOpen = useCallback((id: string) => {
+    if (id !== 'file') return;
+    window.cnori
+      .getRecentFiles()
+      .then(setRecentFiles)
+      .catch(() => setRecentFiles([]));
+  }, []);
 
-    const onPointerDown = (e: PointerEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      active = false;
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [openMenu]);
+  const recentItems: MenuEntry[] =
+    recentFiles.length === 0
+      ? [{ kind: 'item', id: 'recent-none', label: 'No recent files', disabled: true, run: () => {} }]
+      : [
+          ...recentFiles.slice(0, 8).map(
+            (rf): MenuEntry => ({
+              kind: 'item',
+              id: rf.path,
+              label: rf.name,
+              title: rf.path,
+              hint: rf.ext.replace(/^\./, '').toUpperCase(),
+              icon: <PointCloudIcon size={15} />,
+              run: () => void openRecentFileAction(rf.path),
+            })
+          ),
+          { kind: 'separator', id: 'recent-sep' },
+          {
+            kind: 'item',
+            id: 'recent-clear',
+            label: 'Clear list',
+            icon: <Trash2 size={15} />,
+            run: () => {
+              void window.cnori.clearRecentFiles();
+              setRecentFiles([]);
+            },
+          },
+        ];
 
-  const run = (fn: () => void) => {
-    setOpenMenu(null);
-    fn();
-  };
+  const isSegment = activeTool === 'segment-polygon' || activeTool === 'segment-rect' || activeTool === 'segment-lasso';
 
-  const renderMenuButton = (id: MenuId, label: string, content: React.ReactNode) => (
-    <div key={id} className="titlebar-menu-wrap">
-      <button
-        type="button"
-        className={`menubar-trigger${openMenu === id ? ' active' : ''}`}
-        aria-haspopup="menu"
-        aria-expanded={openMenu === id}
-        onClick={() => setOpenMenu((cur) => (cur === id ? null : id))}
-        onMouseEnter={() => {
-          if (openMenu !== null && openMenu !== id) setOpenMenu(id);
-        }}
-      >
-        {label}
-      </button>
-      {openMenu === id && (
-        <div role="menu" className="titlebar-dropdown">
-          {content}
-        </div>
-      )}
-    </div>
-  );
+  const menus: MenuDef[] = [
+    {
+      id: 'file',
+      label: 'File',
+      items: [
+        { kind: 'item', id: 'new', label: 'New scene', icon: <FilePlus2 size={15} />, tone: 'file', shortcut: 'Ctrl+N', run: () => void newSceneAction() },
+        { kind: 'item', id: 'open', label: 'Open…', icon: <FolderOpen size={15} />, tone: 'file', shortcut: 'Ctrl+O', title: 'Open point clouds, meshes, GIS layers or a project', run: () => void openFilesAction() },
+        { kind: 'submenu', id: 'recent', label: 'Open recent', icon: <Clock size={15} />, tone: 'file', items: recentItems },
+        { kind: 'section', id: 's-export', label: 'Selection' },
+        { kind: 'item', id: 'save', label: 'Save as…', hint: 'LAS, E57, PLY, OBJ', icon: <Save size={15} />, tone: 'file', shortcut: 'Ctrl+S', title: 'Save the selection in a standard format: LAS/LAZ, E57, PLY, XYZ, PCD, OBJ, STL, GLB', run: () => void saveSelectedAction() },
+        { kind: 'item', id: 'save-cache', label: 'Save fast-reopen cache…', hint: `.${CACHE_EXT}`, icon: <DatabaseZap size={15} />, tone: 'file', run: () => void saveSelectedCnoriAction() },
+        { kind: 'section', id: 's-project', label: 'Project' },
+        { kind: 'item', id: 'project-open', label: 'Open project…', hint: `.${PROJECT_EXT}`, icon: <PackageOpen size={15} />, tone: 'file', run: () => void openProjectDialogAction() },
+        { kind: 'item', id: 'project-save', label: 'Save project…', icon: <Package size={15} />, tone: 'file', shortcut: 'Ctrl+Shift+S', run: () => void saveProjectAction() },
+        { kind: 'separator', id: 'sep-1' },
+        { kind: 'item', id: 'screenshot', label: 'Export image…', hint: 'PNG', icon: <Camera size={15} />, tone: 'util', run: () => void captureAndSaveScreenshotAction() },
+        {
+          kind: 'submenu',
+          id: 'samples',
+          label: 'Sample data',
+          icon: <Sparkles size={15} />,
+          tone: 'util',
+          items: [
+            { kind: 'item', id: 'sample-1m', label: 'Terrain cloud', hint: '1M points', icon: <PointCloudIcon size={15} />, run: () => void generateSyntheticAction(1_000_000) },
+            { kind: 'item', id: 'sample-10m', label: 'Stress-test cloud', hint: '10M points', icon: <PointCloudIcon size={15} />, run: () => void generateSyntheticAction(10_000_000) },
+            { kind: 'item', id: 'sample-sphere', label: 'Sphere mesh', icon: <MeshTriangleIcon size={15} />, run: () => void createDemoMeshAction('icosphere') },
+            { kind: 'item', id: 'sample-plane', label: 'Plane mesh', icon: <MeshTriangleIcon size={15} />, run: () => void createDemoMeshAction('plane') },
+          ],
+        },
+        { kind: 'separator', id: 'sep-2' },
+        { kind: 'item', id: 'settings', label: 'Settings…', icon: <Settings size={15} />, shortcut: 'Ctrl+,', run: () => setSettingsOpen(true) },
+      ],
+    },
+    {
+      id: 'edit',
+      label: 'Edit',
+      items: [
+        { kind: 'item', id: 'undo', label: 'Undo', hint: undoLabel, icon: <Undo2 size={15} />, tone: 'file', shortcut: 'Ctrl+Z', disabled: undoLabel === undefined, run: undoWithFeedback },
+        { kind: 'item', id: 'redo', label: 'Redo', hint: redoLabel, icon: <Redo2 size={15} />, tone: 'file', shortcut: 'Ctrl+Y', disabled: redoLabel === undefined, run: redoWithFeedback },
+        { kind: 'section', id: 's-sel', label: 'Selection' },
+        { kind: 'item', id: 'transform', label: 'Transform…', icon: <Move size={15} />, tone: 'edit', shortcut: 'Ctrl+T', disabled: none, run: () => setTransformModalOpen(true) },
+        { kind: 'item', id: 'rename', label: 'Rename', icon: <Pencil size={15} />, tone: 'edit', shortcut: 'F2', disabled: selectedIds.length !== 1, run: () => window.dispatchEvent(new CustomEvent('cnori:rename-selected')) },
+        { kind: 'item', id: 'visibility', label: 'Show / hide', icon: <Eye size={15} />, tone: 'edit', shortcut: 'H', disabled: none, run: () => selectedIds.forEach((id) => toggleVisibility(id)) },
+        { kind: 'item', id: 'group', label: 'Group', icon: <FolderPlus size={15} />, tone: 'edit', disabled: none, run: () => createGroup('Group', selectedIds) },
+        { kind: 'section', id: 's-clouds', label: 'Point clouds' },
+        { kind: 'item', id: 'clone', label: 'Duplicate', icon: <Copy size={15} />, tone: 'file', disabled: none, run: () => void cloneSelectedCloudAction() },
+        { kind: 'item', id: 'merge', label: 'Merge selected', icon: <Combine size={15} />, tone: 'file', disabled: selectedIds.length < 2, run: () => void mergeSelectedCloudsAction() },
+        { kind: 'separator', id: 'sep-1' },
+        { kind: 'item', id: 'delete', label: 'Delete', icon: <Trash2 size={15} />, shortcut: 'Del', danger: true, disabled: none, run: () => deleteWithFeedback(selectedIds) },
+      ],
+    },
+    {
+      id: 'tools',
+      label: 'Tools',
+      items: [
+        { kind: 'item', id: 'navigate', label: 'Navigate', hint: 'orbit, pan, zoom', icon: <MousePointer2 size={15} />, tone: 'measure', shortcut: 'Esc', current: activeTool === 'navigate', run: () => setActiveTool('navigate') },
+        { kind: 'section', id: 's-measure', label: 'Measure' },
+        { kind: 'item', id: 'pick', label: 'Pick points and labels', icon: <Crosshair size={15} />, tone: 'measure', current: activeTool === 'pick-inspect', run: () => setActiveTool('pick-inspect') },
+        { kind: 'item', id: 'distance', label: 'Distance and slope', hint: '2 points', icon: <Ruler size={15} />, tone: 'measure', current: activeTool === 'measure-2pt', run: () => setActiveTool('measure-2pt') },
+        { kind: 'item', id: 'angle', label: 'Angle and area', hint: '3 points', icon: <DraftingCompass size={15} />, tone: 'measure', current: activeTool === 'measure-3pt', run: () => setActiveTool('measure-3pt') },
+        { kind: 'item', id: 'profile', label: 'Elevation profile', hint: 'polyline', icon: <Activity size={15} />, tone: 'measure', current: activeTool === 'measure-polyline', run: () => setActiveTool('measure-polyline') },
+        { kind: 'section', id: 's-edit', label: 'Edit points' },
+        { kind: 'item', id: 'clip', label: 'Clipping box', icon: <ClipBoxIcon size={15} />, tone: 'edit', checked: clipBoxEnabled, run: () => (clipBoxEnabled ? setClipBoxEnabled(false) : fitClipBoxToSelectionAction()) },
+        { kind: 'item', id: 'segment', label: 'Segment', hint: 'polygon, box, lasso', icon: <ScissorsLassoIcon size={15} />, tone: 'edit', current: isSegment, run: () => setActiveTool('segment-polygon') },
+        { kind: 'item', id: 'brush', label: 'Brush select', icon: <Paintbrush size={15} />, tone: 'edit', current: activeTool === 'segment-brush', run: () => setActiveTool('segment-brush') },
+        { kind: 'item', id: 'gizmo', label: 'Move / rotate gizmo', icon: <TransformGizmoIcon size={15} />, tone: 'edit', shortcut: 'G / R / S', current: activeTool === 'gizmo', run: () => setActiveTool('gizmo') },
+        { kind: 'section', id: 's-panels', label: 'Panels' },
+        { kind: 'item', id: 'tools-panel', label: 'Tools panel', icon: <Wrench size={15} />, tone: 'util', run: () => focusDockPanel('tools') },
+        { kind: 'item', id: 'histogram', label: 'Scalar histogram', icon: <BarChart3 size={15} />, tone: 'util', run: () => focusDockPanel('scalarHistogram') },
+      ],
+    },
+    {
+      id: 'process',
+      label: 'Process',
+      items: [
+        { kind: 'item', id: 'dna', label: 'Suggest parameters', hint: 'Cloud DNA', icon: <Sparkles size={15} />, tone: 'process', title: 'Measure spacing and density of the cloud and fill in good starting values', run: () => { openProcessOperator('clean'); void analyzeCloudDnaAction(); } },
+        { kind: 'separator', id: 'sep-1' },
+        { kind: 'item', id: 'clean', label: 'Subsample and filter', hint: 'SOR, ROR, noise', icon: <Filter size={15} />, tone: 'process', run: () => openProcessOperator('clean') },
+        { kind: 'item', id: 'normals', label: 'Normals and features', icon: <Compass size={15} />, tone: 'process', run: () => openProcessOperator('normals') },
+        { kind: 'item', id: 'regions', label: 'Split into regions', hint: 'components, region grow', icon: <Shapes size={15} />, tone: 'process', run: () => openProcessOperator('regions') },
+        { kind: 'item', id: 'sfcalc', label: 'Scalar field calculator', icon: <Sigma size={15} />, tone: 'process', run: () => openProcessOperator('sfcalc') },
+      ],
+    },
+    {
+      id: 'compare',
+      label: 'Align & Compare',
+      items: [
+        { kind: 'section', id: 's-align', label: 'Align' },
+        { kind: 'item', id: 'align', label: 'Align by targets or points', icon: <Crosshair size={15} />, tone: 'compare', run: () => openCompareOperator('align') },
+        { kind: 'item', id: 'icp', label: 'Fine registration', hint: 'ICP', icon: <GitCompareArrows size={15} />, tone: 'compare', run: () => openCompareOperator('icp') },
+        { kind: 'section', id: 's-compare', label: 'Compare' },
+        { kind: 'item', id: 'distances', label: 'Distances', hint: 'C2C, C2M, M3C2', icon: <Layers size={15} />, tone: 'compare', run: () => openCompareOperator('compare') },
+      ],
+    },
+    {
+      id: 'gis',
+      label: 'GIS & Mesh',
+      items: [
+        { kind: 'section', id: 's-terrain', label: 'Terrain' },
+        { kind: 'item', id: 'csf', label: 'Classify ground', hint: 'CSF', icon: <Mountain size={15} />, tone: 'gis', run: () => openGisOperator('csf') },
+        { kind: 'item', id: 'raster', label: 'Raster and contours', hint: 'DEM, GeoTIFF', icon: <Grid size={15} />, tone: 'gis', run: () => openGisOperator('raster') },
+        { kind: 'item', id: 'volume', label: 'Cut / fill volume', icon: <Box size={15} />, tone: 'gis', run: () => openGisOperator('volume') },
+        { kind: 'section', id: 's-surface', label: 'Surfaces' },
+        { kind: 'item', id: 'reconstruct', label: 'Reconstruct mesh', hint: 'Delaunay, Poisson', icon: <MeshTriangleIcon size={15} />, tone: 'gis', run: () => openGisOperator('reconstruct') },
+        { kind: 'item', id: 'analytics', label: 'Detect shapes', hint: 'planes, facets, broom', icon: <Shapes size={15} />, tone: 'gis', run: () => openGisOperator('analytics') },
+      ],
+    },
+    {
+      id: 'view',
+      label: 'View',
+      items: [
+        { kind: 'section', id: 's-camera', label: 'Camera' },
+        {
+          kind: 'submenu',
+          id: 'views',
+          label: 'Standard views',
+          icon: <ViewFaceIcon face="iso" size={15} />,
+          tone: 'measure',
+          items: [
+            { kind: 'item', id: 'iso', label: 'Isometric', icon: <ViewFaceIcon face="iso" size={15} />, tone: 'measure', shortcut: '1', run: () => setCameraStandardView('iso') },
+            { kind: 'item', id: 'top', label: 'Top', hint: '+Z', icon: <ViewFaceIcon face="top" size={15} />, tone: 'measure', shortcut: '2', run: () => setCameraStandardView('top') },
+            { kind: 'item', id: 'front', label: 'Front', hint: '−Y', icon: <ViewFaceIcon face="front" size={15} />, tone: 'measure', shortcut: '3', run: () => setCameraStandardView('front') },
+            { kind: 'item', id: 'right', label: 'Right', hint: '+X', icon: <ViewFaceIcon face="right" size={15} />, tone: 'measure', shortcut: '4', run: () => setCameraStandardView('right') },
+            { kind: 'item', id: 'left', label: 'Left', hint: '−X', icon: <ViewFaceIcon face="left" size={15} />, tone: 'measure', shortcut: '5', run: () => setCameraStandardView('left') },
+            { kind: 'item', id: 'back', label: 'Back', hint: '+Y', icon: <ViewFaceIcon face="back" size={15} />, tone: 'measure', shortcut: '6', run: () => setCameraStandardView('back') },
+          ],
+        },
+        { kind: 'item', id: 'fit', label: 'Fit to selection', icon: <Focus size={15} />, tone: 'measure', shortcut: 'F', run: fitCameraToSelectionOrAll },
+        { kind: 'item', id: 'ortho', label: 'Orthographic', icon: <Box size={15} />, tone: 'measure', shortcut: 'P', checked: projection === 'orthographic', run: toggleCameraProjection },
+        { kind: 'section', id: 's-show', label: 'Viewport' },
+        { kind: 'item', id: 'edl', label: 'Eye-dome lighting', icon: <Eye size={15} />, tone: 'measure', checked: edlEnabled, run: () => updateRenderSettings({ edlEnabled: !edlEnabled }) },
+        { kind: 'item', id: 'bbox', label: 'Selection box', icon: <SquareDashed size={15} />, tone: 'measure', checked: showSelectionBBox, run: toggleSelectionBBox },
+        { kind: 'item', id: 'pivot', label: 'Orbit pivot', icon: <Crosshair size={15} />, tone: 'measure', checked: showPivotReticle, run: togglePivotReticle },
+        { kind: 'section', id: 's-window', label: 'Window' },
+        { kind: 'item', id: 'console', label: 'Console and jobs', icon: <Terminal size={15} />, tone: 'util', checked: consoleOpen, run: toggleConsoleOpen },
+        { kind: 'item', id: 'zen', label: 'Zen mode', icon: <Maximize2 size={15} />, tone: 'util', shortcut: 'F11', checked: zenMode, run: toggleZenMode },
+        { kind: 'item', id: 'reset-layout', label: 'Reset layout', icon: <LayoutGrid size={15} />, tone: 'util', run: onResetLayout },
+      ],
+    },
+    {
+      id: 'help',
+      label: 'Help',
+      items: [
+        { kind: 'item', id: 'guide', label: 'User Guide', icon: <BookOpen size={15} />, shortcut: 'F1', run: () => openHelp('quickstart') },
+        { kind: 'item', id: 'shortcuts', label: 'Keyboard shortcuts', icon: <Keyboard size={15} />, run: () => openSettingsTab('shortcuts') },
+        { kind: 'separator', id: 'sep-1' },
+        { kind: 'item', id: 'about', label: `About ${APP_NAME}`, icon: <Info size={15} />, run: () => openHelp('about') },
+      ],
+    },
+  ];
 
   return (
-    <header className="titlebar" ref={barRef}>
+    <header className="titlebar">
       <div className="titlebar-left">
         <div className="titlebar-brand">
           <ComparaNoriMark size={17} />
@@ -199,405 +342,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
 
         <div className="titlebar-sep" />
 
-        <nav className="menubar-nav" aria-label="Application Menu Bar">
-          {renderMenuButton(
-            'file',
-            'File',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void newSceneAction())}>
-                <span className="ui-context-icon"><Trash2 size={13} /></span>
-                <span className="ui-context-label">New Empty Scene</span>
-                <span className="ui-context-kbd">Ctrl+N</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void openFilesAction())}>
-                <span className="ui-context-icon"><FolderOpen size={13} /></span>
-                <span className="ui-context-label">Open File or Project…</span>
-                <span className="ui-context-kbd">Ctrl+O</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveSelectedAction())}>
-                <span className="ui-context-icon"><Save size={13} /></span>
-                <span className="ui-context-label">Save / Export Standard (LAS, E57, PLY, OBJ, GLB)…</span>
-                <span className="ui-context-kbd">Ctrl+S</span>
-              </button>
-
-              <div className="ui-context-sep" />
-              <div className="titlebar-dropdown-heading">Whole Workspace &amp; Fast Cache</div>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void openProjectDialogAction())}>
-                <span className="ui-context-icon"><FolderOpen size={13} /></span>
-                <span className="ui-context-label">Open Project (.{PROJECT_EXT})…</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveProjectAction())}>
-                <span className="ui-context-icon"><Save size={13} /></span>
-                <span className="ui-context-label">Save Whole Project (.{PROJECT_EXT})…</span>
-                <span className="ui-context-kbd">Ctrl+Shift+S</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void saveSelectedCnoriAction())}>
-                <span className="ui-context-icon"><Save size={13} /></span>
-                <span className="ui-context-label">Save Fast-Reopen Cache (.{CACHE_EXT})…</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void captureAndSaveScreenshotAction())}>
-                <span className="ui-context-icon"><Camera size={13} /></span>
-                <span className="ui-context-label">Render High-Res PNG…</span>
-              </button>
-
-              {recentFiles.length > 0 && (
-                <>
-                  <div className="ui-context-sep" />
-                  <div className="titlebar-dropdown-heading">Recent Files</div>
-                  {recentFiles.slice(0, 6).map((rf) => (
-                    <button
-                      key={rf.path}
-                      type="button"
-                      role="menuitem"
-                      className="ui-context-item"
-                      title={rf.path}
-                      onClick={() => run(() => void openRecentFileAction(rf.path))}
-                    >
-                      <span className="ui-context-icon"><Clock size={12} /></span>
-                      <span className="ui-context-label">{rf.name}</span>
-                      <span className="ui-context-kbd">{rf.ext.toUpperCase()}</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="ui-context-item"
-                    onClick={() =>
-                      run(() => {
-                        void window.cnori.clearRecentFiles();
-                        setRecentFiles([]);
-                      })
-                    }
-                  >
-                    <span className="ui-context-icon"><Trash2 size={12} /></span>
-                    <span className="ui-context-label">Clear Recent Files</span>
-                  </button>
-                </>
-              )}
-
-              <div className="ui-context-sep" />
-              <div className="titlebar-dropdown-heading">Synthetic Samples</div>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void generateSyntheticAction(1_000_000))}>
-                <span className="ui-context-icon"><Sparkles size={12} /></span>
-                <span className="ui-context-label">1M Terrain Cloud</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void generateSyntheticAction(10_000_000))}>
-                <span className="ui-context-icon"><Sparkles size={12} /></span>
-                <span className="ui-context-label">10M Stress Cloud</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void createDemoMeshAction('icosphere'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Demo Icosphere Mesh</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => void createDemoMeshAction('plane'))}>
-                <span className="ui-context-icon"><Grid size={12} /></span>
-                <span className="ui-context-label">Demo Plane Mesh</span>
-              </button>
-
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setSettingsOpen(true))}>
-                <span className="ui-context-icon"><Settings size={13} /></span>
-                <span className="ui-context-label">Settings &amp; Themes…</span>
-                <span className="ui-context-kbd">Ctrl+,</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'edit',
-            'Edit',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" disabled={!canUndo} onClick={() => run(() => useHistoryStore.getState().undo())}>
-                <span className="ui-context-icon"><Undo2 size={13} /></span>
-                <span className="ui-context-label">Undo</span>
-                <span className="ui-context-kbd">Ctrl+Z</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" disabled={!canRedo} onClick={() => run(() => useHistoryStore.getState().redo())}>
-                <span className="ui-context-icon"><Redo2 size={13} /></span>
-                <span className="ui-context-label">Redo</span>
-                <span className="ui-context-kbd">Ctrl+Y</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" disabled={selectedIds.length === 0} onClick={() => run(() => void cloneSelectedCloudAction())}>
-                <span className="ui-context-icon"><Copy size={13} /></span>
-                <span className="ui-context-label">Clone Selected Cloud</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" disabled={selectedIds.length < 2} onClick={() => run(() => void mergeSelectedCloudsAction())}>
-                <span className="ui-context-icon"><Layers size={13} /></span>
-                <span className="ui-context-label">Merge Selected Clouds</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" disabled={selectedIds.length === 0} onClick={() => run(() => createGroup('Group', selectedIds))}>
-                <span className="ui-context-icon"><FolderPlus size={13} /></span>
-                <span className="ui-context-label">Group Selected</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" disabled={selectedIds.length === 0} onClick={() => run(() => setTransformModalOpen(true))}>
-                <span className="ui-context-icon"><Move size={13} /></span>
-                <span className="ui-context-label">Apply 4×4 Transformation…</span>
-                <span className="ui-context-kbd">Ctrl+T</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="ui-context-item"
-                disabled={selectedIds.length === 0}
-                onClick={() => run(() => selectedIds.forEach((id) => toggleVisibility(id)))}
-              >
-                <span className="ui-context-icon"><Eye size={13} /></span>
-                <span className="ui-context-label">Toggle Visibility</span>
-                <span className="ui-context-kbd">H</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="ui-context-item"
-                disabled={selectedIds.length !== 1}
-                onClick={() => run(() => window.dispatchEvent(new CustomEvent('cnori:rename-selected')))}
-              >
-                <span className="ui-context-icon"><Wrench size={12} /></span>
-                <span className="ui-context-label">Rename Selected</span>
-                <span className="ui-context-kbd">F2</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item danger" disabled={selectedIds.length === 0} onClick={() => run(() => removeEntities(selectedIds))}>
-                <span className="ui-context-icon"><Trash2 size={13} /></span>
-                <span className="ui-context-label">Delete Selected</span>
-                <span className="ui-context-kbd">Del</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'tools',
-            'Tools',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('navigate'))}>
-                <span className="ui-context-icon"><MousePointer2 size={13} /></span>
-                <span className="ui-context-label">Navigate / Orbit</span>
-                <span className="ui-context-kbd">Esc</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('pick-inspect'))}>
-                <span className="ui-context-icon"><Crosshair size={13} /></span>
-                <span className="ui-context-label">Point Picking &amp; Labels</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('measure-2pt'))}>
-                <span className="ui-context-icon"><Ruler size={13} /></span>
-                <span className="ui-context-label">2-Point 3D Distance &amp; Slope</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('measure-3pt'))}>
-                <span className="ui-context-icon"><DraftingCompass size={13} /></span>
-                <span className="ui-context-label">3-Point Angle &amp; Area</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('measure-polyline'))}>
-                <span className="ui-context-icon"><Activity size={13} /></span>
-                <span className="ui-context-label">Polyline &amp; Elevation Profile</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                className="ui-context-item"
-                onClick={() => run(() => (clipBoxEnabled ? setClipBoxEnabled(false) : fitClipBoxToSelectionAction()))}
-              >
-                <span className="ui-context-icon"><ClipBoxIcon size={13} /></span>
-                <span className="ui-context-label">3D Clipping Box &amp; Repeat-Slice</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('segment-polygon'))}>
-                <span className="ui-context-icon"><ScissorsLassoIcon size={13} /></span>
-                <span className="ui-context-label">Interactive Scissors Segmentation</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('segment-brush'))}>
-                <span className="ui-context-icon"><Paintbrush size={13} /></span>
-                <span className="ui-context-label">3D Spherical Paint / Erase Brush</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setActiveTool('gizmo'))}>
-                <span className="ui-context-icon"><TransformGizmoIcon size={13} /></span>
-                <span className="ui-context-label">Interactive 3D Transform Gizmo</span>
-                <span className="ui-context-kbd">G/R/S</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => focusDockPanel('tools'))}>
-                <span className="ui-context-icon"><Wrench size={13} /></span>
-                <span className="ui-context-label">Open Interactive Tools Panel</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => focusDockPanel('scalarHistogram'))}>
-                <span className="ui-context-icon"><BarChart3 size={13} /></span>
-                <span className="ui-context-label">Open Scalar Histogram &amp; Filter</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'process',
-            'Process',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => { openProcessOperator('clean'); void analyzeCloudDnaAction(); })}>
-                <span className="ui-context-icon"><Sparkles size={13} /></span>
-                <span className="ui-context-label">Cloud DNA Auto-Tuner</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openProcessOperator('clean'))}>
-                <span className="ui-context-icon"><Filter size={13} /></span>
-                <span className="ui-context-label">Subsampling &amp; Outlier Filters (SOR/ROR/Noise)</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openProcessOperator('normals'))}>
-                <span className="ui-context-icon"><Compass size={13} /></span>
-                <span className="ui-context-label">Normals Estimation &amp; Geometric Features (17)</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openProcessOperator('regions'))}>
-                <span className="ui-context-icon"><Shapes size={13} /></span>
-                <span className="ui-context-label">Connected Components &amp; Surface Region Grow</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openProcessOperator('sfcalc'))}>
-                <span className="ui-context-icon"><Sigma size={13} /></span>
-                <span className="ui-context-label">Scalar Field Calculator</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'compare',
-            'Align & Compare',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openCompareOperator('align'))}>
-                <span className="ui-context-icon"><Crosshair size={13} /></span>
-                <span className="ui-context-label">TargetID Auto-Match &amp; Point-Pair Align</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openCompareOperator('icp'))}>
-                <span className="ui-context-icon"><GitCompareArrows size={13} /></span>
-                <span className="ui-context-label">Fine Registration (ICP)</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openCompareOperator('compare'))}>
-                <span className="ui-context-icon"><Ruler size={13} /></span>
-                <span className="ui-context-label">Distances (C2C / Signed C2M / M3C2) &amp; Mesh</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'gis',
-            'GIS & Mesh',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openGisOperator('csf'))}>
-                <span className="ui-context-icon"><Mountain size={13} /></span>
-                <span className="ui-context-label">CSF Ground Classification</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openGisOperator('raster'))}>
-                <span className="ui-context-icon"><Grid size={13} /></span>
-                <span className="ui-context-label">2.5D Rasterize / DEM / GeoTIFF / Contours</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openGisOperator('volume'))}>
-                <span className="ui-context-icon"><Layers size={13} /></span>
-                <span className="ui-context-label">2.5D Cut / Fill / Net Volume</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openGisOperator('reconstruct'))}>
-                <span className="ui-context-icon"><Box size={13} /></span>
-                <span className="ui-context-label">Surface Reconstruction (Delaunay / Poisson)</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openGisOperator('analytics'))}>
-                <span className="ui-context-icon"><Shapes size={13} /></span>
-                <span className="ui-context-label">RANSAC Shapes, 3D Facets &amp; Virtual Broom</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'view',
-            'View',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('iso'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Isometric View</span>
-                <span className="ui-context-kbd">1</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('top'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Top View (+Z)</span>
-                <span className="ui-context-kbd">2</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('front'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Front View (-Y)</span>
-                <span className="ui-context-kbd">3</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('right'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Right View (+X)</span>
-                <span className="ui-context-kbd">4</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('left'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Left View (-X)</span>
-                <span className="ui-context-kbd">5</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => setCameraStandardView('back'))}>
-                <span className="ui-context-icon"><Box size={12} /></span>
-                <span className="ui-context-label">Back View (+Y)</span>
-                <span className="ui-context-kbd">6</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(fitCameraToSelectionOrAll)}>
-                <span className="ui-context-icon"><Focus size={13} /></span>
-                <span className="ui-context-label">Fit Selection / Scene</span>
-                <span className="ui-context-kbd">F</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(toggleCameraProjection)}>
-                <span className="ui-context-icon"><SlidersHorizontal size={13} /></span>
-                <span className="ui-context-label">Toggle Perspective / Ortho</span>
-                <span className="ui-context-kbd">P</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => updateRenderSettings({ edlEnabled: !edlEnabled }))}>
-                <span className="ui-context-icon"><Eye size={13} /></span>
-                <span className="ui-context-label">{edlEnabled ? 'Disable' : 'Enable'} Eye-Dome Lighting (EDL)</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(toggleSelectionBBox)}>
-                <span className="ui-context-icon"><Box size={13} /></span>
-                <span className="ui-context-label">{showSelectionBBox ? 'Hide' : 'Show'} Selection Bounding Box</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(togglePivotReticle)}>
-                <span className="ui-context-icon"><Crosshair size={13} /></span>
-                <span className="ui-context-label">{showPivotReticle ? 'Hide' : 'Show'} 3D Orbit Pivot Reticle</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(toggleConsoleOpen)}>
-                <span className="ui-context-icon"><Terminal size={13} /></span>
-                <span className="ui-context-label">Toggle Console &amp; Jobs Drawer</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(toggleZenMode)}>
-                <span className="ui-context-icon"><Maximize2 size={13} /></span>
-                <span className="ui-context-label">{zenMode ? 'Exit' : 'Enter'} Zen Mode</span>
-                <span className="ui-context-kbd">F11</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(onResetLayout)}>
-                <span className="ui-context-icon"><LayoutGrid size={13} /></span>
-                <span className="ui-context-label">Reset Dock Layout</span>
-              </button>
-            </>
-          )}
-
-          {renderMenuButton(
-            'help',
-            'Help',
-            <>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openHelp('quickstart'))}>
-                <span className="ui-context-icon"><BookOpen size={13} /></span>
-                <span className="ui-context-label">User Guide</span>
-                <span className="ui-context-kbd">F1</span>
-              </button>
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openSettingsTab('shortcuts'))}>
-                <span className="ui-context-icon"><Keyboard size={13} /></span>
-                <span className="ui-context-label">Keyboard Shortcuts</span>
-              </button>
-              <div className="ui-context-sep" />
-              <button type="button" role="menuitem" className="ui-context-item" onClick={() => run(() => openHelp('about'))}>
-                <span className="ui-context-icon"><Info size={13} /></span>
-                <span className="ui-context-label">About {APP_NAME}</span>
-              </button>
-            </>
-          )}
-        </nav>
+        <MenuBar menus={menus} label="Application Menu Bar" onOpen={onMenuOpen} />
       </div>
 
       <div className="titlebar-right">

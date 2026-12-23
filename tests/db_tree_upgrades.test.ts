@@ -269,9 +269,9 @@ describe('CloudCompare-style DB Tree upgrades', () => {
     expect(src).toContain('application/x-cnori-tree-ids');
     expect(src).toContain('draggable={editingId !== ent.id}');
     expect(src).toContain('e.shiftKey');
-    expect(src).toContain('Ungroup Folder');
-    expect(src).toContain('Isolate (Hide Others)');
-    expect(src).toContain('Move to Root');
+    expect(src).toContain("'Ungroup'");
+    expect(src).toMatch(/'Isolate',\s*hint: 'hide others'/);
+    expect(src).toContain('Move to root');
     expect(src).toContain('setAllGroupsExpanded');
   });
 });

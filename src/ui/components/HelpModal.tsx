@@ -46,7 +46,7 @@ const HELP_TOPICS: readonly HelpTopic[] = [
       {
         heading: 'Opening & Organizing Files',
         body: [
-          'Click Open (Ctrl+O) or drag and drop point clouds, meshes, or GIS contour files directly onto the 3D viewport.',
+          'Click Open (Ctrl+O) or drop point clouds, meshes, or GIS contour files anywhere in the window.',
           'Loaded objects appear in the DB Tree on the left. Click an item to select it (Ctrl+Click for multiple), click the eye icon (or press H) to hide/show, F2 to rename, and Del to remove.',
         ],
         tip: 'Every edit — transforms, filtering, segmenting, visibility, and deletes — is undoable with Ctrl+Z / Ctrl+Y.',
@@ -95,6 +95,18 @@ const HELP_TOPICS: readonly HelpTopic[] = [
           'Drag the Min / Max sliders and enable Hide Outside Range to preview filtering live at 0 ms, click Auto-Otsu to split bimodal distributions automatically, then Extract Inside or Split (In + Out) to create new clouds.',
         ],
         tip: 'Press F11 (or click the expand icon in the top-right title bar) to enter Zen Mode for a full-screen 3D viewport.',
+      },
+      {
+        heading: 'Camera Heading & Tilt',
+        body: [
+          'The two numbers above the axes show where the camera looks. HDG is the heading, clockwise from +Y: 0° looks along +Y (north in map coordinates), 90° along +X. TILT is the angle up or down: −90° is straight down, as in the Top view.',
+        ],
+      },
+      {
+        heading: 'Themes & Colors',
+        body: [
+          'Open Settings → Appearance (Ctrl+,) to pick a theme, an accent color, and a 3D background. Point at a tile to see it in the preview, click to use it.',
+        ],
       },
     ],
   },
@@ -146,7 +158,7 @@ const HELP_TOPICS: readonly HelpTopic[] = [
         heading: 'Interactive 3D Gizmo & Exact 4×4 Transform',
         body: [
           'Click Gizmo to move (G), rotate (R), or scale (S) the selected cloud directly in the 3D viewport, in World or Local axes with optional numeric snap.',
-          'Press Ctrl+T (or Edit → Apply 4×4 Transformation…) to paste a 4×4 registration matrix (including CloudCompare console matrices), enter exact translation/rotation values, or apply the inverse transform.',
+          'Press Ctrl+T (or Edit → Transform…) to paste a 4×4 registration matrix (including CloudCompare console matrices), enter exact translation/rotation values, or apply the inverse transform.',
         ],
       },
     ],
@@ -263,7 +275,7 @@ const HELP_TOPICS: readonly HelpTopic[] = [
         heading: `Fast-Reopen Cache (.${CACHE_EXT}) & Massive Datasets`,
         body: [
           `Files larger than your RAM budget automatically stream into an out-of-core .${CACHE_EXT} octree cache so you can explore 100M–1B+ point datasets smoothly without running out of memory.`,
-          `You can also save any loaded cloud via File → Save Fast-Reopen Cache (.${CACHE_EXT}) to re-open it in under a second later.`,
+          `You can also save any loaded cloud via File → Save fast-reopen cache (.${CACHE_EXT}) to re-open it in under a second later.`,
         ],
         tip: 'Check Settings → Memory & Data to inspect your auto-detected RAM/VRAM budgets or clear cached octree files.',
       },

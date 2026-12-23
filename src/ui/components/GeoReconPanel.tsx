@@ -26,6 +26,7 @@ import { useActiveCloudTarget } from '@ui/stores/activeTarget';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import { runInUndoGroup } from '@ui/stores/historyStore';
+import { savedNote } from '@ui/feedback';
 import { jobApi } from '../actions/jobApi';
 import {
   detectRansacAction,
@@ -216,7 +217,7 @@ export const GeoReconPanel: React.FC = () => {
     if (!outPath) return;
     try {
       const res = await window.cnori.exportGeoTiff(rastOut.rasterId, outPath, hillshadeRgb);
-      scene.log('ok', `Exported GeoTIFF (${hillshadeRgb ? 'RGB Hillshade' : 'Float32 DEM'}) -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`);
+      scene.log('ok', `Exported GeoTIFF (${hillshadeRgb ? 'RGB Hillshade' : 'Float32 DEM'}) -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`, savedNote(outPath));
     } catch (err) {
       scene.log('error', `GeoTIFF export failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -229,7 +230,7 @@ export const GeoReconPanel: React.FC = () => {
     if (!outPath) return;
     try {
       const res = await window.cnori.exportContours(rastOut.rasterId, Math.max(contourInterval, 0.05), outPath);
-      scene.log('ok', `Exported ${res.contourCount} Marching Squares contours -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`);
+      scene.log('ok', `Exported ${res.contourCount} Marching Squares contours -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`, savedNote(outPath));
     } catch (err) {
       scene.log('error', `Contour export failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -275,7 +276,8 @@ export const GeoReconPanel: React.FC = () => {
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `2.5D Volume: Fill=+${res.fillVolume.toFixed(2)} m³, Cut=-${res.cutVolume.toFixed(2)} m³, Net=${res.netVolume.toFixed(2)} m³ (Area=${res.matchedArea.toFixed(1)} m²) in ${res.elapsedMs.toFixed(1)} ms`
+        `2.5D Volume: Fill=+${res.fillVolume.toFixed(2)} m³, Cut=-${res.cutVolume.toFixed(2)} m³, Net=${res.netVolume.toFixed(2)} m³ (Area=${res.matchedArea.toFixed(1)} m²) in ${res.elapsedMs.toFixed(1)} ms`,
+        { title: 'Volume ready', message: `Fill ${res.fillVolume.toFixed(2)} m³, cut ${res.cutVolume.toFixed(2)} m³, net ${res.netVolume.toFixed(2)} m³` }
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -410,22 +412,21 @@ export const GeoReconPanel: React.FC = () => {
         }
       />
 
-      <div className="tool-tab-bar" style={{ flexWrap: 'wrap' }}>
+      <div className="tool-tab-bar">
         {([
-          ['csf', 'CSF Ground', <Mountain size={12} key="csf" />],
-          ['raster', 'DEM / GIS', <Map size={12} key="raster" />],
-          ['volume', '2.5D Vol', <Layers size={12} key="vol" />],
-          ['reconstruct', 'Surface', <Box size={12} key="rec" />],
-          ['analytics', 'Shapes / Broom', <Shapes size={12} key="ana" />],
-        ] as [TabId, string, React.ReactNode][]).map(([id, label, icon]) => (
+          ['csf', 'Ground'],
+          ['raster', 'Raster'],
+          ['volume', 'Volume'],
+          ['reconstruct', 'Mesh'],
+          ['analytics', 'Shapes'],
+        ] as [TabId, string][]).map(([id, label]) => (
           <button
             key={id}
             type="button"
             className={`tool-tab ${tab === id ? 'active' : ''}`}
             onClick={() => setTab(id)}
           >
-            {icon}
-            <span>{label}</span>
+            {label}
           </button>
         ))}
       </div>
@@ -465,7 +466,7 @@ export const GeoReconPanel: React.FC = () => {
             <span>{busy ? 'Simulating…' : 'Run CSF Ground Classification'}</span>
           </button>
           {csfOut && (
-            <div className="stat-box" style={{ marginTop: 8, fontSize: 11 }}>
+            <div className="stat-box" style={{ marginTop: 8, fontSize: 'var(--text-sm)' }}>
               <div>Ground (Class 2): <strong>{csfOut.groundCount.toLocaleString()}</strong> pts</div>
               <div>Off-Ground (Class 1): <strong>{csfOut.offGroundCount.toLocaleString()}</strong> pts</div>
               <div>Cloth Grid: {csfOut.clothCols}×{csfOut.clothRows} ({csfOut.iterationsRun} iters, {csfOut.elapsedMs.toFixed(1)} ms)</div>
@@ -525,7 +526,7 @@ export const GeoReconPanel: React.FC = () => {
 
           {rastOut && (
             <div style={{ marginTop: 8 }}>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 4 }}>
+              <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', marginBottom: 4 }}>
                 Grid {rastOut.width}×{rastOut.height} · Z [{rastOut.minHeight.toFixed(2)}, {rastOut.maxHeight.toFixed(2)}] m · {rastOut.contourCount} contours
               </div>
               <canvas
@@ -597,7 +598,7 @@ export const GeoReconPanel: React.FC = () => {
           </button>
 
           {volOut && (
-            <div className="stat-box" style={{ marginTop: 8, fontSize: 11 }}>
+            <div className="stat-box" style={{ marginTop: 8, fontSize: 'var(--text-sm)' }}>
               <div style={{ color: 'var(--danger)' }}>Added (Fill): <strong>+{volOut.fillVolume.toFixed(3)} m³</strong></div>
               <div style={{ color: 'var(--accent)' }}>Removed (Cut): <strong>-{volOut.cutVolume.toFixed(3)} m³</strong></div>
               <div style={{ color: 'var(--ok)' }}>Net Volume: <strong>{volOut.netVolume.toFixed(3)} m³</strong></div>
@@ -663,7 +664,7 @@ export const GeoReconPanel: React.FC = () => {
         <>
           <div className="section-card">
             <div className="section-title">RANSAC Primitive Shape Detection</div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
               <label className="field-check"><input type="checkbox" checked={rPlanes} onChange={(e) => setRPlanes(e.target.checked)} /><span>Planes</span></label>
               <label className="field-check"><input type="checkbox" checked={rSpheres} onChange={(e) => setRSpheres(e.target.checked)} /><span>Spheres</span></label>
               <label className="field-check"><input type="checkbox" checked={rCylinders} onChange={(e) => setRCylinders(e.target.checked)} /><span>Cylinders</span></label>
@@ -685,7 +686,7 @@ export const GeoReconPanel: React.FC = () => {
               <span>Detect RANSAC Primitives</span>
             </button>
             {ransacOut && (
-              <div className="stat-box" style={{ marginTop: 6, fontSize: 11, maxHeight: 110, overflowY: 'auto' }}>
+              <div className="stat-box" style={{ marginTop: 6, fontSize: 'var(--text-sm)', maxHeight: 110, overflowY: 'auto' }}>
                 {ransacOut.primitives.map((p, i) => (
                   // 11.0 review U-07: long lines wrap instead of being cut off.
                   <div key={i} style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
@@ -707,7 +708,7 @@ export const GeoReconPanel: React.FC = () => {
               <span>Extract 3D Facets</span>
             </button>
             {facetsOut && (
-              <div className="stat-box" style={{ marginTop: 6, fontSize: 11 }}>
+              <div className="stat-box" style={{ marginTop: 6, fontSize: 'var(--text-sm)' }}>
                 <div>Extracted <strong>{facetsOut.facets.length}</strong> facets ({facetsOut.elapsedMs.toFixed(1)} ms)</div>
                 <button
                   className="btn-compact"
@@ -733,7 +734,7 @@ export const GeoReconPanel: React.FC = () => {
             <button className="btn-compact" disabled={busy || !activeCloud} onClick={() => void handleVirtualBroom()}>
               Run Virtual Broom Sweep
             </button>
-            {broomOut && <div style={{ fontSize: 11, marginTop: 3 }}>Clean: {broomOut.cleanCount.toLocaleString()} • Clutter: {broomOut.removedCount.toLocaleString()}</div>}
+            {broomOut && <div style={{ fontSize: 'var(--text-sm)', marginTop: 3 }}>Clean: {broomOut.cleanCount.toLocaleString()} • Clutter: {broomOut.removedCount.toLocaleString()}</div>}
 
             <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '8px 0' }} />
             <label className="field-row"><span>Surface Max Gap (m)</span><input type="number" step="0.05" value={surfGap} onChange={(e) => setSurfGap(Number(e.target.value))} /></label>
@@ -742,7 +743,7 @@ export const GeoReconPanel: React.FC = () => {
             <button className="btn-compact" disabled={busy || !activeCloud} onClick={() => void handleLabelSurfaces()}>
               Label Connected Surfaces
             </button>
-            {surfOut && <div style={{ fontSize: 11, marginTop: 3 }}>Labeled {surfOut.surfaces.length} surfaces ({surfOut.assignedPoints.toLocaleString()} pts)</div>}
+            {surfOut && <div style={{ fontSize: 'var(--text-sm)', marginTop: 3 }}>Labeled {surfOut.surfaces.length} surfaces ({surfOut.assignedPoints.toLocaleString()} pts)</div>}
           </div>
         </>
       )}

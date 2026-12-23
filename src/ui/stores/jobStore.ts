@@ -18,11 +18,17 @@ export interface BackgroundJob {
   error?: string;
   /** Optional extra cancel hook for UI-side work (e.g. GPU snapshot). Native jobs cancel via the bridge. */
   cancelFn?: () => void;
+  /** 11.8: 'open' jobs bring something into the scene; the welcome card shows them. */
+  kind?: 'open';
+  /** 11.8: place in a multi-file open, and how to skip the files still waiting. */
+  batch?: { index: number; total: number; cancelRest: () => void };
 }
+
+export type JobOptions = Pick<BackgroundJob, 'kind' | 'batch'>;
 
 interface JobState {
   jobs: BackgroundJob[];
-  startJob: (label: string, stage?: string, cancelFn?: () => void) => string;
+  startJob: (label: string, stage?: string, cancelFn?: () => void, opts?: JobOptions) => string;
   /** Stage label and/or real progress. Supplying `progress` clears the indeterminate state. */
   updateJob: (id: string, patch: Partial<Pick<BackgroundJob, 'stage' | 'progress'>>) => void;
   /** Applies a native engine job event (wired once in App via window.cnori.onJobEvent). */
@@ -53,7 +59,7 @@ export const useJobStore = create<JobState>((set, get) => {
   return {
     jobs: [],
 
-    startJob: (label, stage = 'Starting...', cancelFn) => {
+    startJob: (label, stage = 'Starting...', cancelFn, opts) => {
       const id = `job-${nextJobSeq++}`;
       const entry: BackgroundJob = {
         id,
@@ -64,6 +70,7 @@ export const useJobStore = create<JobState>((set, get) => {
         status: 'running',
         startedAt: performance.now(),
         cancelFn,
+        ...opts,
       };
       set((s) => ({ jobs: [entry, ...s.jobs].slice(0, 40) }));
       return id;

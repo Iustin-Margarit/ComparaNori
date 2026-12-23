@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 
+/** Inline style that fills a range input's track up to its value. */
+export function rangeFill(value: number, min: number, max: number): React.CSSProperties {
+  const f = max > min ? Math.min(1, Math.max(0, (value - min) / (max - min))) : 0;
+  return { '--fill': `${(f * 100).toFixed(1)}%` } as React.CSSProperties;
+}
+
 export interface SliderFieldProps {
   label: string;
   value: number;
@@ -93,6 +99,7 @@ export const SliderField: React.FC<SliderFieldProps> = ({
       <input
         type="range"
         className="ui-slider-range"
+        style={rangeFill(value, min, max)}
         min={min}
         max={max}
         step={step}

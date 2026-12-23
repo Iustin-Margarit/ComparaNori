@@ -42,6 +42,8 @@ import { batchExportSelectionAction, entitySourceName, openProjectFromPathAction
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
 import { commitCloudEdit } from './cloudEdits';
 import { classifyFile, shouldIngest } from './fileRouting';
+import { detailsAction, explainError, openSummary, savedNote, undoStepAction, type OpenResult } from '@ui/feedback';
+import type { LogNote } from '@ui/stores/toastStore';
 import { useToolStore } from '@ui/stores/toolStore';
 import { jobApi, type EngineApi } from './jobApi';
 
@@ -98,12 +100,36 @@ export function toggleCameraProjection(): void {
   useSceneStore.getState().setProjection(next);
 }
 
+const pointsText = (n: number, noun = 'point'): string => `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`;
+
+/** "Inside: 1,204 points, Outside: 880 points". */
+const cloudsText = (clouds: ReadonlyArray<{ name: string; pointCount: number }>): string =>
+  clouds.map((c) => `${c.name}: ${pointsText(c.pointCount)}`).join(', ');
+
+/** Notification for something that came into the scene; `quiet` in a multi-file open, which sums up. */
+const openedNote = (name: string, message: string, quiet: boolean, verb = 'Opened'): LogNote => ({
+  title: `${verb} ${name}`,
+  message,
+  ...(quiet ? { quiet } : {}),
+});
+
+/** Says which cloud an operator needs, by what is in the scene now. `purpose` completes "… to …". */
+function warnNeedsCloud(purpose: string): void {
+  const scene = useSceneStore.getState();
+  const hasCloud = Object.values(scene.entities).some((e) => e.kind === 'pointcloud');
+  if (hasCloud) scene.log('warn', `Select a visible point cloud in the DB Tree to ${purpose}.`);
+  else
+    scene.log('warn', `Open a point cloud first to ${purpose}.`, {
+      action: { label: 'Open File…', onClick: () => void openFilesAction() },
+    });
+}
+
 /**
  * BL-076: verifies the rest of a `.cnori` opened with `deferVerify`, then gives its entity the
  * cloud. Until then the entity is view-only, so no operator or export reads unverified data. On a
  * checksum mismatch or a cancel the entity is removed and the error rethrown.
  */
-async function finishDeferredCnoriOpen(jid: string, eid: string, res: CnoriOpenResult): Promise<void> {
+async function finishDeferredCnoriOpen(jid: string, eid: string, res: CnoriOpenResult, quiet: boolean): Promise<void> {
   const octreeId = res.meta.octreeId;
   let fin: CnoriFinishResult;
   try {
@@ -130,7 +156,8 @@ async function finishDeferredCnoriOpen(jid: string, eid: string, res: CnoriOpenR
   jobs.finishJob(jid, res.elapsedMs + fin.elapsedMs);
   scene.log(
     'ok',
-    `Opened ${res.meta.name}.cnori: ${res.meta.totalPoints.toLocaleString()} pts with ${cloud.scalarFieldNames.length} scalar field(s), shown after ${res.elapsedMs.toFixed(1)} ms, verified in ${fin.elapsedMs.toFixed(1)} ms`
+    `Opened ${res.meta.name}.cnori: ${res.meta.totalPoints.toLocaleString()} pts with ${cloud.scalarFieldNames.length} scalar field(s), shown after ${res.elapsedMs.toFixed(1)} ms, verified in ${fin.elapsedMs.toFixed(1)} ms`,
+    openedNote(`${res.meta.name}.cnori`, pointsText(res.meta.totalPoints), quiet)
   );
 }
 
@@ -146,13 +173,47 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
   const isProject = (p: string): boolean => p.toLowerCase().endsWith(`.${PROJECT_EXT}`);
   const ordered = [...paths.filter(isProject), ...paths.filter((p) => !isProject(p))];
 
+  // 11.8: several files report once at the end, and one click can skip those still waiting.
+  const results: OpenResult[] = [];
+  const fileCount = ordered.filter((p) => !isProject(p)).length;
+  const quiet = fileCount > 1;
+  let restCancelled = false;
+  let index = 0;
+
   for (const filePath of ordered) {
     if (isProject(filePath)) {
-      await openProjectFromPathAction(filePath);
+      await openProjectFromPathAction(filePath); // reports itself (it can also be declined)
       continue;
     }
+    index++;
     const fname = filePath.split(/[\\/]/).pop() ?? filePath;
-    const jid = jobs.startJob(`Open ${fname}`, 'Reading file...');
+    const record = (outcome: OpenResult['outcome'], reason?: string): void => {
+      results.push({ name: fname, outcome, ...(reason ? { reason } : {}) });
+    };
+    if (restCancelled) {
+      record('cancelled');
+      continue;
+    }
+    const opened = (): void => record('opened');
+    /** One notification per file: the last scan's entry carries it, with the totals. */
+    const scanNote = (i: number, scans: ReadonlyArray<{ pointCount: number }>): LogNote => {
+      const total = pointsText(scans.reduce((n, c) => n + c.pointCount, 0));
+      return openedNote(fname, scans.length > 1 ? `${scans.length} scans, ${total}` : total, quiet || i < scans.length - 1);
+    };
+    const jid = jobs.startJob(`Open ${fname}`, 'Reading file...', undefined, {
+      kind: 'open',
+      ...(quiet
+        ? {
+            batch: {
+              index,
+              total: fileCount,
+              cancelRest: () => {
+                restCancelled = true;
+              },
+            },
+          }
+        : {}),
+    });
     try {
       const kind = await classifyFile(filePath, (p) => window.cnori.probePly(p));
       if (kind === 'cnori') {
@@ -170,7 +231,8 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
           newlyAddedIds.push(eid);
           setTimeout(() => activeEngine?.fitToEntities([eid]), 30); // frame it while it verifies
           scene.log('info', `Showing ${res.meta.name}.cnori after ${res.elapsedMs.toFixed(1)} ms; verifying its data`);
-          await finishDeferredCnoriOpen(jid, eid, res);
+          await finishDeferredCnoriOpen(jid, eid, res, quiet);
+          opened();
           continue;
         }
         // H-27: a v2 file is a full cloud (every attribute, editable); a v1 file is view-only.
@@ -189,7 +251,8 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
           'ok',
           cloud
             ? `Opened ${res.meta.name}.cnori: ${res.meta.totalPoints.toLocaleString()} pts with ${cloud.scalarFieldNames.length} scalar field(s) in ${res.elapsedMs.toFixed(1)} ms`
-            : `Opened ${res.meta.name}.cnori (v1, view-only: re-save to keep it editable): ${res.meta.totalPoints.toLocaleString()} pts (${res.meta.nodeCount} nodes) in ${res.elapsedMs.toFixed(2)} ms`
+            : `Opened ${res.meta.name}.cnori (v1, view-only: re-save to keep it editable): ${res.meta.totalPoints.toLocaleString()} pts (${res.meta.nodeCount} nodes) in ${res.elapsedMs.toFixed(2)} ms`,
+          openedNote(`${res.meta.name}.cnori`, `${pointsText(res.meta.totalPoints)}${cloud ? '' : ', view only'}`, quiet)
         );
       } else if (kind === 'mesh') {
         const res = await jobApi(jid).loadMesh(filePath);
@@ -202,7 +265,8 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
         jobs.finishJob(jid, res.elapsedMs);
         scene.log(
           'ok',
-          `Loaded mesh ${res.mesh.name}: ${res.mesh.vertexCount.toLocaleString()} verts, ${res.mesh.triangleCount.toLocaleString()} tris (Area=${res.mesh.surfaceArea.toFixed(2)} m²) in ${res.elapsedMs.toFixed(1)} ms`
+          `Loaded mesh ${res.mesh.name}: ${res.mesh.vertexCount.toLocaleString()} verts, ${res.mesh.triangleCount.toLocaleString()} tris (Area=${res.mesh.surfaceArea.toFixed(2)} m²) in ${res.elapsedMs.toFixed(1)} ms`,
+          openedNote(fname, `${res.mesh.triangleCount.toLocaleString()} triangles`, quiet)
         );
       } else if (kind === 'vector') {
         // H-34: shown in 3D as a polyline entity, in the scene's shift when the data is near it
@@ -227,7 +291,8 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
         jobs.finishJob(jid, vec.elapsedMs);
         scene.log(
           'ok',
-          `Loaded GIS vector ${fname}: ${vec.polylineCount.toLocaleString()} polylines (${vec.vertexCount.toLocaleString()} vertices, ${vec.layers.length} layer(s)${vec.crsWkt ? ', CRS WKT detected' : ''}) in ${vec.elapsedMs.toFixed(1)} ms`
+          `Loaded GIS vector ${fname}: ${vec.polylineCount.toLocaleString()} polylines (${vec.vertexCount.toLocaleString()} vertices, ${vec.layers.length} layer(s)${vec.crsWkt ? ', CRS WKT detected' : ''}) in ${vec.elapsedMs.toFixed(1)} ms`,
+          openedNote(fname, `${vec.polylineCount.toLocaleString()} lines`, quiet)
         );
       } else {
         const loadOptions = { autoGlobalShift: true, skipPtxEmptyPoints: true };
@@ -277,14 +342,16 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
               newlyAddedIds.push(eid);
             }
           }
-          for (const { sc } of preparedScans) {
+          for (const [i, { sc }] of preparedScans.entries()) {
             scene.log(
-              sc.ingest.overBudget ? 'warn' : 'ok',
+              'ok',
               `Streamed ${sc.cloud.name}: ${sc.cloud.pointCount.toLocaleString()} pts in ${sc.ingest.buckets} bucket(s)` +
-                (sc.ingest.overBudget ? ' (one octree cell alone exceeded the RAM budget)' : '')
+                (sc.ingest.overBudget ? ' (one octree cell alone exceeded the RAM budget)' : ''),
+              scanNote(i, preparedScans.map((p) => p.sc.cloud))
             );
           }
           jobs.finishJob(jid, res.elapsedMs);
+          opened();
           continue;
         }
         const loaded = await jobApi(jid, 0, 0.7).loadCloud(filePath, loadOptions);
@@ -331,19 +398,35 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
             newlyAddedIds.push(eid);
           }
         }
-        for (const { c, oct, labels } of builtScans) {
+        for (const [i, { c, oct, labels }] of builtScans.entries()) {
           scene.log(
             'ok',
-            `Loaded ${c.name}: ${c.pointCount.toLocaleString()} pts (I/O ${loaded.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms${c.hasLabels ? `, ${labels.length} labeled targets` : ''})`
+            `Loaded ${c.name}: ${c.pointCount.toLocaleString()} pts (I/O ${loaded.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms${c.hasLabels ? `, ${labels.length} labeled targets` : ''})`,
+            scanNote(i, builtScans.map((b) => b.c))
           );
         }
         jobs.finishJob(jid);
       }
+      opened();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       jobs.failJob(jid, msg);
-      scene.log('error', `Failed to open ${fname}: ${msg}`);
+      const cancelled = useJobStore.getState().jobs.find((j) => j.id === jid)?.status === 'cancelled';
+      record(cancelled ? 'cancelled' : 'failed', cancelled ? undefined : explainError(msg).text);
+      scene.log('error', `Failed to open ${fname}: ${msg}`, {
+        ...(quiet ? { quiet } : {}),
+        action: { label: 'Try Again', onClick: () => void openFilesAction([filePath]) },
+        retryOnly: true,
+      });
     }
+  }
+  if (quiet) {
+    const { level, title, message } = openSummary(results);
+    scene.log(level, message ? `${title}. ${message}` : title, {
+      title,
+      ...(message ? { message } : {}),
+      ...(level === 'warn' ? { action: detailsAction() } : {}),
+    });
   }
 
   if (newlyAddedIds.length > 0) {
@@ -359,7 +442,11 @@ export async function openRecentFileAction(filePath: string): Promise<void> {
   try {
     const trusted = await window.cnori.openRecentFile(filePath);
     if (!trusted) {
-      store.log('warn', `Recent file is no longer available: ${filePath}`);
+      store.log('warn', `Recent file is no longer available: ${filePath}`, {
+        title: 'This file was moved or deleted',
+        message: filePath,
+        action: { label: 'Open File…', onClick: () => void openFilesAction() },
+      });
       return;
     }
     await openFilesAction([trusted]);
@@ -372,7 +459,7 @@ export async function generateSyntheticAction(pointCount: number): Promise<void>
   const scene = useSceneStore.getState();
   const jobs = useJobStore.getState();
   const label = `${(pointCount / 1e6).toFixed(pointCount >= 1e6 ? 0 : 1)}M Synthetic Scene`;
-  const jid = jobs.startJob(label, 'Generating points (C++20)...');
+  const jid = jobs.startJob(label, 'Generating points...', undefined, { kind: 'open' });
 
   try {
     const syn = await jobApi(jid, 0, 0.7).generateSyntheticCloud({
@@ -392,7 +479,8 @@ export async function generateSyntheticAction(pointCount: number): Promise<void>
     jobs.finishJob(jid, syn.elapsedMs + oct.elapsedMs);
     scene.log(
       'ok',
-      `Generated ${syn.cloud.pointCount.toLocaleString()} pts in ${syn.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms (${oct.meta.nodeCount} nodes)`
+      `Generated ${syn.cloud.pointCount.toLocaleString()} pts in ${syn.elapsedMs.toFixed(1)} ms + Octree ${oct.elapsedMs.toFixed(1)} ms (${oct.meta.nodeCount} nodes)`,
+      openedNote(syn.cloud.name, pointsText(syn.cloud.pointCount), false, 'Created')
     );
     setTimeout(() => {
       activeEngine?.fitToEntities([eid]);
@@ -468,7 +556,7 @@ export async function saveSelectedAction(entityId?: string): Promise<void> {
     // 11.0 review F-02: through jobApi, so the native writer gets the job's cancel token and progress.
     const res = await jobApi(jid).saveCloudFile(sel.cloudId, outPath, true);
     jobs.finishJob(jid, res.elapsedMs);
-    scene.log('ok', `Saved ${sel.name} to ${outPath} (${res.elapsedMs.toFixed(0)} ms).`);
+    scene.log('ok', `Saved ${sel.name} to ${outPath} (${res.elapsedMs.toFixed(0)} ms).`, savedNote(outPath));
     warnExportLosses([{ ent: sel, filePath: outPath }]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -497,7 +585,8 @@ export async function saveSelectedCnoriAction(entityId?: string): Promise<void> 
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Saved ${sel.name}.cnori (${(res.fileBytes / (1024 * 1024)).toFixed(1)} MB, every attribute) in ${res.elapsedMs.toFixed(1)} ms`
+      `Saved ${sel.name}.cnori (${(res.fileBytes / (1024 * 1024)).toFixed(1)} MB, every attribute) in ${res.elapsedMs.toFixed(1)} ms`,
+      savedNote(outPath)
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -512,12 +601,12 @@ export async function cloneSelectedCloudAction(): Promise<void> {
     .map((id) => scene.entities[id])
     .find((e) => e?.kind === 'pointcloud' && e.cloudId !== null);
   if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to clone.');
+    warnNeedsCloud('duplicate it');
     return;
   }
 
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Clone ${sel.name}`, 'Cloning SoA buffers...');
+  const jid = jobs.startJob(`Clone ${sel.name}`, 'Copying points...');
   try {
     const cloned = await jobApi(jid, 0, 0.7).cloneCloud(sel.cloudId, `${sel.name} (Clone)`);
     const oct = await jobApi(jid, 0.7, 1).buildOctree(cloned.id);
@@ -531,7 +620,7 @@ export async function cloneSelectedCloudAction(): Promise<void> {
       recordUndo: true,
     });
     jobs.finishJob(jid);
-    scene.log('ok', `Cloned ${sel.name} -> ${cloned.name}`);
+    scene.log('ok', `Cloned ${sel.name} -> ${cloned.name}`, { title: `Duplicated ${sel.name}`, action: undoStepAction() });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     jobs.failJob(jid, msg);
@@ -545,12 +634,12 @@ export async function mergeSelectedCloudsAction(): Promise<void> {
     .map((id) => scene.entities[id])
     .filter((e) => e?.kind === 'pointcloud' && e.cloudId !== null);
   if (clouds.length < 2) {
-    scene.log('warn', 'Ctrl+Click to select at least 2 point clouds to merge.');
+    scene.log('warn', 'Select two or more point clouds in the DB Tree (Ctrl+click) to merge them.');
     return;
   }
 
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Merge ${clouds.length} clouds`, 'Reconciling Global Shifts & merging...');
+  const jid = jobs.startJob(`Merge ${clouds.length} clouds`, 'Merging points...');
   try {
     const ids = clouds.map((c) => c.cloudId!);
     const merged = await jobApi(jid, 0, 0.7).mergeClouds(ids, `Merged (${clouds.length} clouds)`);
@@ -566,7 +655,8 @@ export async function mergeSelectedCloudsAction(): Promise<void> {
     jobs.finishJob(jid);
     scene.log(
       'ok',
-      `Merged ${clouds.length} clouds -> ${merged.pointCount.toLocaleString()} pts (${oct.meta.nodeCount} nodes)`
+      `Merged ${clouds.length} clouds -> ${merged.pointCount.toLocaleString()} pts (${oct.meta.nodeCount} nodes)`,
+      { title: `Merged ${clouds.length} clouds`, message: pointsText(merged.pointCount), action: undoStepAction() }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -585,7 +675,7 @@ export async function filterEntityByScalarAction(
   const scene = useSceneStore.getState();
   const ent = scene.entities[entityId];
   if (!ent || ent.cloudId === null) {
-    scene.log('warn', 'Selected cloud must have native SoA data loaded to filter/split.');
+    scene.log('warn', 'This cloud is view-only or still loading, so it cannot be filtered yet.');
     return;
   }
   // 10.12 P1-2: operators never run on a hidden cloud (same rule as resolveActiveCloudTarget).
@@ -597,7 +687,7 @@ export async function filterEntityByScalarAction(
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(
     `${splitOutside ? 'Split' : 'Extract'} ${ent.name} [${minVal.toFixed(3)}, ${maxVal.toFixed(3)}]`,
-    'Filtering points (C++20 parallel)...'
+    'Filtering points...'
   );
   try {
     const res = await jobApi(jid, 0, 0.7).filterCloudByScalar(
@@ -635,7 +725,8 @@ export async function filterEntityByScalarAction(
       'ok',
       `${splitOutside ? 'Split' : 'Extracted'} ${ent.name} on ${fieldName} -> ${res.clouds
         .map((c) => `${c.name} (${c.pointCount.toLocaleString()} pts)`)
-        .join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`
+        .join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `${splitOutside ? 'Split' : 'Extracted'} ${ent.name} by ${fieldName}`, message: cloudsText(res.clouds), action: undoStepAction() }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -763,7 +854,8 @@ export async function computeElevationProfileAction(): Promise<void> {
     tool.setElevationProfile(prof);
     scene.log(
       'ok',
-      `Sampled 2D Elevation Profile: ${prof.totalSamples.toLocaleString()} pts along ${prof.totalLength.toFixed(2)} m in ${prof.elapsedMs.toFixed(2)} ms`
+      `Sampled 2D Elevation Profile: ${prof.totalSamples.toLocaleString()} pts along ${prof.totalLength.toFixed(2)} m in ${prof.elapsedMs.toFixed(2)} ms`,
+      { quiet: true } // the chart shows it, and every new vertex samples again
     );
   } catch (err) {
     scene.log('error', `Elevation profile failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -774,14 +866,14 @@ export async function exportElevationProfileAction(format: 'csv' | 'svg'): Promi
   const scene = useSceneStore.getState();
   const prof = useToolStore.getState().elevationProfile;
   if (!prof || !prof.ok) {
-    scene.log('warn', 'Compute an elevation profile first before exporting.');
+    scene.log('warn', 'Draw a profile line first, then export it.');
     return;
   }
   const content =
     format === 'csv' ? generateElevationProfileCsv(prof) : generateElevationProfileSvg(prof);
   const saved = await window.cnori.saveTextFile('elevation_profile', format, content);
   if (saved) {
-    scene.log('ok', `Exported 2D Elevation Profile (${format.toUpperCase()}) -> ${saved}`);
+    scene.log('ok', `Exported 2D Elevation Profile (${format.toUpperCase()}) -> ${saved}`, savedNote(saved));
   }
 }
 
@@ -789,7 +881,7 @@ export async function exportAnnotationsCsvAction(): Promise<void> {
   const scene = useSceneStore.getState();
   const anns = useToolStore.getState().annotations;
   if (anns.length === 0) {
-    scene.log('warn', 'No 3D annotations/picked points to export.');
+    scene.log('warn', 'There are no picked points to export. Pick some with the Pick tool first.');
     return;
   }
   const csv = generateAnnotationsCsv(
@@ -802,7 +894,7 @@ export async function exportAnnotationsCsvAction(): Promise<void> {
   );
   const saved = await window.cnori.saveTextFile('picked_points', 'csv', csv);
   if (saved) {
-    scene.log('ok', `Exported ${anns.length} picked point(s) -> ${saved}`);
+    scene.log('ok', `Exported ${anns.length} picked point(s) -> ${saved}`, savedNote(saved));
   }
 }
 
@@ -867,14 +959,14 @@ export async function extractClipBoxAction(splitOutside: boolean): Promise<void>
     Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
 
   if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to extract clipping box slice.');
+    warnNeedsCloud('clip it');
     return;
   }
 
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(
     `${splitOutside ? 'Split' : 'Clip'} ${sel.name}`,
-    'Clipping points (AVX2+FMA3)...'
+    'Clipping points...'
   );
   try {
     const clipParams = computeClipBoxParams(tool.clipBox);
@@ -909,7 +1001,8 @@ export async function extractClipBoxAction(splitOutside: boolean): Promise<void>
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Clip Box extracted ${res.clouds.map((c) => `${c.name} (${c.pointCount.toLocaleString()} pts)`).join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`
+      `Clip Box extracted ${res.clouds.map((c) => `${c.name} (${c.pointCount.toLocaleString()} pts)`).join(' & ')} in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `${splitOutside ? 'Split' : 'Clipped'} ${sel.name}`, message: cloudsText(res.clouds), action: undoStepAction() }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -927,7 +1020,7 @@ export async function repeatSliceAction(): Promise<void> {
     Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
 
   if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud for Repeat-Slice extraction.');
+    warnNeedsCloud('slice it');
     return;
   }
 
@@ -979,7 +1072,11 @@ export async function repeatSliceAction(): Promise<void> {
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Repeat-Slice created ${res.clouds.length} cross-section cloud(s) & ${res.contours.length} contour(s) in ${res.elapsedMs.toFixed(1)} ms`
+      `Repeat-Slice created ${res.clouds.length} cross-section cloud(s) & ${res.contours.length} contour(s) in ${res.elapsedMs.toFixed(1)} ms`,
+      {
+        title: `Created ${res.clouds.length} slice${res.clouds.length === 1 ? '' : 's'}`,
+        ...(createdIds.length > 0 ? { action: undoStepAction() } : { message: 'The cloud has no points in the chosen slices.' }),
+      }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1000,24 +1097,24 @@ export async function executeSegmentationAction(mode: SegmentModeStr): Promise<v
     Object.values(scene.entities).find((e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(scene.entities, e.id));
 
   if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to segment.');
+    warnNeedsCloud('segment it');
     return;
   }
 
   const isBrush = tool.activeTool === 'segment-brush';
   if (!isBrush && tool.segPolyNdc.length < 3) {
-    scene.log('warn', 'Draw a polygon, rectangle, or lasso (at least 3 vertices) first.');
+    scene.log('warn', 'Draw an outline around the points first (at least 3 corners).');
     return;
   }
   if (isBrush && tool.brushStrokes.length === 0) {
-    scene.log('warn', 'Paint at least one 3D sphere brush stroke on the cloud first.');
+    scene.log('warn', 'Paint over the points with the brush first.');
     return;
   }
 
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(
     `Segment (${mode.toUpperCase()}) ${sel.name}`,
-    'Running AVX2+FMA3 segmentation...'
+    'Sorting points in and out of the outline...'
   );
   try {
     const clipBox = tool.clipBoxEnabled ? computeClipBoxParams(tool.clipBox) : undefined;
@@ -1071,7 +1168,10 @@ export async function executeSegmentationAction(mode: SegmentModeStr): Promise<v
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `SIMD Segmentation (${mode.toUpperCase()}): ${res.selectedCount.toLocaleString()} / ${res.totalCount.toLocaleString()} pts selected (${(res.bitmaskBytes / 1024).toFixed(1)} KB undo mask) in ${res.elapsedMs.toFixed(1)} ms`
+      `SIMD Segmentation (${mode.toUpperCase()}): ${res.selectedCount.toLocaleString()} / ${res.totalCount.toLocaleString()} pts selected (${(res.bitmaskBytes / 1024).toFixed(1)} KB undo mask) in ${res.elapsedMs.toFixed(1)} ms`,
+      built.length > 0
+        ? { title: `Segmented ${sel.name}`, message: cloudsText(res.clouds), action: undoStepAction() }
+        : { title: 'No points were selected', message: 'Draw around the points you want, then try again.' }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1125,7 +1225,8 @@ export async function captureAndSaveScreenshotAction(): Promise<void> {
     if (savedPath) {
       scene.log(
         'ok',
-        `Saved ${snap.width}x${snap.height} (${cfg.scale}x${cfg.transparentBg ? ', transparent' : ''}) render -> ${savedPath}`
+        `Saved ${snap.width}x${snap.height} (${cfg.scale}x${cfg.transparentBg ? ', transparent' : ''}) render -> ${savedPath}`,
+        savedNote(savedPath)
       );
     }
   } catch (err) {
@@ -1140,12 +1241,15 @@ export async function captureAndSaveScreenshotAction(): Promise<void> {
 // Connected Components, Smooth Surface Region Growing, SF Calculator & Cloud DNA
 // -----------------------------------------------------------------------------
 
-function getActiveInMemoryCloud() {
+/** The cloud an operator runs on; without one it says what is missing (once) and returns null. */
+function getActiveInMemoryCloud(purpose: string) {
   const scene = useSceneStore.getState();
   const target = resolveActiveCloudTarget(scene.entities, scene.selectedIds);
   if (!target.canRun || !target.entity || target.entity.cloudId === null) {
     if (target.status === 'hidden' || target.status === 'verifying') {
       scene.log('warn', target.reason ?? 'Selected point cloud is unavailable.');
+    } else {
+      warnNeedsCloud(purpose);
     }
     return null;
   }
@@ -1154,11 +1258,8 @@ function getActiveInMemoryCloud() {
 
 export async function analyzeCloudDnaAction(): Promise<CloudDnaReport | null> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to compute Cloud DNA.');
-    return null;
-  }
+  const sel = getActiveInMemoryCloud('profile it');
+  if (!sel || sel.cloudId === null) return null;
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`Cloud DNA: ${sel.name}`, 'Profiling spacing, roughness & bimodality...');
   try {
@@ -1166,7 +1267,8 @@ export async function analyzeCloudDnaAction(): Promise<CloudDnaReport | null> {
     jobs.finishJob(jid, dna.elapsedMs);
     scene.log(
       'ok',
-      `Cloud DNA (${sel.name}): p50=${(dna.spacingP50 * 1000).toFixed(1)}mm, density=${dna.surfaceDensity.toFixed(0)} pts/m², rough=${(dna.medianRoughness * 1000).toFixed(1)}mm (${dna.elapsedMs.toFixed(1)} ms)`
+      `Cloud DNA (${sel.name}): p50=${(dna.spacingP50 * 1000).toFixed(1)}mm, density=${dna.surfaceDensity.toFixed(0)} pts/m², rough=${(dna.medianRoughness * 1000).toFixed(1)}mm (${dna.elapsedMs.toFixed(1)} ms)`,
+      { title: `Cloud DNA of ${sel.name} is ready` }
     );
     return dna;
   } catch (err) {
@@ -1188,16 +1290,16 @@ export async function subsampleSelectedAction(params: SubsampleParams): Promise<
   }
   const sel = target.entity;
   if (params.mode === 'octree' && !sel.octreeMeta) {
-    scene.log('warn', 'Selected cloud has no octree loaded.');
+    scene.log('warn', 'This cloud is still loading; try again once it is ready.');
     return;
   }
   if (params.mode !== 'octree' && sel.cloudId === null) {
-    scene.log('warn', 'Selected cloud must have native SoA data loaded for Random/Spatial subsampling.');
+    scene.log('warn', 'This cloud is view-only or still loading. Use the Octree mode, or wait until it is ready.');
     return;
   }
 
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Subsample (${params.mode}) ${sel.name}`, 'Subsampling points (C++20)...');
+  const jid = jobs.startJob(`Subsample (${params.mode}) ${sel.name}`, 'Thinning out points...');
   try {
     const res = await jobApi(jid, 0, 0.7).subsampleCloud(sel.cloudId, {
       ...params,
@@ -1220,7 +1322,12 @@ export async function subsampleSelectedAction(params: SubsampleParams): Promise<
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Subsampled (${params.mode}) ${sel.name} -> ${res.cloud.pointCount.toLocaleString()} pts in ${res.elapsedMs.toFixed(1)} ms`
+      `Subsampled (${params.mode}) ${sel.name} -> ${res.cloud.pointCount.toLocaleString()} pts in ${res.elapsedMs.toFixed(1)} ms`,
+      {
+        title: `Subsampled ${sel.name}`,
+        message: `Kept ${pointsText(res.cloud.pointCount)}${sel.cloudSummary ? ` of ${sel.cloudSummary.pointCount.toLocaleString()}` : ''}. The original is hidden.`,
+        action: undoStepAction(),
+      }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1231,13 +1338,10 @@ export async function subsampleSelectedAction(params: SubsampleParams): Promise<
 
 export async function filterOutliersSelectedAction(params: OutlierFilterParams): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to filter.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('filter it');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Filter (${params.method.toUpperCase()}) ${sel.name}`, 'Running KD-Tree filter...');
+  const jid = jobs.startJob(`Filter (${params.method.toUpperCase()}) ${sel.name}`, 'Looking for outliers...');
   try {
     const res = await jobApi(jid, 0, 0.7).filterOutliers(sel.cloudId, params);
     jobs.updateJob(jid, { stage: 'Indexing cleaned cloud...' });
@@ -1264,7 +1368,10 @@ export async function filterOutliersSelectedAction(params: OutlierFilterParams):
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `${params.method.toUpperCase()} removed ${res.removedCount.toLocaleString()} outlier(s) (thresh=${res.thresholdUsed.toFixed(4)}) in ${res.elapsedMs.toFixed(1)} ms`
+      `${params.method.toUpperCase()} removed ${res.removedCount.toLocaleString()} outlier(s) (thresh=${res.thresholdUsed.toFixed(4)}) in ${res.elapsedMs.toFixed(1)} ms`,
+      res.removedCount > 0
+        ? { title: `Removed ${pointsText(res.removedCount, 'outlier')}`, message: 'The original is hidden.', action: undoStepAction() }
+        : { title: 'No outliers found', message: 'Every point passed the filter.', action: undoStepAction() }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1275,23 +1382,21 @@ export async function filterOutliersSelectedAction(params: OutlierFilterParams):
 
 export async function estimateNormalsSelectedAction(params: NormalEstimationParams): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to compute normals.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('compute normals');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Normals (${params.model}) ${sel.name}`, 'AVX2 3x3 eigensolver + orient...');
+  const jid = jobs.startJob(`Normals (${params.model}) ${sel.name}`, 'Estimating surface directions...');
   try {
     const res = await jobApi(jid, 0, 0.7).estimateNormals(sel.cloudId, params);
     const oct = params.convertToDipHsv
       ? await rebuildAfterEdit(sel, keptScalarField(sel, res.cloud), jobApi(jid, 0.7, 1))
       : undefined;
-    commitCloudEdit(sel.id, `Normals (${params.model}) ${sel.name}`, { cloudSummary: res.cloud, octreeMeta: oct });
+    const recorded = commitCloudEdit(sel.id, `Normals (${params.model}) ${sel.name}`, { cloudSummary: res.cloud, octreeMeta: oct });
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Estimated & oriented ${res.orientedCount.toLocaleString()} normals (${params.model}/${params.orient ?? 'mst'}${params.convertToDipHsv ? ' + Dip/HSV' : ''}) in ${res.elapsedMs.toFixed(1)} ms`
+      `Estimated & oriented ${res.orientedCount.toLocaleString()} normals (${params.model}/${params.orient ?? 'mst'}${params.convertToDipHsv ? ' + Dip/HSV' : ''}) in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `Normals ready for ${sel.name}`, message: pointsText(res.orientedCount), ...(recorded ? { action: undoStepAction() } : {}) }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1305,13 +1410,10 @@ export async function computeGeomFeaturesSelectedAction(
   featureMask: number
 ): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to compute geometric features.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('compute its features');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Geometric Features (r=${radius}m)`, 'Computing KD-Tree + AVX2 eigen-features...');
+  const jid = jobs.startJob(`Geometric Features (r=${radius}m)`, 'Measuring local shape...');
   try {
     const res = await jobApi(jid, 0, 0.8).computeGeometricFeatures(sel.cloudId, radius, featureMask);
     await commitFieldEdit(jid, sel, `Geometric features (r=${radius} m) ${sel.name}`, res.cloud, res.createdFields);
@@ -1320,7 +1422,8 @@ export async function computeGeomFeaturesSelectedAction(
     if (res.createdFields[0]) await showScalarFieldAction(sel.id, res.createdFields[0]);
     scene.log(
       'ok',
-      `Computed ${res.createdFields.length} geometric feature(s) [${res.createdFields.slice(0, 4).join(', ')}${res.createdFields.length > 4 ? '...' : ''}] in ${res.elapsedMs.toFixed(1)} ms`
+      `Computed ${res.createdFields.length} geometric feature(s) [${res.createdFields.slice(0, 4).join(', ')}${res.createdFields.length > 4 ? '...' : ''}] in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `${res.createdFields.length} geometric feature${res.createdFields.length === 1 ? '' : 's'} ready`, message: res.createdFields.join(', ') }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1333,13 +1436,10 @@ export async function extractComponentsSelectedAction(
   params: ConnectedComponentsParams
 ): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud for Connected Components.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('split it into components');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Connected Components (${sel.name})`, 'Running 3D voxel Union-Find...');
+  const jid = jobs.startJob(`Connected Components (${sel.name})`, 'Grouping connected points...');
   try {
     const res = await jobApi(jid, 0, 0.7).extractConnectedComponents(sel.cloudId, params);
     if (params.splitClouds && res.splitClouds.length > 0) {
@@ -1385,7 +1485,8 @@ export async function extractComponentsSelectedAction(
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Connected Components found ${res.regionCount} component(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
+      `Connected Components found ${res.regionCount} component(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `Found ${res.regionCount.toLocaleString()} component${res.regionCount === 1 ? '' : 's'}`, ...(res.labeledCloud ? { action: undoStepAction() } : {}) }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1396,11 +1497,8 @@ export async function extractComponentsSelectedAction(
 
 export async function regionGrowSelectedAction(params: RegionGrowParams): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud for Smooth Surface Region Growing.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('find its surfaces');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`Region Grow Surfaces (${sel.name})`, 'Growing smooth planar/curved surfaces...');
   try {
@@ -1448,7 +1546,8 @@ export async function regionGrowSelectedAction(params: RegionGrowParams): Promis
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `Smooth Region Grow extracted ${res.regionCount} surface(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
+      `Smooth Region Grow extracted ${res.regionCount} surface(s) (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `Found ${res.regionCount.toLocaleString()} surface${res.regionCount === 1 ? '' : 's'}`, ...(res.labeledCloud ? { action: undoStepAction() } : {}) }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1462,11 +1561,8 @@ export async function evalSfCalcSelectedAction(
   outputFieldName: string
 ): Promise<void> {
   const scene = useSceneStore.getState();
-  const sel = getActiveInMemoryCloud();
-  if (!sel || sel.cloudId === null) {
-    scene.log('warn', 'Select an in-memory point cloud to evaluate a scalar expression.');
-    return;
-  }
+  const sel = getActiveInMemoryCloud('calculate a field');
+  if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`SF Calc: ${outputFieldName}`, `Evaluating ${expression}...`);
   try {
@@ -1476,7 +1572,8 @@ export async function evalSfCalcSelectedAction(
     await showScalarFieldAction(sel.id, res.fieldName);
     scene.log(
       'ok',
-      `SF Calculator created "${res.fieldName}" [${res.min.toFixed(4)}, ${res.max.toFixed(4)}] in ${res.elapsedMs.toFixed(1)} ms`
+      `SF Calculator created "${res.fieldName}" [${res.min.toFixed(4)}, ${res.max.toFixed(4)}] in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `Created the field "${res.fieldName}"`, message: `Values from ${res.min.toFixed(4)} to ${res.max.toFixed(4)}` }
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1664,7 +1761,8 @@ export async function createDemoMeshAction(kind: 'icosphere' | 'plane'): Promise
     const eid = scene.addMeshEntity({ name: mesh.name, meshSummary: mesh, recordUndo: true });
     scene.log(
       'ok',
-      `Created ${mesh.name}: ${mesh.vertexCount.toLocaleString()} verts, ${mesh.triangleCount.toLocaleString()} tris (Area=${mesh.surfaceArea.toFixed(2)} m², Vol=${mesh.signedVolume.toFixed(2)} m³)`
+      `Created ${mesh.name}: ${mesh.vertexCount.toLocaleString()} verts, ${mesh.triangleCount.toLocaleString()} tris (Area=${mesh.surfaceArea.toFixed(2)} m², Vol=${mesh.signedVolume.toFixed(2)} m³)`,
+      openedNote(mesh.name, `${mesh.triangleCount.toLocaleString()} triangles`, false, 'Created')
     );
     setTimeout(() => {
       activeEngine?.fitToEntities([eid]);
@@ -1697,7 +1795,8 @@ export async function sampleSelectedMeshAction(
     jobs.finishJob(jid, res.elapsedMs + oct.elapsedMs);
     scene.log(
       'ok',
-      `Sampled ${res.cloud.pointCount.toLocaleString()} uniform points on ${ent.name} in ${res.elapsedMs.toFixed(1)} ms`
+      `Sampled ${res.cloud.pointCount.toLocaleString()} uniform points on ${ent.name} in ${res.elapsedMs.toFixed(1)} ms`,
+      { title: `Sampled ${ent.name}`, message: pointsText(res.cloud.pointCount), action: undoStepAction() }
     );
     setTimeout(() => activeEngine?.fitToEntities([eid]), 30);
   } catch (err) {
@@ -1718,7 +1817,7 @@ export async function exportSelectedMeshAction(meshEntityId: string): Promise<vo
   try {
     const res = await jobApi(jid).saveMesh(ent.meshId, outPath);
     jobs.finishJob(jid, res.elapsedMs);
-    scene.log('ok', `Exported mesh ${ent.name} -> ${outPath} in ${res.elapsedMs.toFixed(1)} ms`);
+    scene.log('ok', `Exported mesh ${ent.name} -> ${outPath} in ${res.elapsedMs.toFixed(1)} ms`, savedNote(outPath));
     warnExportLosses([{ ent, filePath: outPath }]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

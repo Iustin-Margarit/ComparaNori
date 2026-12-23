@@ -29,6 +29,7 @@ import {
   entityGlobalShift,
   useSceneStore,
 } from '@ui/stores/sceneStore';
+import { copyWithFeedback } from '@ui/feedback';
 import { carriedScalarField, displayedHistogramField } from '@ui/components/histogramBinding';
 import {
   exportSelectedMeshAction,
@@ -195,9 +196,11 @@ export const InspectorPanel: React.FC = () => {
 
   const copyShift = (shift: readonly [number, number, number]) => {
     const text = shift.map((v) => v.toFixed(4)).join(', ');
-    void navigator.clipboard?.writeText(text);
-    setCopiedShift(true);
-    window.setTimeout(() => setCopiedShift(false), 1400);
+    void copyWithFeedback(text, 'the global shift').then((ok) => {
+      if (!ok) return;
+      setCopiedShift(true);
+      window.setTimeout(() => setCopiedShift(false), 1400);
+    });
   };
 
 
@@ -352,8 +355,7 @@ export const InspectorPanel: React.FC = () => {
             type="button"
             className="mini-btn"
             onClick={() => {
-              void navigator.clipboard?.writeText(formatMatrix4Text(selectedEntity.transform));
-              log('info', `Copied 4x4 matrix for ${selectedEntity.name} to clipboard.`);
+              void copyWithFeedback(formatMatrix4Text(selectedEntity.transform), 'the 4×4 matrix');
             }}
           >
             <Copy size={11} />
@@ -556,32 +558,35 @@ export const InspectorPanel: React.FC = () => {
               </div>
             </div>
 
+            {/* 11.0: real (file / map) coordinates, i.e. local + Global Shift, as a surveyor reads them. */}
+            <table className="extent-table">
+              <thead>
+                <tr>
+                  <th aria-label="Axis">m</th>
+                  <th>Min</th>
+                  <th>Max</th>
+                  <th>Size</th>
+                </tr>
+              </thead>
+              <tbody className="mono">
+                {(['X', 'Y', 'Z'] as const).map((axis, i) => {
+                  const b = selectedEntity.octreeMeta!.localBounds;
+                  const sh = selectedEntity.octreeMeta!.globalShift[i];
+                  const lo = axis === 'X' ? b.minX : axis === 'Y' ? b.minY : b.minZ;
+                  const hi = axis === 'X' ? b.maxX : axis === 'Y' ? b.maxY : b.maxZ;
+                  return (
+                    <tr key={axis}>
+                      <td className={`axis-${axis.toLowerCase()}`}>{axis}</td>
+                      <td>{(lo + sh).toFixed(2)}</td>
+                      <td>{(hi + sh).toFixed(2)}</td>
+                      <td title={`${(hi - lo).toFixed(3)} m`}>{(hi - lo).toFixed(2)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+
             <div className="kv-grid prop-table">
-              {/* 11.0: real (file / map) coordinates, i.e. local + Global Shift, as a surveyor reads them. */}
-              {(['X', 'Y', 'Z'] as const).map((axis, i) => {
-                const b = selectedEntity.octreeMeta!.localBounds;
-                const sh = selectedEntity.octreeMeta!.globalShift[i];
-                const lo = (axis === 'X' ? b.minX : axis === 'Y' ? b.minY : b.minZ) + sh;
-                const hi = (axis === 'X' ? b.maxX : axis === 'Y' ? b.maxY : b.maxZ) + sh;
-                return (
-                  <React.Fragment key={axis}>
-                    <span className="kv-key">{axis} min .. max (m)</span>
-                    <span className="kv-val mono" title={`Size ${(hi - lo).toFixed(3)} m`}>
-                      {lo.toFixed(2)} .. {hi.toFixed(2)}
-                    </span>
-                  </React.Fragment>
-                );
-              })}
-              <span className="kv-key">Size X × Y × Z (m)</span>
-              <span className="kv-val mono">
-                {(['X', 'Y', 'Z'] as const)
-                  .map((axis) => {
-                    const b = selectedEntity.octreeMeta!.localBounds;
-                    return axis === 'X' ? b.maxX - b.minX : axis === 'Y' ? b.maxY - b.minY : b.maxZ - b.minZ;
-                  })
-                  .map((v) => v.toFixed(2))
-                  .join(' × ')}
-              </span>
               <span className="kv-key">Backing</span>
               <span className="kv-val">
                 {selectedEntity.octreeMeta.isMmapBacked ? 'OS mmap (.cnori)' : 'Native SoA RAM'}

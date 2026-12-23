@@ -27,6 +27,7 @@ import {
   Undo2,
   Wrench,
 } from 'lucide-react';
+import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import { collectSaveableEntityIds, useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
@@ -60,7 +61,6 @@ import {
 export const MainToolbar: React.FC = () => {
   const entities = useSceneStore((s) => s.entities);
   const selectedIds = useSceneStore((s) => s.selectedIds);
-  const removeEntities = useSceneStore((s) => s.removeEntities);
 
   const canUndo = useHistoryStore((s) => s.undoStack.length > 0);
   const canRedo = useHistoryStore((s) => s.redoStack.length > 0);
@@ -105,7 +105,7 @@ export const MainToolbar: React.FC = () => {
     <div className="main-toolbar" role="toolbar" aria-label="Main Engineering Toolbar">
       {/* Bay 1: File, History & DB */}
       <div className="tb-group cat-file">
-        <button type="button" className="tb-btn accent-tint" title="Open Point Cloud / Mesh / GIS (Ctrl+O)" onClick={() => void openFilesAction()}>
+        <button type="button" className="tb-btn" title="Open Point Cloud / Mesh / GIS (Ctrl+O)" onClick={() => void openFilesAction()}>
           <FolderOpen size={14} />
           <span className="tb-lbl">Open</span>
         </button>
@@ -114,7 +114,9 @@ export const MainToolbar: React.FC = () => {
           className="tb-btn"
           disabled={selectedSaveableCount === 0}
           title={
-            selectedSaveableCount > 1
+            selectedSaveableCount === 0
+              ? 'Save: select a point cloud or mesh in the DB Tree first'
+              : selectedSaveableCount > 1
               ? `Export ${selectedSaveableCount} selected items to a folder in standard formats (Ctrl+S)`
               : 'Save selection in standard formats: LAS/LAZ, E57, PLY, XYZ, PCD / OBJ, STL, GLB (Ctrl+S)'
           }
@@ -127,9 +129,9 @@ export const MainToolbar: React.FC = () => {
           type="button"
           className="tb-btn tb-icon-only"
           disabled={!canUndo}
-          title={canUndo ? `Undo: ${topUndoLabel} (Ctrl+Z)` : 'Undo (Ctrl+Z)'}
+          title={canUndo ? `Undo: ${topUndoLabel} (Ctrl+Z)` : 'Nothing to undo'}
           aria-label="Undo"
-          onClick={() => useHistoryStore.getState().undo()}
+          onClick={undoWithFeedback}
         >
           <Undo2 size={13} />
         </button>
@@ -137,19 +139,19 @@ export const MainToolbar: React.FC = () => {
           type="button"
           className="tb-btn tb-icon-only"
           disabled={!canRedo}
-          title={canRedo ? `Redo: ${topRedoLabel} (Ctrl+Y)` : 'Redo (Ctrl+Y)'}
+          title={canRedo ? `Redo: ${topRedoLabel} (Ctrl+Y)` : 'Nothing to redo'}
           aria-label="Redo"
-          onClick={() => useHistoryStore.getState().redo()}
+          onClick={redoWithFeedback}
         >
           <Redo2 size={13} />
         </button>
-        <button type="button" className="tb-btn tb-icon-only" disabled={selectedCloudCount === 0} title="Clone Selected Point Cloud" aria-label="Clone Cloud" onClick={() => void cloneSelectedCloudAction()}>
+        <button type="button" className="tb-btn tb-icon-only" disabled={selectedCloudCount === 0} title={selectedCloudCount === 0 ? 'Duplicate: select a point cloud first' : 'Duplicate the selected point cloud'} aria-label="Clone Cloud" onClick={() => void cloneSelectedCloudAction()}>
           <Copy size={13} />
         </button>
-        <button type="button" className="tb-btn tb-icon-only" disabled={selectedCloudCount < 2} title="Merge Selected Point Clouds (Global-Shift Safe)" aria-label="Merge Clouds" onClick={() => void mergeSelectedCloudsAction()}>
+        <button type="button" className="tb-btn tb-icon-only" disabled={selectedCloudCount < 2} title={selectedCloudCount < 2 ? 'Merge: select two or more point clouds first' : `Merge the ${selectedCloudCount} selected point clouds`} aria-label="Merge Clouds" onClick={() => void mergeSelectedCloudsAction()}>
           <Combine size={13} />
         </button>
-        <button type="button" className="tb-btn tb-icon-only danger" disabled={!hasSelection} title="Delete Selected Entities (Del)" aria-label="Delete Selected" onClick={() => removeEntities(selectedIds)}>
+        <button type="button" className="tb-btn tb-icon-only danger" disabled={!hasSelection} title={hasSelection ? 'Delete the selected items (Del)' : 'Delete: select something first'} aria-label="Delete Selected" onClick={() => deleteWithFeedback(selectedIds)}>
           <Trash2 size={13} />
         </button>
       </div>

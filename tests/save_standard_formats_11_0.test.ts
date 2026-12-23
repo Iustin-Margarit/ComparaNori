@@ -181,7 +181,9 @@ describe('11.0a: Save writes industry formats', () => {
     expect(tb).toMatch(/onClick=\{\(\) => void saveSelectedAction\(\)\}/);
     expect(tb).not.toMatch(/Save Selected Cloud as \.cnori/);
     const menu = readFileSync('src/ui/components/TitleBar.tsx', 'utf8');
-    expect(menu.indexOf('saveSelectedAction())')).toBeLessThan(menu.indexOf('saveSelectedCnoriAction())'));
+    const standard = menu.indexOf('void saveSelectedAction()');
+    expect(standard).toBeGreaterThan(-1);
+    expect(standard).toBeLessThan(menu.indexOf('void saveSelectedCnoriAction()'));
     const insp = readFileSync('src/ui/components/InspectorPanel.tsx', 'utf8');
     expect(insp).toMatch(/title="Save \/ Export" defaultOpen/);
   });

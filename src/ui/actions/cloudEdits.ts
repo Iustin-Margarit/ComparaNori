@@ -112,7 +112,10 @@ export function commitCloudEdit(
       // it (review F-09). The step's data cannot come back.
       useSceneStore
         .getState()
-        .log('error', `${verb} "${label}" is not possible: the native engine restarted and this step's point data was lost.`);
+        .log('error', `${verb} "${label}" is not possible: the native engine restarted and this step's point data was lost.`, {
+          title: `${verb} is not possible for this step`,
+          message: 'The processing engine was restarted, so the earlier points are gone. Open the file again to start over.',
+        });
       return;
     }
     let head = engineHeads.get(entityId);

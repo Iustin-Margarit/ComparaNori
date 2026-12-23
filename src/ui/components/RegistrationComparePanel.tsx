@@ -21,6 +21,7 @@ import type {
   PointPairInput,
   RotationLockMode,
 } from '@shared/ipc';
+import { copyWithFeedback } from '@ui/feedback';
 import { formatMatrix4Text, invertAffineMat4, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import {
@@ -43,7 +44,7 @@ import {
 } from '@ui/actions/workspaceActions';
 import { jobApi } from '../actions/jobApi';
 import { runCompareAction } from '@ui/actions/compareActions';
-import { CollapsibleSection, SegmentedControl } from '@ui/components/ui';
+import { CollapsibleSection, SegmentedControl, rangeFill } from '@ui/components/ui';
 import { isPairRunnable, operatorClouds, operatorMeshes, pairBlockedReason, resolvePair, resolveSingle } from './pairPicker';
 import { RunHint } from './ui/RunHint';
 
@@ -251,7 +252,8 @@ export const RegistrationComparePanel: React.FC = () => {
             `${aliName} is already aligned onto ${refName} (RMS = ${alignResult.rms.toFixed(6)} m); the result is kept. ` +
               (scanEnt
                 ? `${scanEnt.name} was already moved by it.`
-                : 'Choose a scan in "Apply To Scan" or "Apply to cloud…" to move it, or press Ctrl+Z to undo and align again.')
+                : 'Choose a scan in "Apply To Scan" or "Apply to cloud…" to move it, or press Ctrl+Z to undo and align again.'),
+            { title: `${aliName} is already aligned onto ${refName}`, message: 'The earlier result is kept.' }
           );
       }
       return;
@@ -303,7 +305,7 @@ export const RegistrationComparePanel: React.FC = () => {
     if (!refEnt?.cloudId || !aliEnt?.cloudId) return;
     const scene = useSceneStore.getState();
     const jobs = useJobStore.getState();
-    const jid = jobs.startJob('TargetID Auto-Align', 'Matching TargetIDs & solving Horn transform...');
+    const jid = jobs.startJob('TargetID Auto-Align', 'Matching targets...');
     setBusy(true);
     try {
       const res = await jobApi(jid, 0, 0.7).alignByTargetLabels(
@@ -343,7 +345,11 @@ export const RegistrationComparePanel: React.FC = () => {
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `TargetID Auto-Align matched ${res.pairCount} targets: RMS = ${res.rms.toFixed(6)} m (scale=${res.scale.toFixed(6)}) in ${res.elapsedMs.toFixed(2)} ms${scanEnt ? ` -> moved ${scanEnt.name} and ${aliEnt.name} onto ${refEnt.name}` : ''}`
+        `TargetID Auto-Align matched ${res.pairCount} targets: RMS = ${res.rms.toFixed(6)} m (scale=${res.scale.toFixed(6)}) in ${res.elapsedMs.toFixed(2)} ms${scanEnt ? ` -> moved ${scanEnt.name} and ${aliEnt.name} onto ${refEnt.name}` : ''}`,
+        {
+          title: scanEnt ? `Aligned ${scanEnt.name} onto ${refEnt.name}` : `Matched ${res.pairCount} targets`,
+          message: `${res.pairCount} targets, RMS error ${(res.rms * 1000).toFixed(2)} mm`,
+        }
       );
       fitCameraToSelectionOrAll();
     } catch (err) {
@@ -395,7 +401,7 @@ export const RegistrationComparePanel: React.FC = () => {
 
   const addPairFromLastTwoPicks = () => {
     if (annotations.length < 2) {
-      useSceneStore.getState().log('warn', 'Pick at least 2 points (Ref then Aligned) using Point Pick tool first.');
+      useSceneStore.getState().log('warn', 'Pick a point on each cloud with the Pick tool first.');
       return;
     }
     const pRef = annotations[annotations.length - 2];
@@ -448,7 +454,7 @@ export const RegistrationComparePanel: React.FC = () => {
     const refEnt = entities[effectiveIcpRef];
     const aliEnt = entities[effectiveIcpAli];
     if (!refEnt?.cloudId || !aliEnt?.cloudId || refEnt.id === aliEnt.id) {
-      useSceneStore.getState().log('warn', 'Select two distinct clouds for Reference and Aligned.');
+      useSceneStore.getState().log('warn', 'Choose two different clouds for Reference and Aligned.');
       return;
     }
     const scene = useSceneStore.getState();
@@ -480,7 +486,8 @@ export const RegistrationComparePanel: React.FC = () => {
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `ICP (${icpMode}) converged in ${res.iterations} iters: final RMS = ${res.finalRms.toFixed(6)} m (${res.matchedCount.toLocaleString()} pts, ${res.elapsedMs.toFixed(1)} ms)`
+        `ICP (${icpMode}) converged in ${res.iterations} iters: final RMS = ${res.finalRms.toFixed(6)} m (${res.matchedCount.toLocaleString()} pts, ${res.elapsedMs.toFixed(1)} ms)`,
+        { title: `Aligned ${aliEnt.name} onto ${refEnt.name}`, message: `RMS error ${(res.finalRms * 1000).toFixed(2)} mm after ${res.iterations} steps` }
       );
       fitCameraToSelectionOrAll();
     } catch (err) {
@@ -613,7 +620,7 @@ export const RegistrationComparePanel: React.FC = () => {
             </label>
 
             <CollapsibleSection title="Advanced Constraints" defaultOpen={false}>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 11 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-sm)' }}>
                 <label>
                   <input type="checkbox" checked={adjustScale} onChange={(e) => setAdjustScale(e.target.checked)} /> Scale
                 </label>
@@ -691,7 +698,7 @@ export const RegistrationComparePanel: React.FC = () => {
               />
             )}
             {manualPairs.length > 0 && (
-              <div style={{ fontSize: 10, marginTop: 4, maxHeight: 100, overflowY: 'auto' }}>
+              <div style={{ fontSize: 'var(--text-xs)', marginTop: 4, maxHeight: 100, overflowY: 'auto' }}>
                 {manualPairs.map((p, idx) => (
                   <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <label>
@@ -723,7 +730,7 @@ export const RegistrationComparePanel: React.FC = () => {
               <div className="section-title">
                 Alignment Report • RMS: {alignResult.rms.toFixed(5)} m ({alignResult.pairCount} pairs)
               </div>
-              <div style={{ maxHeight: 135, overflowY: 'auto', fontSize: 10, fontFamily: 'Consolas, monospace' }}>
+              <div style={{ maxHeight: 135, overflowY: 'auto', fontSize: 'var(--text-xs)', fontFamily: 'Consolas, monospace' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                   <thead>
                     <tr style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border)' }}>
@@ -754,8 +761,7 @@ export const RegistrationComparePanel: React.FC = () => {
                   className="mini-btn"
                   style={{ flex: 1 }}
                   onClick={() => {
-                    void navigator.clipboard.writeText(formatMatrix4Text(alignResult.transform));
-                    useSceneStore.getState().log('info', 'Copied 4x4 registration matrix to clipboard.');
+                    void copyWithFeedback(formatMatrix4Text(alignResult.transform), 'the 4×4 matrix');
                   }}
                 >
                   <Copy size={11} />
@@ -765,8 +771,7 @@ export const RegistrationComparePanel: React.FC = () => {
                   className="mini-btn"
                   style={{ flex: 1 }}
                   onClick={() => {
-                    void navigator.clipboard.writeText(alignResult.report);
-                    useSceneStore.getState().log('info', 'Copied registration report to clipboard.');
+                    void copyWithFeedback(alignResult.report, 'the alignment report');
                   }}
                 >
                   <Copy size={11} />
@@ -774,7 +779,7 @@ export const RegistrationComparePanel: React.FC = () => {
                 </button>
               </div>
               {/* 10.13 L3: targets first, scans later: apply this result to a cloud loaded afterwards. */}
-              <div className="hint" style={{ fontSize: 11, marginTop: 8, opacity: 0.85 }}>
+              <div className="hint" style={{ fontSize: 'var(--text-sm)', marginTop: 8, opacity: 0.85 }}>
                 {entities[alignAliTargetId] && entities[alignRefTargetId]
                   ? effectiveApplyInverse
                     ? `Inverse: moves the cloud from the ${entities[alignRefTargetId].name} side onto ${entities[alignAliTargetId].name}.`
@@ -783,7 +788,7 @@ export const RegistrationComparePanel: React.FC = () => {
               </div>
               {/* 10.13 follow-up 6: guide, don't block: warn before moving the second scan too. */}
               {scanAlreadyMoved && effectiveApplyTo !== '' && [resultAliScan, resultRefScan].includes(effectiveApplyTo) && (
-                <div className="hint" role="alert" style={{ fontSize: 11, marginTop: 4, color: 'var(--warn, #e0a030)' }}>
+                <div className="hint" role="alert" style={{ fontSize: 'var(--text-sm)', marginTop: 4, color: 'var(--warn, #e0a030)' }}>
                   {`${[resultAliScan, resultRefScan]
                     .filter((id) => id !== '' && isApplied(id))
                     .map((id) => entities[id]?.name ?? id)
@@ -811,7 +816,7 @@ export const RegistrationComparePanel: React.FC = () => {
                   ))}
                 </select>
                 <label
-                  style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 11, whiteSpace: 'nowrap' }}
+                  style={{ display: 'flex', alignItems: 'center', gap: 3, fontSize: 'var(--text-sm)', whiteSpace: 'nowrap' }}
                   title="Apply the opposite movement: moves the cloud from the reference side onto the aligned side"
                 >
                   <input
@@ -902,6 +907,7 @@ export const RegistrationComparePanel: React.FC = () => {
               <span>Overlap ({icpOverlap}%)</span>
               <input
                 type="range"
+                style={rangeFill(icpOverlap, 15, 100)}
                 min={15}
                 max={100}
                 step={5}
@@ -945,7 +951,7 @@ export const RegistrationComparePanel: React.FC = () => {
                   <option value="tukey">Tukey Biweight</option>
                 </select>
               </label>
-              <label style={{ fontSize: 11 }}>
+              <label style={{ fontSize: 'var(--text-sm)' }}>
                 <input type="checkbox" checked={icpScale} onChange={(e) => setIcpScale(e.target.checked)} /> Adjust Scale
               </label>
             </CollapsibleSection>
@@ -968,7 +974,7 @@ export const RegistrationComparePanel: React.FC = () => {
                 ICP Convergence • Final RMS: {icpResult.finalRms.toFixed(6)} m ({icpResult.iterations} iters)
               </div>
               <IcpConvergenceChart history={icpResult.rmsHistory} />
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 4 }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 4 }}>
                 Matched: {icpResult.matchedCount.toLocaleString()} pts · Time: {icpResult.elapsedMs.toFixed(1)} ms
               </div>
               {/* 11.0 review U-10.5: the ICP matrix for a report or Ctrl+T, as CloudCompare's ICP dialog. */}
@@ -977,8 +983,7 @@ export const RegistrationComparePanel: React.FC = () => {
                 className="mini-btn"
                 style={{ marginTop: 6, width: '100%' }}
                 onClick={() => {
-                  void navigator.clipboard.writeText(formatMatrix4Text(icpResult.transform));
-                  useSceneStore.getState().log('info', 'Copied the 4x4 ICP matrix to the clipboard.');
+                  void copyWithFeedback(formatMatrix4Text(icpResult.transform), 'the 4×4 matrix');
                 }}
               >
                 <Copy size={11} />
@@ -1006,9 +1011,9 @@ export const RegistrationComparePanel: React.FC = () => {
             </div>
 
             {selectedMesh && selectedMesh.meshSummary && (
-              <div style={{ marginTop: 6, fontSize: 11, display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <div style={{ marginTop: 6, fontSize: 'var(--text-sm)', display: 'flex', flexDirection: 'column', gap: 5 }}>
                 <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>{selectedMesh.name}</div>
-                <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                <div className="mono" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                   Verts: {selectedMesh.meshSummary.vertexCount.toLocaleString()} • Tris:{' '}
                   {selectedMesh.meshSummary.triangleCount.toLocaleString()}
                   <br />
@@ -1033,7 +1038,7 @@ export const RegistrationComparePanel: React.FC = () => {
                     <option value="scalar">Per-Vertex Scalar</option>
                   </select>
                 </label>
-                <label style={{ fontSize: 11 }}>
+                <label style={{ fontSize: 'var(--text-sm)' }}>
                   <input
                     type="checkbox"
                     checked={selectedMesh.meshDisplay?.wireframe ?? false}
@@ -1135,7 +1140,7 @@ export const RegistrationComparePanel: React.FC = () => {
                       />
                     </label>
                   )}
-                  <label style={{ fontSize: 11 }}>
+                  <label style={{ fontSize: 'var(--text-sm)' }}>
                     <input type="checkbox" checked={c2cSplitXyz} onChange={(e) => setC2cSplitXyz(e.target.checked)} /> Split dX, dY, dZ scalar fields
                   </label>
                 </CollapsibleSection>
@@ -1158,7 +1163,7 @@ export const RegistrationComparePanel: React.FC = () => {
                     {cloudEntities.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                   </select>
                 </label>
-                <div style={{ display: 'flex', gap: 10, fontSize: 11 }}>
+                <div style={{ display: 'flex', gap: 10, fontSize: 'var(--text-sm)' }}>
                   <label>
                     <input type="checkbox" checked={c2mSigned} onChange={(e) => setC2mSigned(e.target.checked)} /> Signed
                   </label>
@@ -1221,7 +1226,7 @@ export const RegistrationComparePanel: React.FC = () => {
           {distStats && (
             <div className="inspector-section">
               <div className="section-title">{distStats.primaryScalarField} Stats</div>
-              <div className="stat-box" style={{ fontSize: 10.5 }}>
+              <div className="stat-box" style={{ fontSize: 'var(--text-xs)' }}>
                 Valid: {distStats.validCount.toLocaleString()} pts ({distStats.elapsedMs.toFixed(1)} ms)
                 <br />
                 Min: {distStats.minVal.toFixed(5)} m | Max: {distStats.maxVal.toFixed(5)} m

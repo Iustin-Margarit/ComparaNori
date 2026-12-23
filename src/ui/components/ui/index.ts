@@ -7,6 +7,8 @@ export * from './SliderField';
 export * from './ToggleSwitch';
 export * from './EmptyState';
 export * from './ContextMenu';
+export * from './MenuBar';
 export * from './ToastHost';
 export * from './WorkbenchHeader';
 export * from './backdropDismiss';
+export { JobProgress, longRunningJobs, useJobClock } from './JobCards';

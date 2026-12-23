@@ -28,7 +28,6 @@ import {
 } from '@ui/components/viewport/WelcomeOverlay';
 import { formatTelemetryStatus } from '@ui/components/viewport/telemetryFormat';
 import {
-  openFilesAction,
   registerViewportEngine,
   markViewportReady,
 } from '@ui/actions/workspaceActions';
@@ -83,7 +82,28 @@ export const ViewportPanel: React.FC = () => {
   const dismissControlsHint = useUiPrefsStore((s) => s.dismissControlsHint);
 
   const [canvasKey, setCanvasKey] = useState(0);
-  const [dragOver, setDragOver] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // 11.8: notifications sit over the 3D view, where the result shows, not over the tool panels.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const place = (): void => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 1) return;
+      const root = document.documentElement.style;
+      root.setProperty('--vp-right', `${Math.max(0, Math.round(window.innerWidth - r.right))}px`);
+      root.setProperty('--vp-bottom', `${Math.max(0, Math.round(window.innerHeight - r.bottom))}px`);
+      root.setProperty('--vp-width', `${Math.round(r.width)}px`);
+    };
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    window.addEventListener('resize', place);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, []);
   const [smokeState, setSmokeState] = useState<'pending' | 'smoke' | 'interactive'>('pending');
   const [viewportIdle, setViewportIdle] = useState(true);
 
@@ -204,10 +224,16 @@ export const ViewportPanel: React.FC = () => {
         const action = deviceLossPolicy.record(performance.now());
         const st = useSceneStore.getState();
         if (action === 'fallback') {
-          st.log('error', `GPU device lost repeatedly (${reason}); switching the viewport to WebGL 2.`);
+          st.log('error', `GPU device lost repeatedly (${reason}); switching the viewport to WebGL 2.`, {
+            title: 'The graphics driver keeps failing',
+            message: 'Switched to the compatible renderer (WebGL 2). Your data is safe.',
+          });
           st.setPreferredBackend('webgl2');
         } else {
-          st.log('error', `GPU device lost (${reason}); re-creating the viewport renderer.`);
+          st.log('error', `GPU device lost (${reason}); re-creating the viewport renderer.`, {
+            title: 'The graphics driver was reset',
+            message: 'The 3D view is being restored. Your data is safe.',
+          });
           setCanvasKey((k) => k + 1);
         }
       };
@@ -392,25 +418,6 @@ export const ViewportPanel: React.FC = () => {
       ? selectedCloud.octreeMeta?.localBounds.maxZ ?? 1
       : selectedCloud?.display.scalarDisplayMax ?? 1;
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(false);
-    // H-23: File.path was removed in Electron 32. The preload resolves real dropped files via
-    // webUtils.getPathForFile and main grants them read access for the native engine.
-    const files = Array.from(e.dataTransfer.files);
-    if (files.length === 0) return;
-    void window.cnori
-      .getPathsForDroppedFiles(files)
-      .then((paths) => {
-        if (paths.length > 0) void openFilesAction(paths);
-      })
-      .catch((err: unknown) => {
-        useSceneStore
-          .getState()
-          .log('error', `Drop failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
-  };
-
   const entityCount = Object.keys(entities).length;
   const showWelcome =
     smokeState === 'interactive' && shouldShowWelcomeOverlay(entityCount, false);
@@ -423,12 +430,7 @@ export const ViewportPanel: React.FC = () => {
         <div
           className="viewport-container"
           data-vp-tone={vpLight ? 'light' : 'dark'}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
+          ref={containerRef}
         >
           <canvas
             key={canvasKey}
@@ -439,12 +441,6 @@ export const ViewportPanel: React.FC = () => {
             }}
           />
           <ViewportOverlay />
-
-          {dragOver && (
-            <div className="drop-overlay">
-              Drop Point Cloud, Mesh, or GIS File to Load
-            </div>
-          )}
 
           {showColorLegend && showColorBar && selectedCloud && (
             <ScalarRampHud

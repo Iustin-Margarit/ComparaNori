@@ -19,7 +19,7 @@ import {
   type SceneEntity,
 } from '@ui/stores/sceneStore';
 import { carriedScalarField } from '@ui/components/histogramBinding';
-import { notifyToast } from '@ui/stores/toastStore';
+import { savedNote } from '@ui/feedback';
 import { useToolStore } from '@ui/stores/toolStore';
 import { jobApi } from './jobApi';
 import {
@@ -107,7 +107,6 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
   if (saveableIds.length === 0) {
     const msg = 'Select a point cloud, mesh, or non-empty folder to export.';
     scene.log('warn', msg);
-    notifyToast({ kind: 'warn', title: 'Nothing to Export', message: msg });
     return false;
   }
 
@@ -146,8 +145,7 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
       skipped.length > 0
         ? `Selected cloud(s) are still loading (${skipped.join(', ')}); wait a moment and try again.`
         : 'No exportable point clouds or meshes found in selection.';
-    scene.log('warn', msg);
-    notifyToast({ kind: 'warn', title: 'Export Unavailable', message: msg });
+    scene.log('warn', msg, { title: 'Nothing was exported', message: msg });
     return false;
   }
 
@@ -191,8 +189,13 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
     const elapsedMs = performance.now() - t0;
     jobs.finishJob(jid, elapsedMs);
     const msg = `Exported ${exported.length} file${exported.length > 1 ? 's' : ''} in standard format(s) to ${plan.directory}`;
-    scene.log('ok', `${msg} (${elapsedMs.toFixed(0)} ms).`);
-    notifyToast({ kind: 'success', title: 'Export Complete', message: msg });
+    scene.log(
+      'ok',
+      `${msg} (${elapsedMs.toFixed(0)} ms).`,
+      exported.length > 0
+        ? savedNote(exported[0].filePath, `Exported ${exported.length} file${exported.length > 1 ? 's' : ''}`)
+        : { title: 'Nothing was exported', message: 'The items were removed before they could be written.' }
+    );
     warnExportLosses(exported);
     return true;
   } catch (err) {
@@ -212,8 +215,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
   const allEntities = Object.values(scene.entities);
   if (allEntities.length === 0) {
     const msg = 'Workspace is empty — open a file or generate a scene before saving a project.';
-    scene.log('warn', msg);
-    notifyToast({ kind: 'warn', title: 'Empty Workspace', message: msg });
+    scene.log('warn', msg, { title: 'There is nothing to save yet', message: 'Open a file first, then save the project.' });
     return false;
   }
 
@@ -245,8 +247,8 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
   const jobs = useJobStore.getState();
   const annotationsAtStart = useToolStore.getState().annotations;
   const jid = jobs.startJob(
-    `Save Project (${begin.projectPath.split(/[\\/]/).pop()})`,
-    'Staging project assets...'
+    `Save ${begin.projectPath.split(/[\\/]/).pop()}`,
+    'Collecting the scene...'
   );
   const t0 = performance.now();
 
@@ -349,13 +351,16 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       void window.cnori.setDirtyState(editedMeanwhile);
     }
     if (editedMeanwhile) {
-      scene.log('warn', 'The workspace changed while the project was being saved; save again to include those changes.');
+      scene.log('warn', 'The workspace changed while the project was being saved; save again to include those changes.', {
+        title: 'The scene changed while it was being saved',
+        message: 'Save again to include the latest changes.',
+        action: { label: 'Save Again', onClick: () => void saveProjectAction() },
+      });
     }
 
     const mb = (committed.fileBytes / (1024 * 1024)).toFixed(1);
     const fname = committed.projectPath.split(/[\\/]/).pop() ?? committed.projectPath;
-    scene.log('ok', `Saved project ${fname} (${mb} MB, ${manifestEntities.length} items) in ${elapsedMs.toFixed(0)} ms.`);
-    notifyToast({ kind: 'success', title: 'Project Saved', message: `${fname} (${mb} MB)` });
+    scene.log('ok', `Saved project ${fname} (${mb} MB, ${manifestEntities.length} items) in ${elapsedMs.toFixed(0)} ms.`, savedNote(committed.projectPath));
 
     if (opts?.closeAfterSave && !editedMeanwhile) {
       await window.cnori.confirmCloseNow();
@@ -393,7 +398,7 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
 
   const fname = projectPath.split(/[\\/]/).pop() ?? projectPath;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Open Project (${fname})`, 'Unpacking project archive...');
+  const jid = jobs.startJob(`Open ${fname}`, 'Unpacking the project...', undefined, { kind: 'open' });
   const t0 = performance.now();
 
   let sessionToken: string | null = null;
@@ -612,9 +617,9 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
     }
     useSceneStore.getState().log(
       'ok',
-      `Opened project ${fname} (${Object.keys(restoredEntities).length} items) in ${elapsedMs.toFixed(0)} ms.`
+      `Opened project ${fname} (${Object.keys(restoredEntities).length} items) in ${elapsedMs.toFixed(0)} ms.`,
+      { title: `Opened ${fname}`, message: `${Object.keys(restoredEntities).length} items` }
     );
-    notifyToast({ kind: 'success', title: 'Project Opened', message: fname });
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { backdropDismissProps } from '@ui/components/ui/backdropDismiss';
 import {
-  Check,
   Database,
   Keyboard,
   LayoutGrid,
@@ -20,12 +19,13 @@ import {
   VIEWPORT_BG_LIST,
   isLightTheme,
   useUiPrefsStore,
-  type AccentId,
-  type ThemeId,
-  type ViewportBgPreset,
+  type AccentMeta,
+  type ThemeMeta,
+  type ViewportBgMeta,
 } from '@ui/stores/uiPrefsStore';
 import { requestViewportRemount } from '@ui/actions/workspaceActions';
 import { SegmentedControl, SliderField, ToggleSwitch } from '@ui/components/ui';
+import { AppearancePreview, contrastGrade, contrastRatio, themeSwatchVars } from './AppearancePreview';
 
 export interface SettingsModalProps {
   onResetLayout: () => void;
@@ -63,6 +63,19 @@ function rgbCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
 }
 
+const accentHexOn = (accent: AccentMeta, light: boolean): string => (light ? accent.lightHex : accent.darkHex);
+
+/** Top and bottom colour of a 3D background; "Match UI Theme" takes them from the theme. */
+const bgColors = (bg: ViewportBgMeta, theme: ThemeMeta): [string, string] =>
+  bg.id === 'match-theme' ? [rgbCss(theme.bgTop), rgbCss(theme.bgBottom)] : [bg.cssTop, bg.cssBottom];
+
+/** What the pointer or the keyboard is on: shown in the preview before it is chosen. */
+interface Peek {
+  theme?: ThemeMeta;
+  accent?: AccentMeta;
+  bg?: ViewportBgMeta;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) => {
   const open = useUiPrefsStore((s) => s.settingsOpen);
   const setOpen = useUiPrefsStore((s) => s.setSettingsOpen);
@@ -96,8 +109,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
   const [recentCount, setRecentCount] = useState(0);
   const [shortcutFilter, setShortcutFilter] = useState('');
+  const [peek, setPeek] = useState<Peek | null>(null);
 
   useEffect(() => {
+    // Closing with the pointer on a tile sends no "leave": start without a leftover preview.
+    setPeek(null);
     if (!open) return;
     let alive = true;
     void window.cnori
@@ -126,8 +142,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
   const light = isLightTheme(theme);
   const activeAccentMeta = ACCENT_LIST.find((a) => a.id === accent) ?? ACCENT_LIST[0];
-  const activeAccentHex = light ? activeAccentMeta.lightHex : activeAccentMeta.darkHex;
+  const activeAccentHex = accentHexOn(activeAccentMeta, light);
   const activeThemeMeta = THEME_BY_ID[theme];
+  const activeBgMeta = VIEWPORT_BG_LIST.find((b) => b.id === viewportBgPreset) ?? VIEWPORT_BG_LIST[0];
+
+  const shownTheme = peek?.theme ?? activeThemeMeta;
+  const shownBg = peek?.bg ?? activeBgMeta;
+  const shownAccent = peek?.accent ?? activeAccentMeta;
+  const shownAccentHex = accentHexOn(shownAccent, shownTheme.isLight);
+  const shownBgColors = bgColors(shownBg, shownTheme);
+  const textContrast = contrastRatio(shownTheme.swatchText, shownTheme.swatchPanel);
+  const peekProps = (p: Peek) => ({
+    onMouseEnter: () => setPeek(p),
+    onMouseLeave: () => setPeek(null),
+    onFocus: () => setPeek(p),
+    onBlur: () => setPeek(null),
+  });
 
   const filteredShortcuts = SHORTCUT_ITEMS.filter((s) => {
     const q = shortcutFilter.trim().toLowerCase();
@@ -185,167 +215,138 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
           <div className="settings-content">
             {tab === 'appearance' && (
-              <>
-                <div className="settings-group">
-                  <div className="settings-group-title">Theme ({THEME_LIST.length} Curated Palettes)</div>
-                  <div className="theme-gallery">
-                    {THEME_LIST.map((t) => {
-                      const selected = t.id === theme;
-                      const dotColor = t.isLight ? activeAccentMeta.lightHex : activeAccentMeta.darkHex;
-                      return (
+              <div className="look-layout">
+                <div className="look-controls">
+                  <div className="settings-group">
+                    <div className="settings-group-title">
+                      Theme
+                      <span className="settings-group-value">{shownTheme.name}</span>
+                    </div>
+                    <div className="theme-grid">
+                      {THEME_LIST.map((t) => (
                         <button
                           key={t.id}
                           type="button"
-                          className={`theme-card${selected ? ' active' : ''}`}
-                          onClick={() => setTheme(t.id as ThemeId)}
+                          className="theme-chip"
+                          style={themeSwatchVars(t, accentHexOn(activeAccentMeta, t.isLight))}
+                          title={t.description}
+                          aria-pressed={t.id === theme}
+                          onClick={() => setTheme(t.id)}
+                          {...peekProps({ theme: t })}
                         >
-                          <div className="theme-preview">
-                            <div
-                              className="theme-preview-bar"
-                              style={{ background: t.swatchApp }}
-                            >
-                              <span className="theme-preview-dot" style={{ background: dotColor }} />
-                              <span className="theme-preview-dot" style={{ background: t.swatchText }} />
-                            </div>
-                            <div className="theme-preview-main">
-                              <div
-                                className="theme-preview-side"
-                                style={{ background: t.swatchPanel }}
-                              >
-                                <div className="theme-preview-line" style={{ background: t.swatchText }} />
-                                <div className="theme-preview-line" style={{ background: dotColor, opacity: 0.9 }} />
-                                <div className="theme-preview-line" style={{ background: t.swatchText }} />
-                              </div>
-                              <div
-                                className="theme-preview-vp"
-                                style={{
-                                  background: `linear-gradient(180deg, ${rgbCss(t.bgTop)}, ${rgbCss(t.bgBottom)})`,
-                                }}
-                              >
-                                <span
-                                  className="theme-preview-orb"
-                                  style={{ background: dotColor }}
-                                />
-                              </div>
-                            </div>
-                          </div>
-                          <div className="theme-card-meta">
-                            <div>
-                              <div className="theme-card-name">{t.name}</div>
-                              <div className="theme-card-desc">{t.description}</div>
-                            </div>
-                            {selected && (
-                              <span className="theme-check-pill">
-                                <Check size={10} />
-                              </span>
-                            )}
-                          </div>
+                          <span className="theme-chip-name">{t.name}</span>
+                          <span className="theme-chip-ramp">
+                            <i style={{ background: t.swatchApp }} />
+                            <i style={{ background: t.swatchSurface }} />
+                            <i style={{ background: t.swatchText }} />
+                            <i style={{ background: accentHexOn(activeAccentMeta, t.isLight) }} />
+                          </span>
                         </button>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
-                </div>
 
-                <div className="settings-group">
-                  <div className="settings-group-title">Accent Color</div>
-                  <div className="accent-swatch-grid">
-                    {ACCENT_LIST.map((a) => {
-                      const hex = light ? a.lightHex : a.darkHex;
-                      return (
+                  <div className="settings-group">
+                    <div className="settings-group-title">
+                      Accent
+                      <span className="settings-group-value">
+                        {shownAccent.name}
+                        <span className="mono">{shownAccentHex}</span>
+                      </span>
+                    </div>
+                    <div className="accent-row">
+                      {ACCENT_LIST.map((a) => (
                         <button
                           key={a.id}
                           type="button"
-                          className={`accent-swatch-btn${accent === a.id ? ' active' : ''}`}
-                          title={a.description}
-                          onClick={() => setAccent(a.id as AccentId)}
-                        >
-                          <span className="accent-swatch-dot" style={{ background: hex }} />
-                          <span>{a.name}</span>
-                        </button>
-                      );
-                    })}
+                          className="accent-chip"
+                          style={{ background: accentHexOn(a, light) }}
+                          title={a.name}
+                          aria-label={a.name}
+                          aria-pressed={accent === a.id}
+                          onClick={() => setAccent(a.id)}
+                          {...peekProps({ accent: a })}
+                        />
+                      ))}
+                    </div>
                   </div>
-                </div>
 
-                <div className="settings-group">
-                  <div className="settings-group-title">Interface Density</div>
-                  <SegmentedControl
-                    accentActive
-                    value={density}
-                    options={[
-                      { value: 'comfortable', label: 'Comfortable (28 px)' },
-                      { value: 'compact', label: 'Compact (24 px)' },
-                    ]}
-                    onChange={setDensity}
-                  />
-                </div>
-
-                <div className="settings-group">
-                  <div className="settings-group-title">3D Viewport Background</div>
-                  <div className="vp-bg-cards">
-                    {VIEWPORT_BG_LIST.map((bg) => {
-                      const top = bg.id === 'match-theme' ? rgbCss(activeThemeMeta.bgTop) : bg.cssTop;
-                      const bot = bg.id === 'match-theme' ? rgbCss(activeThemeMeta.bgBottom) : bg.cssBottom;
-                      return (
-                        <button
-                          key={bg.id}
-                          type="button"
-                          className={`vp-bg-card${viewportBgPreset === bg.id ? ' active' : ''}`}
-                          title={bg.description}
-                          onClick={() => setViewportBgPreset(bg.id as ViewportBgPreset)}
-                        >
-                          <span
-                            className="vp-bg-card-swatch"
-                            style={{ background: `linear-gradient(180deg, ${top}, ${bot})` }}
+                  <div className="settings-group">
+                    <div className="settings-group-title">
+                      3D background
+                      <span className="settings-group-value">{shownBg.name}</span>
+                    </div>
+                    <div className="bg-row">
+                      {VIEWPORT_BG_LIST.map((bg) => {
+                        const [top, bottom] = bgColors(bg, activeThemeMeta);
+                        return (
+                          <button
+                            key={bg.id}
+                            type="button"
+                            className="bg-chip"
+                            style={{ background: `linear-gradient(180deg, ${top}, ${bottom})` }}
+                            title={`${bg.name}: ${bg.description}`}
+                            aria-label={bg.name}
+                            aria-pressed={viewportBgPreset === bg.id}
+                            onClick={() => setViewportBgPreset(bg.id)}
+                            {...peekProps({ bg })}
                           />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-primary)' }}>
-                              {bg.name}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="settings-group">
+                    <div className="settings-group-title">Density</div>
+                    <SegmentedControl
+                      accentActive
+                      fullWidth
+                      value={density}
+                      options={[
+                        { value: 'comfortable', label: 'Comfortable' },
+                        { value: 'compact', label: 'Compact' },
+                      ]}
+                      onChange={setDensity}
+                    />
                   </div>
                 </div>
 
-                <div className="settings-group">
-                  <div className="settings-group-title">HUD &amp; Startup</div>
-                  <div className="section-card" style={{ marginBottom: 0 }}>
+                <aside className="look-aside">
+                  <AppearancePreview
+                    theme={shownTheme}
+                    accentHex={shownAccentHex}
+                    bgTop={shownBgColors[0]}
+                    bgBottom={shownBgColors[1]}
+                  />
+                  <div className="look-contrast" title="Text on panels in this theme, WCAG contrast ratio">
+                    <span>Text contrast</span>
+                    <span className="mono">
+                      {textContrast.toFixed(1)} : 1 <b>{contrastGrade(textContrast)}</b>
+                    </span>
+                  </div>
+
+                  <div className="look-toggles">
+                    <ToggleSwitch label="Viewport readout" checked={showTelemetryHud} onChange={setShowTelemetryHud} />
+                    <ToggleSwitch label="Navigation hint" checked={showControlsHint} onChange={setShowControlsHint} />
                     <ToggleSwitch
-                      label="Show Telemetry Pill"
-                      description="Compact FPS, rendered point count & VRAM pill in the viewport"
-                      checked={showTelemetryHud}
-                      onChange={setShowTelemetryHud}
-                    />
-                    <ToggleSwitch
-                      label="Show Navigation Hint"
-                      description="Subtle orbit/pan/fly hint that auto-fades after your first drag"
-                      checked={showControlsHint}
-                      onChange={setShowControlsHint}
-                    />
-                    <ToggleSwitch
-                      label="Load 1M Sample Cloud on Startup"
-                      description="Skip the Welcome Overlay and auto-generate a demo terrain scene"
+                      label="Sample cloud at startup"
                       checked={loadSampleOnStartup}
                       onChange={setLoadSampleOnStartup}
                     />
                   </div>
-                </div>
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button type="button" className="ui-btn sm" onClick={resetUiPrefs}>
+                  <button type="button" className="ui-btn sm look-reset" onClick={resetUiPrefs}>
                     <RotateCcw size={12} />
-                    <span>Reset Appearance Defaults</span>
+                    <span>Reset Appearance</span>
                   </button>
-                </div>
-              </>
+                </aside>
+              </div>
             )}
 
             {tab === 'rendering' && (
               <>
                 <div className="settings-group">
-                  <div className="settings-group-title">3D Point Cloud Rasterizer</div>
+                  <div className="settings-group-title">Point rendering</div>
                   <div className="section-card" style={{ marginBottom: 0 }}>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       <span className="ui-slider-label">Graphics Backend</span>
@@ -425,7 +426,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                 </div>
 
                 <div className="settings-group">
-                  <div className="settings-group-title">Detected Hardware</div>
+                  <div className="settings-group-title">This computer</div>
                   <div className="section-card" style={{ marginBottom: 0 }}>
                     <div className="kv-grid">
                       <span className="kv-key">GPU Adapter</span>
@@ -453,7 +454,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
             {tab === 'memory' && (
               <>
                 <div className="settings-group">
-                  <div className="settings-group-title">Memory &amp; Budgets</div>
+                  <div className="settings-group-title">Memory</div>
                   <div className="section-card" style={{ marginBottom: 0 }}>
                     <div className="kv-grid">
                       <span className="kv-key">Host RAM</span>
@@ -501,7 +502,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
             {tab === 'shortcuts' && (
               <div className="settings-group">
-                <div className="settings-group-title">Keyboard Shortcuts</div>
+                <div className="settings-group-title">Shortcuts</div>
                 <input
                   type="text"
                   className="search-input"

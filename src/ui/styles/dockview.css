@@ -11,13 +11,13 @@
   --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-app);
   --dv-tab-divider-color: var(--border-subtle);
   --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
-  --dv-activegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
   --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
-  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
-  --dv-separator-border: var(--border-strong);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-secondary);
+  --dv-separator-border: transparent;
   --dv-group-view-background-color: var(--bg-panel);
-  --dv-tabs-and-actions-container-height: 28px;
-  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-tabs-and-actions-container-height: 30px;
+  --dv-tabs-and-actions-container-font-size: var(--text-sm);
   --dv-drag-over-background-color: var(--accent-soft);
   --dv-drag-over-border-color: var(--accent);
   --dv-sash-color: transparent;
@@ -35,8 +35,8 @@
     to right,
     transparent 0px,
     transparent 2px,
-    var(--border-strong) 2px,
-    var(--border-strong) 3px,
+    var(--border) 2px,
+    var(--border) 3px,
     transparent 3px,
     transparent 5px
   );
@@ -85,8 +85,8 @@
     to bottom,
     transparent 0px,
     transparent 2px,
-    var(--border-strong) 2px,
-    var(--border-strong) 3px,
+    var(--border) 2px,
+    var(--border) 3px,
     transparent 3px,
     transparent 5px
   );
@@ -144,11 +144,11 @@
 }
 
 .cnori-dockview .dv-tab {
-  font-family: var(--font-sans);
+  font-family: var(--font-label);
   font-weight: 600;
-  font-size: 11.5px;
-  letter-spacing: 0.005em;
-  padding: 0 11px;
+  font-size: var(--text-md);
+  letter-spacing: 0.01em;
+  padding: 0 12px;
   border-right: 1px solid var(--border-subtle);
   transition: color var(--dur-fast) var(--ease-ui),
     background var(--dur-fast) var(--ease-ui);
@@ -191,4 +191,9 @@
 
 .cnori-dockview .dv-tab .dv-default-tab .dv-default-tab-action {
   flex-shrink: 0;
+}
+
+/* An inactive tab reserves no room for its hidden close button, so its title is not cut. */
+.cnori-dockview .dv-tab.dv-inactive-tab .dv-default-tab .dv-default-tab-action {
+  display: none;
 }

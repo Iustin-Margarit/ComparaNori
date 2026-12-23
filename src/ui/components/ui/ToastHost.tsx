@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import { useToastStore, type ToastItem } from '@ui/stores/toastStore';
+import { JobCards } from './JobCards';
 
 const ToastCard: React.FC<{ toast: ToastItem; onDismiss: (id: string) => void }> = ({
   toast,
@@ -36,18 +37,22 @@ const ToastCard: React.FC<{ toast: ToastItem; onDismiss: (id: string) => void }>
       <div className="ui-toast-body">
         <div className="ui-toast-title">{toast.title}</div>
         {toast.message && <div className="ui-toast-msg">{toast.message}</div>}
-        {toast.action && (
+        {(toast.action || toast.secondaryAction) && (
           <div className="ui-toast-actions">
+            {[toast.action, toast.secondaryAction].map((a) => a && (
             <button
+              key={a.label}
               type="button"
               className="ui-btn sm"
               onClick={() => {
-                toast.action?.onClick();
+                // First dismiss: the action may raise a notification with the same key.
                 onDismiss(toast.id);
+                a.onClick();
               }}
             >
-              {toast.action.label}
+              {a.label}
             </button>
+            ))}
           </div>
         )}
       </div>
@@ -67,10 +72,9 @@ export const ToastHost: React.FC = () => {
   const toasts = useToastStore((s) => s.toasts);
   const dismissToast = useToastStore((s) => s.dismissToast);
 
-  if (toasts.length === 0) return null;
-
   return (
     <div className="ui-toast-host" aria-live="polite">
+      <JobCards />
       {toasts.map((t) => (
         <ToastCard key={t.id} toast={t} onDismiss={dismissToast} />
       ))}

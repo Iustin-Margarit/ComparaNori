@@ -40,7 +40,7 @@ import {
 } from '@ui/actions/workspaceActions';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore, type ActiveToolMode } from '@ui/stores/toolStore';
-import { SegmentedControl } from '@ui/components/ui';
+import { SegmentedControl, rangeFill } from '@ui/components/ui';
 
 type ToolsTab = 'measure' | 'clip' | 'segment' | 'gizmo';
 
@@ -341,6 +341,7 @@ export const ToolsPanel: React.FC = () => {
                 <label>Corridor ({corridorWidth.toFixed(2)} m)</label>
                 <input
                   type="range"
+                  style={rangeFill(corridorWidth, 0.1, 10)}
                   min={0.1}
                   max={10}
                   step={0.1}
@@ -607,6 +608,7 @@ export const ToolsPanel: React.FC = () => {
                 <label>Brush Radius ({brushRadius.toFixed(2)} m)</label>
                 <input
                   type="range"
+                  style={rangeFill(brushRadius, 0.1, 15)}
                   min={0.1}
                   max={15}
                   step={0.1}

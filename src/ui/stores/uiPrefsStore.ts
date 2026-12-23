@@ -718,12 +718,9 @@ export const useUiPrefsStore = create<UiPrefsState>((set, get) => {
     },
 
     resetUiPrefs: () => {
-      set({
-        ...DEFAULT_UI_PREFS,
-        zenMode: false,
-        consoleOpen: false,
-        controlsHintDismissed: false,
-      });
+      // "Reset Appearance": the open tool panel and the console are the user's work, not looks.
+      const { activeWorkbench, consoleHeight } = get();
+      set({ ...DEFAULT_UI_PREFS, activeWorkbench, consoleHeight, controlsHintDismissed: false });
       applyUiPrefsToDom(get());
       persist();
     },

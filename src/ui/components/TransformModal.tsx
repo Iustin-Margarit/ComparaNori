@@ -11,6 +11,7 @@ import {
   parseMatrix4Text,
   useSceneStore,
 } from '@ui/stores/sceneStore';
+import { copyWithFeedback } from '@ui/feedback';
 import { refreshCloudAfterNativeEdit } from '@ui/actions/workspaceActions';
 import { isAlignApplied, isAlignTransform, useAlignResultStore } from '@ui/stores/alignResultStore';
 import { NumberScrubber, SegmentedControl, ToggleSwitch } from '@ui/components/ui';
@@ -143,7 +144,11 @@ export const TransformModal: React.FC = () => {
       }
       store.log(
         'ok',
-        `Applied ${applyInverse ? 'inverse ' : ''}4×4 transform (${tab}, ${applyToGlobal ? 'global bake' : 'scene node'}) to ${targetEntities.map((e) => e.name).join(', ')}${isAlignResult ? ' (the last alignment result)' : ''}.`
+        `Applied ${applyInverse ? 'inverse ' : ''}4×4 transform (${tab}, ${applyToGlobal ? 'global bake' : 'scene node'}) to ${targetEntities.map((e) => e.name).join(', ')}${isAlignResult ? ' (the last alignment result)' : ''}.`,
+        {
+          title: `Moved ${targetEntities.length === 1 ? targetEntities[0].name : `${targetEntities.length} items`}`,
+          ...(applyToGlobal ? { message: 'The coordinates themselves were changed.' } : {}),
+        }
       );
       setOpen(false);
     } catch (err) {
@@ -165,8 +170,8 @@ export const TransformModal: React.FC = () => {
       >
         <div className="settings-head">
           <div>
-            <div className="settings-title">Transform // 4×4 Matrix</div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            <div className="settings-title">Transform</div>
+            <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>
               Targets:{' '}
               {targetEntities.length > 0
                 ? targetEntities.map((e) => e.name).join(', ')
@@ -205,7 +210,7 @@ export const TransformModal: React.FC = () => {
                 value={matrixText}
                 onChange={(e) => setMatrixText(e.target.value)}
                 rows={5}
-                style={{ fontSize: 12, padding: 9 }}
+                style={{ fontSize: 'var(--text-base)', padding: 9 }}
               />
               <div style={{ display: 'flex', gap: 6 }}>
                 <button
@@ -237,7 +242,7 @@ export const TransformModal: React.FC = () => {
                 <button
                   type="button"
                   className="mini-btn"
-                  onClick={() => void navigator.clipboard?.writeText(matrixText)}
+                  onClick={() => void copyWithFeedback(matrixText, 'the 4×4 matrix')}
                 >
                   <Copy size={12} />
                   <span>Copy</span>
@@ -306,7 +311,7 @@ export const TransformModal: React.FC = () => {
           </div>
 
           {errMsg && (
-            <div style={{ color: 'var(--danger)', fontSize: 11.5 }}>{errMsg}</div>
+            <div style={{ color: 'var(--danger)', fontSize: 'var(--text-sm)' }}>{errMsg}</div>
           )}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

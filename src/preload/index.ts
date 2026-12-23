@@ -87,6 +87,8 @@ const shell: ShellApi = {
       ipcRenderer.removeListener(IPC_CHANNELS.LAUNCH_FILES, listener);
     };
   },
+  setTaskProgress: (progress, attention) => ipcRenderer.invoke(IPC_CHANNELS.SET_TASK_PROGRESS, progress, attention),
+  showInFolder: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.SHOW_IN_FOLDER, filePath),
 
   isSmokeTest: () => ipcRenderer.invoke(IPC_CHANNELS.IS_SMOKE_TEST),
   reportSmokeResult: (report: SmokeTestReport) => ipcRenderer.invoke(IPC_CHANNELS.REPORT_SMOKE_RESULT, report),

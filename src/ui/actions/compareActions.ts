@@ -47,7 +47,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `C2C (${req.params.localModel ?? 'none'}) done in ${res.elapsedMs.toFixed(1)} ms: mean=${res.mean.toFixed(5)} m, std=${res.stdDev.toFixed(5)} m, max=${res.maxVal.toFixed(5)} m`
+        `C2C (${req.params.localModel ?? 'none'}) done in ${res.elapsedMs.toFixed(1)} ms: mean=${res.mean.toFixed(5)} m, std=${res.stdDev.toFixed(5)} m, max=${res.maxVal.toFixed(5)} m`,
+        { title: `Distances ready on ${cmpEnt.name}`, message: `Average ${res.mean.toFixed(4)} m, largest ${res.maxVal.toFixed(4)} m` }
       );
       return res;
     }
@@ -61,7 +62,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `C2M (${req.params.signedDistance ? 'Signed' : 'Unsigned'}) done in ${res.elapsedMs.toFixed(1)} ms: min=${res.minVal.toFixed(5)}, max=${res.maxVal.toFixed(5)}, RMS=${res.rms.toFixed(5)} m`
+        `C2M (${req.params.signedDistance ? 'Signed' : 'Unsigned'}) done in ${res.elapsedMs.toFixed(1)} ms: min=${res.minVal.toFixed(5)}, max=${res.maxVal.toFixed(5)}, RMS=${res.rms.toFixed(5)} m`,
+        { title: `Distances ready on ${cmpEnt.name}`, message: `From ${res.minVal.toFixed(4)} m to ${res.maxVal.toFixed(4)} m` }
       );
       return res;
     }
@@ -74,7 +76,8 @@ export async function runCompareAction(req: CompareRequest): Promise<DistanceSta
     jobs.finishJob(jid, res.elapsedMs);
     scene.log(
       'ok',
-      `M3C2 done in ${res.elapsedMs.toFixed(1)} ms (${res.validCount.toLocaleString()} valid): mean=${res.mean.toFixed(5)} m, std=${res.stdDev.toFixed(5)} m (added ${res.scalarFieldsAdded.join(', ')})`
+      `M3C2 done in ${res.elapsedMs.toFixed(1)} ms (${res.validCount.toLocaleString()} valid): mean=${res.mean.toFixed(5)} m, std=${res.stdDev.toFixed(5)} m (added ${res.scalarFieldsAdded.join(', ')})`,
+      { title: `Distances ready on ${c1.name}`, message: `Average ${res.mean.toFixed(4)} m over ${res.validCount.toLocaleString()} points` }
     );
     return res;
   } catch (err) {

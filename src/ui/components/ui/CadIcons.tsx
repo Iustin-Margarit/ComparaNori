@@ -84,6 +84,30 @@ export const TransformGizmoIcon: React.FC<IconProps> = ({ size = 15, ...rest }) 
   </svg>
 );
 
+export type ViewFace = 'iso' | 'top' | 'front' | 'right' | 'left' | 'back';
+
+/** The face each standard view looks at, on an isometric cube; left and back are the far faces. */
+const VIEW_FACES: Record<ViewFace, string | null> = {
+  iso: null,
+  top: 'M8 1.9L13.4 5 8 8 2.6 5z',
+  front: 'M2.6 5L8 8v6.1L2.6 11z',
+  right: 'M13.4 5L8 8v6.1l5.4-3.1z',
+  left: 'M2.6 5L8 1.9V8l-5.4 3z',
+  back: 'M13.4 5L8 1.9V8l5.4 3z',
+};
+
+/** Standard-view cube with the viewed face filled */
+export const ViewFaceIcon: React.FC<IconProps & { face: ViewFace }> = ({ size = 15, face, ...rest }) => {
+  const far = face === 'left' || face === 'back';
+  return (
+    <svg {...baseProps(size)} strokeWidth={1.2} {...rest}>
+      {VIEW_FACES[face] && <path d={VIEW_FACES[face]!} fill="currentColor" fillOpacity={0.55} stroke="none" />}
+      <path d="M8 1.9L13.4 5v6L8 14.1 2.6 11V5L8 1.9z" />
+      <path d={far ? 'M8 1.9V8M2.6 11L8 8l5.4 3' : 'M2.6 5L8 8l5.4-3M8 8v6.1'} />
+    </svg>
+  );
+};
+
 /** ComparaNori geometric emblem */
 export const ComparaNoriMark: React.FC<IconProps> = ({ size = 18, ...rest }) => (
   <svg

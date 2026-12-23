@@ -1203,6 +1203,8 @@ export const IPC_CHANNELS = {
   CONFIRM_CLOSE_NOW: 'cnori:confirm-close-now',
   CONSUME_LAUNCH_FILES: 'cnori:consume-launch-files',
   LAUNCH_FILES: 'cnori:launch-files',
+  SET_TASK_PROGRESS: 'cnori:set-task-progress',
+  SHOW_IN_FOLDER: 'cnori:show-in-folder',
 } as const;
 
 export interface ProjectAssetSpec {
@@ -1511,6 +1513,13 @@ export interface CnoriBridgeApi {
    * resolved late): fetch them with `consumeLaunchFiles`.
    */
   onLaunchFiles(cb: () => void): () => void;
+  /**
+   * 11.8: progress on the taskbar button: 0..1, 'busy' while the amount is unknown, null for none.
+   * `attention` flashes the button when the window is in the background (a long job ended).
+   */
+  setTaskProgress(progress: number | 'busy' | null, attention?: boolean): Promise<void>;
+  /** 11.8: shows a file this session wrote in Explorer. False if main did not write it or it is gone. */
+  showInFolder(filePath: string): Promise<boolean>;
 
   // ---- H-02 / H-03: job binding (served by the renderer engine client) ----
   /**

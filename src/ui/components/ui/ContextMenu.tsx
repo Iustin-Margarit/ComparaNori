@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { MenuTone } from './MenuBar';
 
 export type ContextMenuEntry =
   | {
@@ -7,6 +8,10 @@ export type ContextMenuEntry =
       id: string;
       label: string;
       icon?: React.ReactNode;
+      /** Icon colour family, as in the toolbar. */
+      tone?: MenuTone;
+      /** Quiet second text (formats, counts). */
+      hint?: string;
       shortcut?: string;
       danger?: boolean;
       disabled?: boolean;
@@ -134,13 +139,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
     <div
       ref={menuRef}
       role="menu"
-      className="ui-context-menu"
+      className="ui-context-menu ui-menu fui-reticle"
       style={{ left: pos.left, top: pos.top }}
       onContextMenu={(e) => e.preventDefault()}
     >
       {items.map((entry) => {
         if (entry.kind === 'separator') {
-          return <div key={entry.id} role="separator" className="ui-context-sep" />;
+          return <div key={entry.id} role="separator" className="ui-menu-sep" />;
         }
         return (
           <button
@@ -149,16 +154,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
             role="menuitem"
             tabIndex={-1}
             disabled={entry.disabled}
-            className={`ui-context-item${entry.danger ? ' danger' : ''}`}
+            className={`ui-menu-item${entry.danger ? ' danger' : ''}${entry.tone ? ` tone-${entry.tone}` : ''}`}
             onClick={() => {
               if (entry.disabled) return;
               onClose();
               entry.onSelect();
             }}
           >
-            <span className="ui-context-icon">{entry.icon}</span>
-            <span className="ui-context-label">{entry.label}</span>
-            {entry.shortcut && <span className="ui-context-kbd">{entry.shortcut}</span>}
+            <span className="ui-menu-icon">{entry.icon}</span>
+            <span className="ui-menu-label">{entry.label}</span>
+            {entry.hint && <span className="ui-menu-hint">{entry.hint}</span>}
+            {entry.shortcut && <kbd className="ui-menu-kbd">{entry.shortcut}</kbd>}
           </button>
         );
       })}

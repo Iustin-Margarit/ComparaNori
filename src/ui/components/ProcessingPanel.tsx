@@ -23,7 +23,7 @@ import {
 } from '@ui/actions/workspaceActions';
 import { useActiveCloudTarget } from '@ui/stores/activeTarget';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
-import { CollapsibleSection, SegmentedControl, WorkbenchHeader } from '@ui/components/ui';
+import { CollapsibleSection, SegmentedControl, WorkbenchHeader, rangeFill } from '@ui/components/ui';
 
 const FEATURE_ITEMS: Array<{ label: string; flag: number }> = [
   { label: 'Neighbors', flag: GEOM_FEATURE_FLAGS.NEIGHBOR_COUNT },
@@ -313,6 +313,7 @@ export const ProcessingPanel: React.FC = () => {
               <label>Max Octree Depth ({subOctreeLevel})</label>
               <input
                 type="range"
+                style={rangeFill(subOctreeLevel, 0, 8)}
                 min={0}
                 max={8}
                 step={1}
@@ -615,7 +616,7 @@ export const ProcessingPanel: React.FC = () => {
             <CollapsibleSection title="Advanced Feature Selection (17)" defaultOpen={false}>
               <div className="feature-check-grid">
                 {FEATURE_ITEMS.map((item) => (
-                  <label key={item.label} className="checkbox-label" style={{ fontSize: 10.5 }}>
+                  <label key={item.label} className="checkbox-label" style={{ fontSize: 'var(--text-xs)' }}>
                     <input
                       type="checkbox"
                       checked={(gfMask & item.flag) !== 0}
@@ -778,7 +779,7 @@ export const ProcessingPanel: React.FC = () => {
             <Calculator size={13} />
             <span>{opBusy ? 'Evaluating…' : 'Evaluate Expression'}</span>
           </button>
-          <div className="empty-hint" style={{ padding: '6px 0 0', fontSize: 10.5 }}>
+          <div className="empty-hint" style={{ padding: '6px 0 0', fontSize: 'var(--text-xs)' }}>
             Variables: <code>X, Y, Z, GX, GY, GZ, R, G, B, Nx, Ny, Nz, Intensity, Classification, Return_Number, Number_Of_Returns, GPS_Time</code> (seconds since the earliest point)<code>, Scan_Angle, Point_Source_ID, User_Data</code> or any named SF. Functions: <code>sqrt, abs, sin, cos, log, exp, min, max, clamp, normalize, gaussian_smooth, gradient</code>.
           </div>
         </section>

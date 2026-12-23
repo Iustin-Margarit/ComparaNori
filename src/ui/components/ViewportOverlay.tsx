@@ -42,6 +42,7 @@ import {
 } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
 import { niceScaleBar } from '@engine/camera/scaleBar';
+import { formatHeading, formatTilt, viewAngles } from '@engine/camera/viewAngles';
 
 type DragInteraction =
   | { kind: 'none' }
@@ -412,7 +413,8 @@ export const ViewportOverlay: React.FC = () => {
                 .getState()
                 .log(
                   'ok',
-                  `Picked ${hit.entityName}: Global (${hit.globalXyz[0].toFixed(4)}, ${hit.globalXyz[1].toFixed(4)}, ${hit.globalXyz[2].toFixed(4)}) | Scalar=${hit.scalar.toFixed(4)}`
+                  `Picked ${hit.entityName}: Global (${hit.globalXyz[0].toFixed(4)}, ${hit.globalXyz[1].toFixed(4)}, ${hit.globalXyz[2].toFixed(4)}) | Scalar=${hit.scalar.toFixed(4)}`,
+                  { quiet: true } // the pick panel shows it
                 );
             } else {
               ts.pushMeasurePoint({
@@ -1207,6 +1209,30 @@ export const ViewportOverlay: React.FC = () => {
             }
             ctx.fillStyle = ink;
             ctx.fillRect(cx - 1.5, cy - 1.5, 3, 3);
+
+            // Heading and tilt of the camera, above the axes they describe.
+            if (hasEntities) {
+              const { heading, tilt } = viewAngles(cam.yaw, cam.pitch);
+              ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+              ctx.lineWidth = 2.5;
+              ctx.strokeStyle = bgHalo;
+              ctx.fillStyle = ink;
+              const rows = [
+                ['HDG', formatHeading(heading)],
+                ['TILT', formatTilt(tilt)],
+              ];
+              rows.forEach(([name, value], i) => {
+                const y = h - 98 + i * 15;
+                ctx.textAlign = 'left';
+                ctx.globalAlpha = 0.72;
+                ctx.strokeText(name, w - 84, y);
+                ctx.fillText(name, w - 84, y);
+                ctx.textAlign = 'right';
+                ctx.globalAlpha = 1;
+                ctx.strokeText(value, w - 14, y);
+                ctx.fillText(value, w - 14, y);
+              });
+            }
             ctx.restore();
           }
 

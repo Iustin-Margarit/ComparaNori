@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { Copy, Trash2, X } from 'lucide-react';
 import { useSceneStore, type LogEntry } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
+import { copyWithFeedback } from '@ui/feedback';
+import { formatDuration } from '@ui/format';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { SegmentedControl } from '@ui/components/ui';
 
@@ -43,7 +45,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({ showCloseButton = fa
       .reverse()
       .map((l) => `[${l.timestamp}] [${l.level.toUpperCase()}] ${l.message}`)
       .join('\n');
-    void navigator.clipboard?.writeText(text);
+    void copyWithFeedback(text, `${filteredLogs.length} log line${filteredLogs.length === 1 ? '' : 's'}`);
   };
 
   return (
@@ -148,7 +150,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({ showCloseButton = fa
       ) : (
         <div className="jobs-list">
           {jobs.length === 0 ? (
-            <div className="empty-hint">No background C++20 / I/O jobs recorded yet.</div>
+            <div className="empty-hint">Nothing has run yet. Loads, saves and tools you run are listed here.</div>
           ) : (
             jobs.map((job) => (
               <div key={job.id} className={`job-row job-${job.status}`}>
@@ -160,7 +162,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({ showCloseButton = fa
                         ? '…'
                         : `${Math.round(job.progress * 100)}%`
                       : job.elapsedMs !== undefined
-                        ? `${job.elapsedMs.toFixed(1)} ms`
+                        ? formatDuration(job.elapsedMs)
                         : job.status}
                   </span>
                 </div>

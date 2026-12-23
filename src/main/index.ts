@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, session, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
 import { APP_NAME, CACHE_EXT, PROJECT_EXT, cloudExportFiltersFor } from '@shared/appIdentity';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -27,6 +27,7 @@ import {
   requireHexColor,
   requireString,
   sanitizeDefaultFileName,
+  taskProgressValue,
   type AppRoot,
 } from '@shared/security';
 import { EngineHost } from './engineHost';
@@ -132,6 +133,15 @@ const recentFiles = new RecentFilesStore(path.join(app.getPath('userData'), 'rec
 
 /** Paths authorized by user action (dialog, drop, recent, OS launch) for `.cnoriproj` extraction. */
 const grantedProjectReadPaths = new Set<string>();
+/**
+ * 11.8: files the user chose to write this session. "Show in Folder" reveals only these, so the page
+ * cannot use it to probe or open other places.
+ */
+const writtenPaths = new Set<string>();
+function recordWritten(filePath: string): string {
+  writtenPaths.add(path.resolve(filePath));
+  return filePath;
+}
 interface ProjectSaveSession {
   projectPath: string;
   stageDir: string;
@@ -253,7 +263,7 @@ function registerIpcHandlers(): void {
     });
     if (res.canceled || !res.filePath) return null;
     await engine.grant([res.filePath], 'write');
-    return res.filePath;
+    return recordWritten(res.filePath);
   });
 
   // Phase 3: Histogram, Scalar Filter/Split, Clone, Merge, Transform
@@ -271,7 +281,7 @@ function registerIpcHandlers(): void {
       });
       if (res.canceled || !res.filePath) return null;
       await fs.writeFile(res.filePath, content, 'utf8');
-      return res.filePath;
+      return recordWritten(res.filePath);
     }
   );
 
@@ -287,7 +297,7 @@ function registerIpcHandlers(): void {
       });
       if (res.canceled || !res.filePath) return null;
       await fs.writeFile(res.filePath, Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength));
-      return res.filePath;
+      return recordWritten(res.filePath);
     }
   );
 
@@ -306,7 +316,7 @@ function registerIpcHandlers(): void {
     });
     if (res.canceled || !res.filePath) return null;
     await engine.grant([res.filePath], 'write');
-    return res.filePath;
+    return recordWritten(res.filePath);
   });
 
   // Phase 7: Reconstruction, GIS / LiDAR & Advanced Analytics
@@ -334,7 +344,7 @@ function registerIpcHandlers(): void {
       });
       if (res.canceled || !res.filePath) return null;
       await engine.grant([res.filePath], 'write');
-      return res.filePath;
+      return recordWritten(res.filePath);
     }
   );
 
@@ -370,6 +380,25 @@ function registerIpcHandlers(): void {
     } catch {
       // Non-overlay window or platform without titleBarOverlay support.
     }
+  });
+
+  // 11.8: long jobs show on the taskbar button, and flash it once when they end in the background.
+  handle(IPC_CHANNELS.SET_TASK_PROGRESS, (_event, progressArg, attentionArg) => {
+    const value = taskProgressValue(progressArg);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.setProgressBar(value);
+    if (attentionArg === true && !mainWindow.isFocused()) {
+      const win = mainWindow;
+      win.flashFrame(true);
+      win.once('focus', () => win.flashFrame(false));
+    }
+  });
+
+  handle(IPC_CHANNELS.SHOW_IN_FOLDER, (_event, filePathArg) => {
+    const abs = path.resolve(requireString(filePathArg, 'filePath', 32_767));
+    if (!writtenPaths.has(abs) || !existsSync(abs)) return false;
+    shell.showItemInFolder(abs);
+    return true;
   });
 
   // Phase 10.3: H-23-safe Recent Files IPC (main owns the allowlist).
@@ -455,7 +484,7 @@ function registerIpcHandlers(): void {
       const result = await writeProjectArchive(session.projectPath, archiveEntries);
       recordProjectReadGrants([session.projectPath]);
       if (!isSmokeTest) void recentFiles.record([session.projectPath]);
-      return { projectPath: session.projectPath, fileBytes: result.fileBytes };
+      return { projectPath: recordWritten(session.projectPath), fileBytes: result.fileBytes };
     } finally {
       await fs.rm(session.stageDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -575,6 +604,7 @@ function registerIpcHandlers(): void {
       targets.map((t) => t.filePath),
       'write'
     );
+    for (const t of targets) recordWritten(t.filePath);
     return { directory, targets };
   });
 

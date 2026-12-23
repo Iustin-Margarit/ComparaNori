@@ -20,6 +20,7 @@ import {
   Pencil,
   Plus,
   Save,
+  ScanEye,
   Search,
   Trash2,
   CornerLeftUp,
@@ -34,6 +35,7 @@ import {
   useSceneStore,
   type SceneEntity,
 } from '@ui/stores/sceneStore';
+import { deleteWithFeedback } from '@ui/feedback';
 import { selectWorkbench } from '@ui/dockApi';
 import {
   cloneSelectedCloudAction,
@@ -105,7 +107,6 @@ export const SceneTreePanel: React.FC = () => {
   const createGroup = useSceneStore((s) => s.createGroup);
   const ungroupEntity = useSceneStore((s) => s.ungroupEntity);
   const moveEntities = useSceneStore((s) => s.moveEntities);
-  const removeEntities = useSceneStore((s) => s.removeEntities);
   const setTransformModalOpen = useSceneStore((s) => s.setTransformModalOpen);
 
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
@@ -335,8 +336,9 @@ export const SceneTreePanel: React.FC = () => {
       {
         kind: 'item',
         id: 'focus',
-        label: 'Focus Camera',
-        icon: <Focus size={13} />,
+        tone: 'measure',
+        label: 'Zoom to',
+        icon: <Focus size={15} />,
         shortcut: 'F',
         onSelect: () => {
           if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
@@ -346,8 +348,9 @@ export const SceneTreePanel: React.FC = () => {
       {
         kind: 'item',
         id: 'visibility',
+        tone: 'measure',
         label: ent.visible ? 'Hide' : 'Show',
-        icon: ent.visible ? <EyeOff size={13} /> : <Eye size={13} />,
+        icon: ent.visible ? <EyeOff size={15} /> : <Eye size={15} />,
         shortcut: 'H',
         onSelect: () => {
           if (targetSelection.length > 1) {
@@ -360,8 +363,10 @@ export const SceneTreePanel: React.FC = () => {
       {
         kind: 'item',
         id: 'isolate',
-        label: targetSelection.length > 1 ? `Isolate (${targetSelection.length})` : 'Isolate (Hide Others)',
-        icon: <Eye size={13} />,
+        tone: 'measure',
+        label: targetSelection.length > 1 ? `Isolate ${targetSelection.length} items` : 'Isolate',
+        hint: 'hide others',
+        icon: <ScanEye size={15} />,
         onSelect: () => isolateEntities(targetSelection),
       },
     ];
@@ -370,8 +375,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'show-all',
-        label: 'Show All Entities',
-        icon: <Eye size={13} />,
+        tone: 'measure',
+        label: 'Show all',
+        icon: <Eye size={15} />,
         onSelect: () => setVisibilityBatch(Object.keys(entities), true, 'Show All Entities'),
       });
     }
@@ -380,8 +386,9 @@ export const SceneTreePanel: React.FC = () => {
       {
         kind: 'item',
         id: 'rename',
+        tone: 'edit',
         label: 'Rename',
-        icon: <Pencil size={13} />,
+        icon: <Pencil size={15} />,
         shortcut: 'F2',
         onSelect: () => {
           setEditingId(ent.id);
@@ -392,8 +399,9 @@ export const SceneTreePanel: React.FC = () => {
       {
         kind: 'item',
         id: 'group-selection',
-        label: targetSelection.length > 1 ? `Group ${targetSelection.length} Items` : 'Put in New Folder',
-        icon: <FolderPlus size={13} />,
+        tone: 'edit',
+        label: targetSelection.length > 1 ? `Group ${targetSelection.length} items` : 'Put in new folder',
+        icon: <FolderPlus size={15} />,
         onSelect: () => {
           const gid = createGroup('New Folder', targetSelection);
           setEditingId(gid);
@@ -406,8 +414,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'ungroup',
-        label: 'Ungroup Folder',
-        icon: <FolderMinus size={13} />,
+        tone: 'edit',
+        label: 'Ungroup',
+        icon: <FolderMinus size={15} />,
         onSelect: () => ungroupEntity(ent.id),
       });
     }
@@ -416,8 +425,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'move-to-root',
-        label: targetSelection.length > 1 ? `Move ${targetSelection.length} to Root` : 'Move to Root',
-        icon: <CornerLeftUp size={13} />,
+        tone: 'edit',
+        label: targetSelection.length > 1 ? `Move ${targetSelection.length} to root` : 'Move to root',
+        icon: <CornerLeftUp size={15} />,
         onSelect: () => moveEntities(targetSelection, null, null),
       });
     }
@@ -428,8 +438,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'duplicate',
-        label: 'Duplicate Cloud',
-        icon: <Copy size={13} />,
+        tone: 'file',
+        label: 'Duplicate',
+        icon: <Copy size={15} />,
         disabled: ent.cloudId === null,
         onSelect: () => {
           if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
@@ -442,8 +453,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'transform',
+        tone: 'edit',
         label: 'Transform…',
-        icon: <Move size={13} />,
+        icon: <Move size={15} />,
         shortcut: 'Ctrl+T',
         onSelect: () => {
           if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
@@ -456,8 +468,9 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'merge',
-        label: `Merge ${selectedClouds.length} Clouds`,
-        icon: <Combine size={13} />,
+        tone: 'file',
+        label: `Merge ${selectedClouds.length} clouds`,
+        icon: <Combine size={15} />,
         onSelect: () => void mergeSelectedCloudsAction(),
       });
     }
@@ -468,9 +481,11 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'save-as',
-        label: 'Save As (LAS, E57, PLY, XYZ, PCD)…',
+        tone: 'file',
+        label: 'Save as…',
+        hint: 'LAS, E57, PLY',
         shortcut: 'Ctrl+S',
-        icon: <Save size={13} />,
+        icon: <Save size={15} />,
         onSelect: () => {
           if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
           void saveSelectedAction(ent.id);
@@ -479,8 +494,10 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'save-cnori',
-        label: `Save Fast-Reopen Cache (.${CACHE_EXT})…`,
-        icon: <Save size={13} />,
+        tone: 'file',
+        label: 'Save cache…',
+        hint: `.${CACHE_EXT}`,
+        icon: <Save size={15} />,
         onSelect: () => {
           if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
           void saveSelectedCnoriAction(ent.id);
@@ -490,9 +507,11 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'export-mesh',
-        label: 'Export Mesh (OBJ, STL, PLY, GLB)…',
+        tone: 'file',
+        label: 'Export mesh…',
+        hint: 'OBJ, STL, GLB',
         shortcut: 'Ctrl+S',
-        icon: <Save size={13} />,
+        icon: <Save size={15} />,
         onSelect: () => void exportSelectedMeshAction(ent.id),
       });
     } else if (ent.kind === 'group') {
@@ -500,25 +519,27 @@ export const SceneTreePanel: React.FC = () => {
       items.push({
         kind: 'item',
         id: 'export-folder',
+        tone: 'file',
         label:
           folderSaveable.length > 1
-            ? `Export ${folderSaveable.length} Items (Standard Formats)…`
-            : 'Save Folder Item (Standard Format)…',
+            ? `Export ${folderSaveable.length} items…`
+            : 'Save folder item…',
         shortcut: 'Ctrl+S',
-        icon: <Save size={13} />,
+        icon: <Save size={15} />,
         disabled: folderSaveable.length === 0,
         onSelect: () => void saveSelectedAction(ent.id),
       });
     }
 
+    items.push({ kind: 'separator', id: 'sep3' });
     items.push({
       kind: 'item',
       id: 'delete',
-      label: targetSelection.length > 1 ? `Delete (${targetSelection.length})` : 'Delete',
-      icon: <Trash2 size={13} />,
+      label: targetSelection.length > 1 ? `Delete ${targetSelection.length} items` : 'Delete',
+      icon: <Trash2 size={15} />,
       shortcut: 'Del',
       danger: true,
-      onSelect: () => removeEntities(targetSelection),
+      onSelect: () => deleteWithFeedback(targetSelection),
     });
 
     return items;
@@ -758,7 +779,7 @@ export const SceneTreePanel: React.FC = () => {
           <EmptyState
             icon={<PointCloudIcon size={18} />}
             title="Scene is empty"
-            description="Open a file or drop one onto the 3D viewport."
+            description="Open a file or drop one anywhere in the window."
             actionLabel="Open File…"
             onAction={() => void openFilesAction()}
           />
@@ -814,7 +835,7 @@ export const SceneTreePanel: React.FC = () => {
               type="button"
               className="mini-btn danger"
               title="Delete selected entities (Del)"
-              onClick={() => removeEntities(selectedIds)}
+              onClick={() => deleteWithFeedback(selectedIds)}
             >
               <Trash2 size={11} />
             </button>

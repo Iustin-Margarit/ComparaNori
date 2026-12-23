@@ -40,6 +40,8 @@ export const SHELL_METHODS = [
   'confirmCloseNow',
   'consumeLaunchFiles',
   'onLaunchFiles',
+  'setTaskProgress',
+  'showInFolder',
   'isSmokeTest',
   'reportSmokeResult',
 ] as const;

@@ -11,7 +11,7 @@ import {
   openProcessOperator,
   selectWorkbench,
 } from '@ui/dockApi';
-import { useHistoryStore } from '@ui/stores/historyStore';
+import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useToolStore } from '@ui/stores/toolStore';
 import {
   THEME_LIST,
@@ -426,14 +426,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         category: 'Edit',
         label: 'Undo Last Action',
         shortcut: 'Ctrl+Z',
-        run: () => useHistoryStore.getState().undo(),
+        run: undoWithFeedback,
       },
       {
         id: 'redo',
         category: 'Edit',
         label: 'Redo Action',
         shortcut: 'Ctrl+Y',
-        run: () => useHistoryStore.getState().redo(),
+        run: redoWithFeedback,
       },
       {
         id: 'clone',
@@ -518,7 +518,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         shortcut: 'Del',
         run: () => {
           const s = useSceneStore.getState();
-          s.removeEntities(s.selectedIds);
+          deleteWithFeedback(s.selectedIds);
         },
       },
       {

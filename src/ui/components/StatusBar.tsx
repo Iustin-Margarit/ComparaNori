@@ -124,7 +124,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
         {latestLog && (
           <span
             className={`truncate mono log-${latestLog.level}`}
-            style={{ fontSize: 10.5, opacity: 0.85, cursor: 'pointer' }}
+            style={{ fontSize: 'var(--text-xs)', opacity: 0.85, cursor: 'pointer' }}
             title={latestLog.message}
             onClick={() => setConsoleOpen(true, 'console')}
           >
@@ -136,7 +136,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
       <div className="statusbar-center">
         {activeJob ? (
           <div className="statusbar-job-pill" title={`${activeJob.label}: ${activeJob.stage}`}>
-            <span className="truncate" style={{ fontSize: 11, fontWeight: 500 }}>
+            <span className="truncate" style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>
               {activeJob.label}
               {activeJob.stage ? ` · ${activeJob.stage}` : ''}
             </span>
@@ -150,7 +150,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
                 }}
               />
             </div>
-            <span className="mono" style={{ fontSize: 10.5 }}>
+            <span className="mono" style={{ fontSize: 'var(--text-xs)' }}>
               {activeJob.indeterminate ? '…' : `${Math.round(activeJob.progress * 100)}%`}
             </span>
             {activeJob.status === 'running' && (
@@ -165,7 +165,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
                 }
                 onClick={() => cancelJob(activeJob.id)}
               >
-                ABORT
+                Cancel
               </button>
             )}
             {activeJobs.length > 1 && (
@@ -182,7 +182,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
           <div className="truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>{firstSelected.name}</span>
             {firstSelected.kind === 'pointcloud' && (
-              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
+              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>
                 {fmtCompactCount(
                   firstSelected.cloudSummary?.pointCount ?? firstSelected.octreeMeta?.totalPoints ?? 0
                 )}{' '}
@@ -190,23 +190,23 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
               </span>
             )}
             {firstSelected.kind === 'mesh' && firstSelected.meshSummary && (
-              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
+              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>
                 {fmtCompactCount(firstSelected.meshSummary.triangleCount)} tris
               </span>
             )}
             {firstSelected.kind === 'polylines' && firstSelected.vectorData && (
-              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
+              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>
                 {fmtCompactCount(firstSelected.vectorData.polylineCount)} lines
               </span>
             )}
             {hasGlobalShift && <span className="statusbar-badge">Global Shift</span>}
           </div>
         ) : selectedIds.length > 1 ? (
-          <span className="mono" style={{ fontSize: 10.5 }}>
+          <span className="mono" style={{ fontSize: 'var(--text-xs)' }}>
             {selectedIds.length} entities selected
           </span>
         ) : (
-          <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>No selection</span>
+          <span style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>No selection</span>
         )}
       </div>
 
@@ -245,9 +245,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
         </button>
 
         {hwOpen && (
-          <div className="statusbar-hw-popover">
+          <div className="statusbar-hw-popover fui-reticle">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: 12, color: 'var(--text-primary)' }}>System &amp; GPU</strong>
+              <strong style={{ fontSize: 'var(--text-base)', color: 'var(--text-primary)' }}>System &amp; GPU</strong>
               <button
                 type="button"
                 className="ui-toast-close"
@@ -289,7 +289,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>Renderer Backend</span>
+              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Renderer Backend</span>
               <SegmentedControl
                 fullWidth
                 accentActive

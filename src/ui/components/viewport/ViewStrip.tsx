@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import {
   Box,
+  CircleDot,
   Crosshair,
   Eye,
   Focus,
   SlidersHorizontal,
+  SquareDashed,
 } from 'lucide-react';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
@@ -13,10 +15,11 @@ import {
   setCameraStandardView,
   toggleCameraProjection,
 } from '@ui/actions/workspaceActions';
+import { ViewFaceIcon } from '@ui/components/ui';
 import { DisplayPopover } from './DisplayPopover';
 
 /**
- * Heavy-Duty Docked Right Viewport View Strip (CloudCompare-style, 34 px wide).
+ * Heavy-Duty Docked Right Viewport View Strip (CloudCompare-style, 54 px wide).
  * Physically bolted to the right edge of the 3D canvas — NEVER floats over the 3D scene
  * and NEVER collides with scale bars, measurements, or the left DB Tree/Properties sidebar.
  */
@@ -41,22 +44,28 @@ export const ViewStrip: React.FC = () => {
     <aside className="vp-view-strip" aria-label="3D Viewport Camera & Display Strip">
       {/* Standard orthographic / isometric camera presets */}
       <button type="button" className="vs-btn vs-code" title="Isometric View (1)" onClick={() => setCameraStandardView('iso')}>
-        Iso
+        <ViewFaceIcon face="iso" />
+        <span className="vs-micro">Iso</span>
       </button>
       <button type="button" className="vs-btn vs-code" title="Top View +Z (2)" onClick={() => setCameraStandardView('top')}>
-        Top
+        <ViewFaceIcon face="top" />
+        <span className="vs-micro">Top</span>
       </button>
       <button type="button" className="vs-btn vs-code" title="Front View -Y (3)" onClick={() => setCameraStandardView('front')}>
-        Front
+        <ViewFaceIcon face="front" />
+        <span className="vs-micro">Front</span>
       </button>
       <button type="button" className="vs-btn vs-code" title="Right View +X (4)" onClick={() => setCameraStandardView('right')}>
-        Right
+        <ViewFaceIcon face="right" />
+        <span className="vs-micro">Right</span>
       </button>
       <button type="button" className="vs-btn vs-code" title="Left View -X (5)" onClick={() => setCameraStandardView('left')}>
-        Left
+        <ViewFaceIcon face="left" />
+        <span className="vs-micro">Left</span>
       </button>
       <button type="button" className="vs-btn vs-code" title="Back View +Y (6)" onClick={() => setCameraStandardView('back')}>
-        Back
+        <ViewFaceIcon face="back" />
+        <span className="vs-micro">Back</span>
       </button>
 
       <div className="vs-sep" />
@@ -73,7 +82,8 @@ export const ViewStrip: React.FC = () => {
         title="Toggle Perspective / Orthographic Projection (P)"
         onClick={toggleCameraProjection}
       >
-        {projection === 'perspective' ? 'Persp' : 'Ortho'}
+        <Box size={13} />
+        <span className="vs-micro">{projection === 'perspective' ? 'Persp' : 'Ortho'}</span>
       </button>
 
       <div className="vs-sep" />
@@ -95,7 +105,8 @@ export const ViewStrip: React.FC = () => {
         title={`Point Size: ${renderSettings.pointSize} px — Click to cycle 1..5 px`}
         onClick={cyclePointSize}
       >
-        {renderSettings.pointSize} px
+        <CircleDot size={13} />
+        <span className="vs-micro">{renderSettings.pointSize} px</span>
       </button>
       <button
         type="button"
@@ -105,8 +116,8 @@ export const ViewStrip: React.FC = () => {
         aria-label="Toggle Selection Bounding Box"
         onClick={toggleSelectionBBox}
       >
-        <Box size={12} />
-        <span className="vs-micro">BBox</span>
+        <SquareDashed size={13} />
+        <span className="vs-micro">Box</span>
       </button>
       <button
         type="button"

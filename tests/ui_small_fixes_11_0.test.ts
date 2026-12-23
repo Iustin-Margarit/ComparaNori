@@ -34,7 +34,7 @@ describe('11.0 UI polish: disabled run buttons say why', () => {
 describe('11.0 UI polish: the colour bar stays clear of the Display panel', () => {
   it('moves the scalar bar left while the Display popover is open', () => {
     const css = read('src/ui/styles/viewport-hud.css');
-    expect(css).toMatch(/\.viewport-frame:has\(\.vp-display-popover\) \.vp-scalar-hud \{\s*right: 274px;/);
+    expect(css).toMatch(/\.viewport-frame:has\(\.vp-display-popover\) \.vp-scalar-hud \{\s*right: 282px;/);
   });
 });
 

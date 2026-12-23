@@ -20,6 +20,7 @@ import type {
 import { isEntityEffectivelyVisible, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import { runInUndoGroup } from '@ui/stores/historyStore';
+import { undoStepAction } from '@ui/feedback';
 import { fitCameraToSelectionOrAll } from '@ui/actions/workspaceActions';
 import { jobApi, type EngineApi } from '@ui/actions/jobApi';
 
@@ -101,15 +102,18 @@ async function runAsJob<T extends { elapsedMs: number }>(
   stage: string,
   failLabel: string,
   body: (api: EngineApi, mountApi: EngineApi) => Promise<T>,
-  onDone: (res: T) => string
+  onDone: (res: T) => string,
+  /** 11.8: the notification; every run ends by adding its outputs as one step, so it can be undone. */
+  summary: (res: T) => { title: string; message?: string }
 ): Promise<T | null> {
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(label, stage);
   try {
     // The main call reports into 0–0.8 of the bar, the output octree builds into 0.8–1.
     const res = await body(jobApi(jid, 0, 0.8), jobApi(jid, 0.8, 1));
+    const action = undoStepAction();
     useJobStore.getState().finishJob(jid, res.elapsedMs);
-    useSceneStore.getState().log('ok', onDone(res));
+    useSceneStore.getState().log('ok', onDone(res), { ...summary(res), ...(action ? { action } : {}) });
     return res;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -133,7 +137,8 @@ export async function runCsfAction(entityId: string, params: CsfParams): Promise
       return res;
     },
     (res) =>
-      `CSF (${preset}): ${res.groundCount.toLocaleString()} ground / ${res.offGroundCount.toLocaleString()} off-ground (${res.clothCols}x${res.clothRows} cloth, ${res.iterationsRun} iters) in ${res.elapsedMs.toFixed(1)} ms`
+      `CSF (${preset}): ${res.groundCount.toLocaleString()} ground / ${res.offGroundCount.toLocaleString()} off-ground (${res.clothCols}x${res.clothRows} cloth, ${res.iterationsRun} iters) in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: `Ground separated on ${src.name}`, message: `${res.groundCount.toLocaleString()} ground points, ${res.offGroundCount.toLocaleString()} other points` })
   );
 }
 
@@ -150,7 +155,8 @@ export async function reconstructDelaunayAction(entityId: string, params: Delaun
       return r;
     },
     (r) =>
-      `2.5D Delaunay Mesh: ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (${r.trimmedTriangles} long edges trimmed) in ${r.elapsedMs.toFixed(1)} ms`
+      `2.5D Delaunay Mesh: ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (${r.trimmedTriangles} long edges trimmed) in ${r.elapsedMs.toFixed(1)} ms`,
+    (r) => ({ title: 'Mesh created', message: `${r.mesh.triangleCount.toLocaleString()} triangles` })
   );
   if (res) fitCameraToSelectionOrAll();
   return res;
@@ -170,7 +176,8 @@ export async function reconstructPoissonAction(entityId: string, params: Screene
       return r;
     },
     (r) =>
-      `Screened Poisson (depth ${depth ?? 'auto'}): ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (Area=${r.mesh.surfaceArea.toFixed(2)} m²) in ${r.elapsedMs.toFixed(1)} ms`
+      `Screened Poisson (depth ${depth ?? 'auto'}): ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (Area=${r.mesh.surfaceArea.toFixed(2)} m²) in ${r.elapsedMs.toFixed(1)} ms`,
+    (r) => ({ title: 'Mesh created', message: `${r.mesh.triangleCount.toLocaleString()} triangles` })
   );
   if (res) fitCameraToSelectionOrAll();
   return res;
@@ -198,7 +205,8 @@ export async function detectRansacAction(entityId: string, params: RansacParams)
       });
       return res;
     },
-    (res) => `RANSAC found ${res.primitives.length} primitives (${res.assignedPoints.toLocaleString()} assigned pts) in ${res.elapsedMs.toFixed(1)} ms`
+    (res) => `RANSAC found ${res.primitives.length} primitives (${res.assignedPoints.toLocaleString()} assigned pts) in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: `Found ${res.primitives.length} shape${res.primitives.length === 1 ? '' : 's'}`, message: `${res.assignedPoints.toLocaleString()} points belong to them` })
   );
 }
 
@@ -227,7 +235,8 @@ export async function rasterizeCloudAction(
       return res;
     },
     (res) =>
-      `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} m, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`
+      `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} m, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: 'Raster created', message: `${res.width} × ${res.height} cells, ${res.contourCount} contour lines` })
   );
 }
 
@@ -246,7 +255,8 @@ export async function extractFacetsAction(
       mountOutputs('3D Facets', src, await buildJobClouds(mountApi, [res.labeledCloud]), res.facetsMesh);
       return res;
     },
-    (res) => `Extracted ${res.facets.length} 3D facets in ${res.elapsedMs.toFixed(1)} ms`
+    (res) => `Extracted ${res.facets.length} 3D facets in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: `Found ${res.facets.length} facet${res.facets.length === 1 ? '' : 's'}` })
   );
 }
 
@@ -270,7 +280,8 @@ export async function runVirtualBroomAction(
       return res;
     },
     (res) =>
-      `Virtual Broom (${res.windowsSwept} windows): ${res.cleanCount.toLocaleString()} clean / ${res.removedCount.toLocaleString()} clutter in ${res.elapsedMs.toFixed(1)} ms`
+      `Virtual Broom (${res.windowsSwept} windows): ${res.cleanCount.toLocaleString()} clean / ${res.removedCount.toLocaleString()} clutter in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: `Swept ${src.name}`, message: `${res.removedCount.toLocaleString()} clutter points separated` })
   );
 }
 
@@ -290,6 +301,7 @@ export async function labelConnectedSurfacesAction(
       return res;
     },
     (res) =>
-      `Labeled ${res.surfaces.length} connected surfaces (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`
+      `Labeled ${res.surfaces.length} connected surfaces (${res.assignedPoints.toLocaleString()} pts) in ${res.elapsedMs.toFixed(1)} ms`,
+    (res) => ({ title: `Found ${res.surfaces.length} connected surface${res.surfaces.length === 1 ? '' : 's'}` })
   );
 }

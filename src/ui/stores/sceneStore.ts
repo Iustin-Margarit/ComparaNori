@@ -16,7 +16,10 @@ import type {
 } from '@shared/ipc';
 import type { ProjectionMode } from '@engine/camera/cadCamera';
 import { displayTransform, reconcileSceneOrigin } from '@engine/scene/sceneFrame';
+import { isCancelledError } from '@shared/engineProtocol';
+import { describeCancel } from '@ui/format';
 import { useHistoryStore } from './historyStore';
+import type { LogNote } from './toastStore';
 
 export const IDENTITY_MAT4: readonly number[] = [
   1, 0, 0, 0,
@@ -219,6 +222,8 @@ export interface LogEntry {
   timestamp: string;
   level: 'info' | 'ok' | 'warn' | 'error';
   message: string;
+  /** 11.8: how its notification reads and what it offers; see src/ui/feedback.ts. */
+  note?: LogNote;
 }
 
 interface SceneState {
@@ -269,7 +274,8 @@ interface SceneState {
   setSearchQuery: (q: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setTransformModalOpen: (open: boolean) => void;
-  log: (level: LogEntry['level'], message: string) => void;
+  /** A cancel reported as an error is logged as information (11.8). */
+  log: (level: LogEntry['level'], message: string, note?: LogNote) => void;
   clearLogs: () => void;
 
   // Selection
@@ -776,13 +782,24 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setTransformModalOpen: (transformModalOpen) => set({ transformModalOpen }),
 
-  log: (level, message) =>
-    set((s) => ({
-      logs: [
-        ...s.logs.slice(-249),
-        { id: `log-${nextLogSeq++}`, timestamp: nowTimeStr(), level, message },
-      ],
-    })),
+  log: (level, message, note) =>
+    set((s) => {
+      const cancelled = level === 'error' && isCancelledError(message);
+      const text = cancelled ? describeCancel(message) : message;
+      const entryNote = cancelled ? (note?.quiet ? note : { title: text }) : note;
+      return {
+        logs: [
+          ...s.logs.slice(-249),
+          {
+            id: `log-${nextLogSeq++}`,
+            timestamp: nowTimeStr(),
+            level: cancelled ? 'info' : level,
+            message: text,
+            ...(entryNote ? { note: entryNote } : {}),
+          },
+        ],
+      };
+    }),
 
   clearLogs: () => set({ logs: [] }),
 
@@ -1787,7 +1804,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
     let prevSelected: string[] = [];
 
     useHistoryStore.getState().executeCommand({
-      label: `Delete ${toRemove.size} item${toRemove.size > 1 ? 's' : ''}`,
+      label: ids.length === 1 && state.entities[ids[0]] ? `Delete ${state.entities[ids[0]].name}` : `Delete ${toRemove.size} items`,
       execute: () =>
         set((s) => {
           removedMap = {};

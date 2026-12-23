@@ -14,7 +14,8 @@ import {
   useUiPrefsStore,
   type WorkbenchId,
 } from '@ui/stores/uiPrefsStore';
-import { notifyToast } from '@ui/stores/toastStore';
+import { installFeedback } from '@ui/feedback';
+import { installTaskbarProgress } from '@ui/taskbarProgress';
 import { runGpuBench } from '@ui/gpuBench';
 import { runStressBench } from '@ui/stressBench';
 import { runSecurityProbe } from '@ui/securityProbe';
@@ -57,6 +58,7 @@ import { TitleBar } from '@ui/components/TitleBar';
 import { MainToolbar } from '@ui/components/MainToolbar';
 import { StatusBar } from '@ui/components/StatusBar';
 import { ConsoleDrawer } from '@ui/components/ConsoleDrawer';
+import { FileDropLayer } from '@ui/components/FileDropLayer';
 import { ToastHost } from '@ui/components/ui';
 
 const LAYOUT_STORAGE_KEY = 'cnori.dockview.layout.v9';
@@ -261,26 +263,15 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Surface error logs as non-blocking toasts when the Console drawer is closed (non-smoke).
+  // 11.8: results, warnings and errors become notifications; long jobs show on the taskbar button.
   useEffect(() => {
-    let lastLogId = useSceneStore.getState().logs.at(-1)?.id ?? null;
-    return useSceneStore.subscribe((state) => {
-      const latest = state.logs[state.logs.length - 1];
-      if (!latest || latest.id === lastLogId) return;
-      lastLogId = latest.id;
-      if (isSmokeRef.current) return;
-      if (latest.level === 'error' && !useUiPrefsStore.getState().consoleOpen) {
-        notifyToast({
-          kind: 'error',
-          title: 'Error',
-          message: latest.message,
-          action: {
-            label: 'Open Console',
-            onClick: () => useUiPrefsStore.getState().setConsoleOpen(true, 'console'),
-          },
-        });
-      }
-    });
+    const live = (): boolean => !isSmokeRef.current;
+    const offFeedback = installFeedback(live);
+    const offTaskbar = installTaskbarProgress((p, attention) => void window.cnori.setTaskProgress(p, attention), live);
+    return () => {
+      offFeedback();
+      offTaskbar();
+    };
   }, []);
 
   // Sync unsaved-changes dirty flag to main process, handle close-save requests, and OS "Open With" launch files.
@@ -339,7 +330,16 @@ export const App: React.FC = () => {
         'error',
         ev.type === 'restarted'
           ? `Native engine crashed and was restarted. ${ev.reason}`
-          : `Native engine unavailable: ${ev.reason}`
+          : `Native engine unavailable: ${ev.reason}`,
+        ev.type === 'restarted'
+          ? {
+              title: 'The processing engine crashed and was restarted',
+              message: 'What you see can no longer be edited or saved. Open the files again to continue.',
+            }
+          : {
+              title: 'The processing engine stopped working',
+              message: 'Close ComparaNori and start it again.',
+            }
       );
     });
     return () => {
@@ -868,6 +868,7 @@ export const App: React.FC = () => {
       <HelpModal />
       <TransformModal />
       <ToastHost />
+      <FileDropLayer />
     </div>
   );
 };

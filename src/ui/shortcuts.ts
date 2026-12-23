@@ -1,5 +1,5 @@
 import { useSceneStore } from '@ui/stores/sceneStore';
-import { useHistoryStore } from '@ui/stores/historyStore';
+import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useToolStore } from '@ui/stores/toolStore';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import {
@@ -93,12 +93,12 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
 
   if (ctrl && key === 'z' && !e.shiftKey) {
     e.preventDefault();
-    useHistoryStore.getState().undo();
+    undoWithFeedback();
     return true;
   }
   if ((ctrl && key === 'y') || (ctrl && key === 'z' && e.shiftKey)) {
     e.preventDefault();
-    useHistoryStore.getState().redo();
+    redoWithFeedback();
     return true;
   }
   if (ctrl && key === 'n' && !e.shiftKey && !modalOpen) {
@@ -195,7 +195,7 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
     const s = useSceneStore.getState();
     if (s.selectedIds.length > 0) {
       e.preventDefault();
-      s.removeEntities(s.selectedIds);
+      deleteWithFeedback(s.selectedIds);
       return true;
     }
   }

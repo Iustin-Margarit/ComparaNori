@@ -171,6 +171,14 @@ export function extractLaunchFileArgs(argv: readonly string[], isPackaged: boole
   return out;
 }
 
+/** 11.8: taskbar progress argument → `BrowserWindow.setProgressBar` value (-1 none, 2 indeterminate). */
+export function taskProgressValue(v: unknown): number {
+  if (v === null) return -1;
+  if (v === 'busy') return 2;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new IpcArgumentError('invalid task progress');
+  return Math.min(1, Math.max(0, v));
+}
+
 /** Phase 10.3: strictly validates a 6-digit #RRGGBB hex color for window/titlebar overlay IPC. */
 export function requireHexColor(v: unknown, name: string): string {
   const s = requireString(v, name, 16);
