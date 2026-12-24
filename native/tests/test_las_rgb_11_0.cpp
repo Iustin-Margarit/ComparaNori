@@ -8,6 +8,7 @@
 #include "cnori/io.hpp"
 #include "cnori/point_cloud.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -97,4 +98,77 @@ TEST_CASE("11.0: a cloud that did not come from LAS exports colour * 257 (LAS co
   CHECK(rgb == std::vector<uint16_t>{65535, 257, 0, 32896, 16448, 514});
   std::error_code ec;
   fs::remove(out, ec);
+}
+
+TEST_CASE("BL-049 / BL-051 / BL-105: a loaded LAS says what a saved copy will not have", "[las][rgb][12_1]") {
+  using Meta = cnori::LasMetadata;
+  std::random_device rd;
+  const fs::path dir = fs::temp_directory_path() / ("cnori-las-kept-" + std::to_string(rd()));
+  fs::create_directories(dir);
+  const auto not_kept = [&](const std::vector<char>& bytes) {
+    const std::string p = (dir / "case.las").string();
+    std::ofstream(p, std::ios::binary | std::ios::trunc).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    const auto r = cnori::load_las_laz(p);
+    INFO(r.error);
+    REQUIRE(r.ok);
+    return static_cast<int>(r.clouds.at(0).las_meta.not_kept);
+  };
+  const auto bytes_of = [](const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(f), {});
+  };
+  const auto get32 = [](const std::vector<char>& b, size_t at) { uint32_t v = 0; std::memcpy(&v, b.data() + at, 4); return v; };
+  const auto put = [](std::vector<char>& b, size_t at, auto v) { std::memcpy(b.data() + at, &v, sizeof(v)); };
+
+  for (const char* f : {"rgb_raw8.las", "rgb_shift8.las", "rgb_spec257.las"}) CHECK(not_kept(bytes_of(las_file(f))) == 0);
+
+  // One colour that is not value * 257.
+  const auto spec = bytes_of(las_file("rgb_spec257.las"));
+  auto fine = spec;
+  fine[get32(fine, 96) + ((spec[104] & 0x3f) == 3 ? 28u : 20u)] ^= 1;
+  CHECK(not_kept(fine) == Meta::FineColor);
+
+  // A record of another program counts; the logs PDAL and liblas add do not.
+  const auto with_record = [&](const char* user) {
+    auto b = spec;
+    std::vector<char> vlr(54 + 4, 0);
+    std::memcpy(vlr.data() + 2, user, std::strlen(user));
+    put(vlr, 18, uint16_t{7});
+    put(vlr, 20, uint16_t{4});
+    uint16_t header = 0;
+    std::memcpy(&header, b.data() + 94, 2);
+    put(b, 96, get32(b, 96) + static_cast<uint32_t>(vlr.size()));
+    put(b, 100, get32(b, 100) + 1u);
+    b.insert(b.begin() + header, vlr.begin(), vlr.end());
+    return not_kept(b);
+  };
+  CHECK(with_record("survey co") == Meta::OtherRecords);
+  CHECK(with_record("PDAL") == 0);
+  CHECK(with_record("liblas") == 0);
+
+  // PDRF 8 is PDRF 7 with a near-infrared value at the end of each record.
+  auto src = cnori::load_las_laz(las_file("rgb_spec257.las")).clouds.at(0);
+  src.enable_classification_uninitialized(src.size());
+  std::fill_n(src.classification.data(), src.size(), uint8_t{2});
+  src.classification.data()[0] = 40;  // needs LAS 1.4
+  std::string err;
+  REQUIRE(cnori::save_las_laz(src, (dir / "p7.las").string(), false, &err));
+  const auto p7 = bytes_of((dir / "p7.las").string());
+  REQUIRE((p7[104] & 0x3f) == 7);
+  CHECK(not_kept(p7) == 0);
+  uint16_t rec = 0;
+  std::memcpy(&rec, p7.data() + 105, 2);
+  const size_t first = get32(p7, 96);
+  std::vector<char> p8(p7.begin(), p7.begin() + static_cast<std::ptrdiff_t>(first));
+  for (size_t i = 0; i < src.size(); ++i) {
+    const auto at = p7.begin() + static_cast<std::ptrdiff_t>(first + i * rec);
+    p8.insert(p8.end(), at, at + rec);
+    p8.insert(p8.end(), {1, 2});
+  }
+  p8[104] = 8;
+  put(p8, 105, static_cast<uint16_t>(rec + 2));
+  CHECK(not_kept(p8) == Meta::NirBand);
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
 }

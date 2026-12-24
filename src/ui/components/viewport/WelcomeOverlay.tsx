@@ -1,22 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { Clock, FolderOpen, Upload } from 'lucide-react';
+import { FolderOpen, GraduationCap, Mountain } from 'lucide-react';
 import { APP_NAME } from '@shared/appIdentity';
 import type { RecentFileEntry } from '@shared/ipc';
 import {
-  createDemoMeshAction,
   generateSyntheticAction,
   openFilesAction,
   openRecentFileAction,
 } from '@ui/actions/workspaceActions';
 import { ComparaNoriMark, JobProgress, longRunningJobs, useJobClock } from '@ui/components/ui';
 import { useJobStore } from '@ui/stores/jobStore';
+import { startTutorial } from '@ui/stores/tutorialStore';
 
 /** Pure visibility predicate (never shown in smoke/bench mode or when entities are loaded). */
 export function shouldShowWelcomeOverlay(entityCount: number, isSmokeMode: boolean): boolean {
   return entityCount === 0 && !isSmokeMode;
 }
 
-const SUPPORTED_FORMATS = ['LAS/LAZ', 'E57', 'PLY', 'PTX', 'PCD', 'XYZ/CSV/TXT', 'OBJ/STL/GLB', '.CNORI', 'DXF/SHP'];
+const SUPPORTED_FORMATS = 'LAS/LAZ, E57, PLY, PTX, PCD, XYZ/CSV/TXT, OBJ/STL/GLB, DXF/SHP and .CNORI';
+
+/** The folder a file is in, without the way to it (the row's tooltip has the whole path). */
+export function folderName(filePath: string): string {
+  return filePath.split(/[\\/]/).slice(-2, -1)[0] ?? '';
+}
 
 export const WelcomeOverlay: React.FC = () => {
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
@@ -31,7 +36,7 @@ export const WelcomeOverlay: React.FC = () => {
     void window.cnori
       .getRecentFiles()
       .then((list) => {
-        if (active) setRecentFiles(list.slice(0, 5));
+        if (active) setRecentFiles(list.slice(0, 4));
       })
       .catch(() => {
         if (active) setRecentFiles([]);
@@ -49,100 +54,59 @@ export const WelcomeOverlay: React.FC = () => {
     >
       <div className="vp-welcome-card vp-hud fui-reticle">
         <div className="vp-welcome-head">
-          <ComparaNoriMark size={30} />
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div className="vp-welcome-title">{APP_NAME}</div>
-            <div className="vp-welcome-sub">High-Performance 3D Point Cloud &amp; Mesh Studio</div>
-          </div>
-          <span className="vp-welcome-status-tag" role="status">
-            {loading.length > 0 ? 'Loading…' : 'Ready'}
-          </span>
+          <ComparaNoriMark size={34} />
+          <div className="vp-welcome-title">{APP_NAME}</div>
         </div>
 
         {loading.length > 0 ? (
-          <div className="vp-welcome-loading">
+          <div className="vp-welcome-loading" role="status">
             {loading.map((j) => (
               <JobProgress key={j.id} job={j} now={now} />
             ))}
           </div>
         ) : (
           <>
-
-        <div className="vp-welcome-dropzone">
-          <Upload size={20} style={{ color: 'var(--accent)' }} />
-          <div className="vp-welcome-drop-title">
-            Drop point clouds, meshes, or GIS contours here to open
-          </div>
-          <button
-            type="button"
-            className="ui-btn primary"
-            onClick={() => void openFilesAction()}
-          >
-            <FolderOpen size={13} />
-            <span>Open File…</span>
-            <span className="ui-kbd" style={{ background: 'rgba(0,0,0,0.18)', color: 'inherit', borderColor: 'transparent' }}>
-              Ctrl+O
-            </span>
-          </button>
-          <div className="vp-format-pills">
-            {SUPPORTED_FORMATS.map((fmt) => (
-              <span key={fmt} className="vp-format-pill">
-                {fmt}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        {recentFiles.length > 0 && (
-          <div className="vp-welcome-recent">
-            <div className="vp-welcome-section-label">Recent files</div>
-            {recentFiles.map((rf) => (
-              <button
-                key={rf.path}
-                type="button"
-                className="vp-recent-row"
-                title={rf.path}
-                onClick={() => void openRecentFileAction(rf.path).finally(() => setRefresh((n) => n + 1))}
-              >
-                <Clock size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="truncate" style={{ fontWeight: 600, fontSize: 'var(--text-base)' }}>
-                    {rf.name}
-                  </div>
-                  <div className="vp-recent-path">{rf.path}</div>
-                </div>
-                <span className="vp-format-pill">{rf.ext.toUpperCase()}</span>
+            <div className="vp-welcome-open">
+              <button type="button" className="ui-btn primary vp-welcome-main" onClick={() => void openFilesAction()}>
+                <FolderOpen size={15} />
+                <span>Open File…</span>
               </button>
-            ))}
-          </div>
-        )}
+              <p title={SUPPORTED_FORMATS}>or drop a scan, a mesh or a map drawing here</p>
+            </div>
 
-        <div className="vp-welcome-samples">
-          <span className="vp-welcome-section-label">Samples</span>
-          <div className="vp-welcome-sample-btns">
-            <button
-              type="button"
-              className="ui-btn sm"
-              onClick={() => void generateSyntheticAction(1_000_000)}
-            >
-              1M Terrain
-            </button>
-            <button
-              type="button"
-              className="ui-btn sm"
-              onClick={() => void generateSyntheticAction(10_000_000)}
-            >
-              10M Cloud
-            </button>
-            <button
-              type="button"
-              className="ui-btn sm"
-              onClick={() => void createDemoMeshAction('icosphere')}
-            >
-              Demo Mesh
-            </button>
-          </div>
-        </div>
+            {recentFiles.length > 0 && (
+              <div className="vp-welcome-recent">
+                <div className="vp-welcome-section-label">Recent files</div>
+                {recentFiles.map((rf) => (
+                  <button
+                    key={rf.path}
+                    type="button"
+                    className="vp-recent-row"
+                    title={rf.path}
+                    onClick={() => void openRecentFileAction(rf.path).finally(() => setRefresh((n) => n + 1))}
+                  >
+                    <span className="vp-recent-name">{rf.name}</span>
+                    <span className="vp-recent-folder">{folderName(rf.path)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="vp-welcome-foot">
+              <button
+                type="button"
+                className="ui-btn ghost sm"
+                title="A made-up terrain with 1 million points. More samples: File → Sample data"
+                onClick={() => void generateSyntheticAction(1_000_000)}
+              >
+                <Mountain size={14} />
+                <span>Open a Sample</span>
+              </button>
+              <button type="button" className="ui-btn ghost sm" title="The first steps, in five short cards" onClick={startTutorial}>
+                <GraduationCap size={14} />
+                <span>Tutorial</span>
+              </button>
+            </div>
           </>
         )}
       </div>

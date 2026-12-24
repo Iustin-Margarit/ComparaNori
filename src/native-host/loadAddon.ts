@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  EntityTransformArg,
   AlignConstraints,
   CacheStats,
   C2CParams,
@@ -47,6 +48,7 @@ import type {
   CnoriOpenOptions,
   CnoriOpenResult,
   IngestResult,
+  LineGeometry,
   VectorLoadOptions,
   PointFileProbe,
   CnoriSaveResult,
@@ -93,6 +95,8 @@ export interface AsyncJobHandle<T> {
 export interface NativeAddonModule {
   // Phase 0
   getSystemInfo(): NativeSystemInfo;
+  /** 12.1a: ids handed out from now on are above `base`. Host only; the page cannot call it. */
+  setIdBase(base: number): void;
   computeMinMax(data: Float32Array): MinMaxProbeResult;
   createZeroCopyTestSpiral(pointCount: number): Float32Array;
   /** Worker-thread variants used by the engine host (H-04: the host JS thread never blocks). */
@@ -158,11 +162,12 @@ export interface NativeAddonModule {
     splitOutside: boolean
   ): Promise<LoadCloudResult>;
   cloneCloud(cloudId: number, newName?: string): Promise<CloudSummary>;
-  mergeClouds(cloudIds: number[], mergedName?: string): Promise<CloudSummary>;
+  mergeClouds(cloudIds: number[], mergedName?: string, shown?: EntityTransformArg[]): Promise<CloudSummary>;
   applyTransformToCloud(
     cloudId: number,
     mat16RowMajor: number[],
-    applyToGlobal?: boolean
+    applyToGlobal?: boolean,
+    shown?: EntityTransformArg
   ): Promise<CloudSummary>;
   // Phase 4
   pickPointOctree(
@@ -249,6 +254,7 @@ export interface NativeAddonModule {
     mat16RowMajor: number[],
     applyToGlobal?: boolean
   ): Promise<MeshSummary>;
+  moveMesh(meshId: number, mat16RowMajor: number[], shown: EntityTransformArg): Promise<MeshSummary>;
   getMeshBuffers(meshId: number, scalarIndex?: number): Promise<MeshBuffersResult>;
   samplePointsOnMeshAsync(
     meshId: number,
@@ -263,34 +269,51 @@ export interface NativeAddonModule {
     refTargetCloudId: number,
     alignedTargetCloudId: number,
     linkedScanCloudId?: number,
-    constraints?: AlignConstraints
+    constraints?: AlignConstraints,
+    refShown?: EntityTransformArg,
+    alignedShown?: EntityTransformArg,
+    scanShown?: EntityTransformArg
   ): Promise<PointPairAlignResult>;
   runIcpAsync(
     refCloudId: number,
     alignedCloudId: number,
     params?: IcpParams,
-    applyTransform?: boolean
+    applyTransform?: boolean,
+    refShown?: EntityTransformArg,
+    alignedShown?: EntityTransformArg
   ): Promise<IcpResult>;
   computeC2CDistanceAsync(
     refCloudId: number,
     comparedCloudId: number,
-    params?: C2CParams
+    params?: C2CParams,
+    refShown?: EntityTransformArg,
+    comparedShown?: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   computeC2MDistanceAsync(
     meshId: number,
     comparedCloudId: number,
-    params?: C2MParams
+    params?: C2MParams,
+    meshShown?: EntityTransformArg,
+    comparedShown?: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   computeM3C2DistanceAsync(
     cloud1Id: number,
     cloud2Id: number,
-    params?: M3C2Params
+    params?: M3C2Params,
+    cloud1Shown?: EntityTransformArg,
+    cloud2Shown?: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   // Phase 7
   saveE57MultiAsync(cloudIds: number[], filePath: string): Promise<{ ok: boolean; elapsedMs: number }>;
   loadVectorPolylinesAsync(filePath: string, options?: VectorLoadOptions): Promise<VectorLoadResult>;
+  saveLineGeometryAsync(
+    vertices: Float32Array,
+    lineIndices: Uint32Array,
+    filePath: string
+  ): Promise<{ ok: boolean; elapsedMs: number }>;
+  loadLineGeometryAsync(filePath: string): Promise<LineGeometry>;
   runCsfAsync(cloudId: number, params?: CsfParams): Promise<CsfResult>;
-  rasterizeCloudAsync(cloudId: number, params?: RasterizeParams): Promise<RasterizeResult>;
+  rasterizeCloudAsync(cloudId: number, params?: RasterizeParams, shown?: EntityTransformArg): Promise<RasterizeResult>;
   exportGeoTiffAsync(
     rasterId: number,
     filePath: string,
@@ -301,11 +324,13 @@ export interface NativeAddonModule {
     interval: number,
     filePath: string,
     startElevation?: number
-  ): Promise<{ ok: boolean; contourCount: number; elapsedMs: number }>;
+  ): Promise<{ ok: boolean; contourCount: number; contourLevelsSkipped: number; elapsedMs: number }>;
   computeVolume2d5Async(
     groundCloudId: number | null,
     ceilCloudId: number,
-    params?: Volume2d5Params
+    params?: Volume2d5Params,
+    groundShown?: EntityTransformArg,
+    ceilShown?: EntityTransformArg
   ): Promise<Volume2d5Result>;
   reconstructDelaunayAsync(
     cloudId: number,

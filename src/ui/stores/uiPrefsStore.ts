@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { ACCENT_VARS, accentVars, isHexColor, readableAccent } from '@ui/accent';
 
 export const UI_PREFS_STORAGE_KEY = 'cnori.ui.prefs.v2';
 const LEGACY_UI_PREFS_STORAGE_KEY = 'cnori.ui.prefs.v1';
@@ -14,7 +15,7 @@ export type ThemeId =
   | 'forest'
   | 'high-contrast';
 
-export type AccentId = 'sky' | 'indigo' | 'emerald' | 'amber' | 'coral' | 'mono';
+export type AccentId = 'sky' | 'indigo' | 'emerald' | 'amber' | 'coral' | 'mono' | 'custom';
 
 export type DensityMode = 'comfortable' | 'compact';
 
@@ -33,9 +34,10 @@ export type WorkbenchId = 'inspect' | 'process' | 'compare' | 'gis';
 export type ProcessSubTab = 'clean' | 'normals' | 'regions' | 'sfcalc';
 export type CompareSubTab = 'align' | 'icp' | 'compare';
 export type GisSubTab = 'csf' | 'raster' | 'volume' | 'reconstruct' | 'analytics';
-export type SettingsTabId = 'appearance' | 'rendering' | 'memory' | 'shortcuts';
+export type SettingsTabId = 'appearance' | 'rendering' | 'memory' | 'assistant' | 'shortcuts';
 export type HelpTopicId =
   | 'quickstart'
+  | 'saving'
   | 'viewing'
   | 'measure'
   | 'segment'
@@ -225,13 +227,28 @@ export const THEME_BY_ID: Record<ThemeId, ThemeMeta> = Object.fromEntries(
 ) as Record<ThemeId, ThemeMeta>;
 
 export const ACCENT_LIST: readonly AccentMeta[] = [
-  { id: 'sky', name: 'Cyan', darkHex: '#00D8FF', lightHex: '#0284C7', description: 'Crisp high-contrast cyan (default)' },
+  { id: 'sky', name: 'Cyan', darkHex: '#00D8FF', lightHex: '#0369A1', description: 'Crisp high-contrast cyan (default)' },
   { id: 'amber', name: 'Amber', darkHex: '#F59E0B', lightHex: '#B45309', description: 'Warm studio amber highlight' },
   { id: 'emerald', name: 'Emerald', darkHex: '#22C55E', lightHex: '#047857', description: 'GIS & terrain emerald green' },
   { id: 'coral', name: 'Coral Red', darkHex: '#EF4444', lightHex: '#DC2626', description: 'Vivid highlight crimson' },
   { id: 'indigo', name: 'Cobalt Blue', darkHex: '#60A5FA', lightHex: '#2563EB', description: 'Classic CAD steel blue' },
   { id: 'mono', name: 'Monochrome', darkHex: '#F1F5F9', lightHex: '#111827', description: 'Neutral zero-tint accent' },
 ];
+
+/** The accent people pick themselves, next to the built-in ones. */
+export const customAccentMeta = (hex: string): AccentMeta => ({
+  id: 'custom',
+  name: 'Custom',
+  darkHex: hex,
+  lightHex: hex,
+  description: 'A color of your own',
+});
+
+/** The accent as it looks in a theme. */
+export function accentHexIn(accent: AccentMeta, theme: ThemeMeta): string {
+  if (accent.id === 'custom') return readableAccent(accent.darkHex, theme.swatchPanel);
+  return theme.isLight ? accent.lightHex : accent.darkHex;
+}
 
 export const VIEWPORT_BG_LIST: readonly ViewportBgMeta[] = [
   {
@@ -320,7 +337,7 @@ const VIEWPORT_BG_BY_ID: Record<ViewportBgPreset, ViewportBgMeta> = Object.fromE
 ) as Record<ViewportBgPreset, ViewportBgMeta>;
 
 const VALID_THEMES = new Set<string>(THEME_LIST.map((t) => t.id));
-const VALID_ACCENTS = new Set<string>(ACCENT_LIST.map((a) => a.id));
+const VALID_ACCENTS = new Set<string>([...ACCENT_LIST.map((a) => a.id), 'custom']);
 const VALID_DENSITIES = new Set<string>(['comfortable', 'compact']);
 const VALID_VP_BGS = new Set<string>(VIEWPORT_BG_LIST.map((b) => b.id));
 const VALID_WORKBENCHES = new Set<string>(['inspect', 'process', 'compare', 'gis']);
@@ -330,6 +347,8 @@ export interface PersistedUiPrefs {
   lastDarkTheme: ThemeId;
   lastLightTheme: ThemeId;
   accent: AccentId;
+  /** #rrggbb as picked; kept while a built-in accent is in use. */
+  customAccent: string;
   density: DensityMode;
   viewportBgPreset: ViewportBgPreset;
   activeWorkbench: WorkbenchId;
@@ -343,6 +362,10 @@ export interface PersistedUiPrefs {
   /** Opt-in floating scalar / distance color bar inside the 3D viewport (off by default). */
   showColorLegend: boolean;
   showControlsHint: boolean;
+  /** 8.2: the one-time tip about describing steps in words was shown, or is not needed any more. */
+  describeTipSeen: boolean;
+  /** 12.2: the tutorial has started once, or this person used the app before there was one. */
+  tutorialSeen: boolean;
   loadSampleOnStartup: boolean;
 }
 
@@ -351,6 +374,7 @@ export const DEFAULT_UI_PREFS: Readonly<PersistedUiPrefs> = {
   lastDarkTheme: 'graphite',
   lastLightTheme: 'studio-light',
   accent: 'sky',
+  customAccent: '#a855f7',
   density: 'comfortable',
   viewportBgPreset: 'classic-cad',
   activeWorkbench: 'inspect',
@@ -360,6 +384,8 @@ export const DEFAULT_UI_PREFS: Readonly<PersistedUiPrefs> = {
   telemetryPillChosen: false,
   showColorLegend: false,
   showControlsHint: true,
+  describeTipSeen: false,
+  tutorialSeen: false,
   loadSampleOnStartup: false,
 };
 
@@ -429,6 +455,7 @@ export function parseStoredUiPrefs(raw: string | null | undefined): PersistedUiP
       typeof parsed.accent === 'string' && VALID_ACCENTS.has(parsed.accent)
         ? (parsed.accent as AccentId)
         : DEFAULT_UI_PREFS.accent;
+    const customAccent = isHexColor(parsed.customAccent) ? parsed.customAccent.toLowerCase() : DEFAULT_UI_PREFS.customAccent;
     const density: DensityMode =
       typeof parsed.density === 'string' && VALID_DENSITIES.has(parsed.density)
         ? (parsed.density as DensityMode)
@@ -450,6 +477,7 @@ export function parseStoredUiPrefs(raw: string | null | undefined): PersistedUiP
       lastDarkTheme,
       lastLightTheme,
       accent,
+      customAccent,
       density,
       viewportBgPreset,
       activeWorkbench,
@@ -467,6 +495,8 @@ export function parseStoredUiPrefs(raw: string | null | undefined): PersistedUiP
         typeof parsed.showControlsHint === 'boolean'
           ? parsed.showControlsHint
           : DEFAULT_UI_PREFS.showControlsHint,
+      describeTipSeen: parsed.describeTipSeen === true,
+      tutorialSeen: parsed.tutorialSeen !== false, // settings from before the tutorial: not new here
       loadSampleOnStartup:
         typeof parsed.loadSampleOnStartup === 'boolean'
           ? parsed.loadSampleOnStartup
@@ -476,6 +506,8 @@ export function parseStoredUiPrefs(raw: string | null | undefined): PersistedUiP
     return { ...DEFAULT_UI_PREFS };
   }
 }
+
+export const LAYOUT_STORAGE_KEY = 'cnori.dockview.layout.v9';
 
 function readStorage(): PersistedUiPrefs {
   try {
@@ -491,7 +523,8 @@ function readStorage(): PersistedUiPrefs {
       }
       return migrated;
     }
-    return { ...DEFAULT_UI_PREFS };
+    // No settings were ever changed, but a saved layout means the app was used before.
+    return { ...DEFAULT_UI_PREFS, tutorialSeen: globalThis.localStorage.getItem(LAYOUT_STORAGE_KEY) !== null };
   } catch {
     return { ...DEFAULT_UI_PREFS };
   }
@@ -507,7 +540,7 @@ function writeStorage(prefs: PersistedUiPrefs): void {
 }
 
 export function applyUiPrefsToDom(
-  prefs: Pick<PersistedUiPrefs, 'theme' | 'accent' | 'density'>,
+  prefs: Pick<PersistedUiPrefs, 'theme' | 'accent' | 'customAccent' | 'density'>,
   rootEl?: HTMLElement | null
 ): { color: string; symbolColor: string } {
   const target = rootEl ?? (typeof document !== 'undefined' ? document.documentElement : null);
@@ -516,6 +549,12 @@ export function applyUiPrefsToDom(
     target.dataset.accent = prefs.accent;
     target.dataset.density = prefs.density;
     target.dataset.colorScheme = isLightTheme(prefs.theme) ? 'light' : 'dark';
+    for (const name of ACCENT_VARS) target.style.removeProperty(name);
+    if (prefs.accent === 'custom') {
+      const theme = THEME_BY_ID[prefs.theme] ?? THEME_BY_ID.graphite;
+      const vars = accentVars(accentHexIn(customAccentMeta(prefs.customAccent), theme), theme.isLight);
+      for (const name of ACCENT_VARS) target.style.setProperty(name, vars[name]);
+    }
   }
   return getTitleBarOverlayColors(prefs.theme);
 }
@@ -541,6 +580,8 @@ export interface UiPrefsState extends PersistedUiPrefs {
   setTheme: (theme: ThemeId) => void;
   toggleDarkLight: () => void;
   setAccent: (accent: AccentId) => void;
+  /** Takes a colour of one's own into use. */
+  setCustomAccent: (hex: string) => void;
   setDensity: (density: DensityMode) => void;
   setViewportBgPreset: (preset: ViewportBgPreset) => void;
   setActiveWorkbench: (wb: WorkbenchId) => void;
@@ -567,6 +608,8 @@ export interface UiPrefsState extends PersistedUiPrefs {
   setShowTelemetryHud: (show: boolean) => void;
   setShowColorLegend: (show: boolean) => void;
   setShowControlsHint: (show: boolean) => void;
+  setDescribeTipSeen: () => void;
+  setTutorialSeen: (seen: boolean) => void;
   dismissControlsHint: () => void;
   setLoadSampleOnStartup: (load: boolean) => void;
   resetUiPrefs: () => void;
@@ -578,6 +621,7 @@ function extractPersisted(s: UiPrefsState): PersistedUiPrefs {
     lastDarkTheme: s.lastDarkTheme,
     lastLightTheme: s.lastLightTheme,
     accent: s.accent,
+    customAccent: s.customAccent,
     density: s.density,
     viewportBgPreset: s.viewportBgPreset,
     activeWorkbench: s.activeWorkbench,
@@ -586,6 +630,8 @@ function extractPersisted(s: UiPrefsState): PersistedUiPrefs {
     telemetryPillChosen: s.telemetryPillChosen,
     showColorLegend: s.showColorLegend,
     showControlsHint: s.showControlsHint,
+    describeTipSeen: s.describeTipSeen,
+    tutorialSeen: s.tutorialSeen,
     loadSampleOnStartup: s.loadSampleOnStartup,
   };
 }
@@ -634,6 +680,13 @@ export const useUiPrefsStore = create<UiPrefsState>((set, get) => {
     setAccent: (accent) => {
       if (!VALID_ACCENTS.has(accent)) return;
       set({ accent });
+      applyUiPrefsToDom(get());
+      persist();
+    },
+
+    setCustomAccent: (hex) => {
+      if (!isHexColor(hex)) return;
+      set({ accent: 'custom', customAccent: hex.toLowerCase() });
       applyUiPrefsToDom(get());
       persist();
     },
@@ -705,6 +758,17 @@ export const useUiPrefsStore = create<UiPrefsState>((set, get) => {
       persist();
     },
 
+    setDescribeTipSeen: () => {
+      if (get().describeTipSeen) return;
+      set({ describeTipSeen: true });
+      persist();
+    },
+
+    setTutorialSeen: (tutorialSeen) => {
+      set({ tutorialSeen });
+      persist();
+    },
+
     setShowControlsHint: (showControlsHint) => {
       set({ showControlsHint, controlsHintDismissed: false });
       persist();
@@ -718,9 +782,10 @@ export const useUiPrefsStore = create<UiPrefsState>((set, get) => {
     },
 
     resetUiPrefs: () => {
-      // "Reset Appearance": the open tool panel and the console are the user's work, not looks.
-      const { activeWorkbench, consoleHeight } = get();
-      set({ ...DEFAULT_UI_PREFS, activeWorkbench, consoleHeight, controlsHintDismissed: false });
+      // "Reset Appearance": the open tool panel and the console are the user's work, not looks, and
+      // someone who has seen the tutorial and the tip does not become new here.
+      const { activeWorkbench, consoleHeight, describeTipSeen, tutorialSeen } = get();
+      set({ ...DEFAULT_UI_PREFS, activeWorkbench, consoleHeight, describeTipSeen, tutorialSeen, controlsHintDismissed: false });
       applyUiPrefsToDom(get());
       persist();
     },

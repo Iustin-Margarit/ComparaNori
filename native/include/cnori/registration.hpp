@@ -6,6 +6,8 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -88,6 +90,27 @@ void apply_global_transform_to_mesh(
     TriangleMesh& mesh,
     const std::array<double, 16>& mat4,
     bool apply_to_global = true);
+
+/// BL-086: where the scene shows an entity that was moved without changing its data (gizmo,
+/// scene-node transform): a row-major 4x4 that acts on its local coordinates, so the absolute
+/// position is transform * local + global_shift. Empty = shown where its data is.
+using EntityTransform = std::optional<std::array<double, 16>>;
+
+/// The matrix in absolute coordinates that shows an entity's data at its place in the scene and then
+/// moves it by `then`: then * T(shift) * entity * T(-shift).
+std::array<double, 16> shown_global_matrix(
+    const EntityTransform& entity,
+    const std::array<double, 3>& global_shift,
+    const std::array<double, 16>& then = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+
+/// `src` with its points where the scene shows them (absolute = local + shift again). Operations on
+/// two or more entities run on this private version; without a transform it is `src` itself, so the
+/// caches that belong to that version keep working.
+std::shared_ptr<const PointCloud> placed_as_shown(std::shared_ptr<const PointCloud> src, const EntityTransform& entity);
+
+/// BL-124: a copy of `src` moved by the absolute matrix `mat4` from where the scene shows it, so the
+/// entity transform is in the vertices.
+TriangleMesh moved_mesh(const TriangleMesh& src, const EntityTransform& entity, const std::array<double, 16>& mat4);
 
 // -----------------------------------------------------------------------------
 // 6.3 High-Speed ICP Fine Registration

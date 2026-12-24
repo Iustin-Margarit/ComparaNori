@@ -4,6 +4,8 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { installNativeResourceGc } from './stores/nativeResources';
+import { installPipeline } from './actions/pipelineActions';
+import { loadServerSettings } from './actions/assistantActions';
 import {
   applyUiPrefsToDom,
   resolveViewportBackground,
@@ -14,6 +16,8 @@ import './styles/tokens.css';
 import './styles/themes.css';
 import './styles/primitives.css';
 import './styles/workspace.css';
+import './styles/pipeline.css';
+import './styles/flythrough.css';
 import './styles/viewport-hud.css';
 import './styles/dockview.css';
 
@@ -41,6 +45,9 @@ useUiPrefsStore.subscribe((state, prev) => {
 
 // H-07: deleted entities (once out of the undo history) and replaced octrees free their native data.
 installNativeResourceGc(window.cnori);
+// 8.1: results of pipeline steps are kept for the next run through the same collector.
+installPipeline();
+void loadServerSettings();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

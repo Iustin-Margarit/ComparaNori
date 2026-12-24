@@ -6,6 +6,7 @@
 #include "cnori/platform.hpp"
 #include "cnori/point_batch_reader.hpp"
 #include "batch_reader_impl.hpp"
+#include "scalar_columns.hpp"
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <istream>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -96,7 +98,9 @@ inline int16_t legacy_scan_angle_to_units(int8_t deg) noexcept {
 
 /// Collects LASF_Projection records (VLRs, and EVLRs for LAS 1.4) with every length checked
 /// against the file (H-12 / H-13). A record that does not fit ends the walk; the file still loads.
-std::vector<LasVlr> read_crs_vlrs(const uint8_t* d, size_t size) {
+/// `others` is set when the file has records that an export leaves out (BL-105). Not counted: the
+/// ones read into the cloud or written anew, and the copies and logs that liblas and PDAL add.
+std::vector<LasVlr> read_crs_vlrs(const uint8_t* d, size_t size, bool& others) {
   std::vector<LasVlr> out;
   const uint16_t header_size = read_le<uint16_t>(d + 94);
   const uint32_t vlr_count = read_le<uint32_t>(d + 100);
@@ -111,6 +115,9 @@ std::vector<LasVlr> read_crs_vlrs(const uint8_t* d, size_t size) {
     if (v.user_id == "LASF_Projection") {
       v.data.assign(h + hdr_len, h + hdr_len + data_len);
       out.push_back(std::move(v));
+    } else if (v.user_id != "laszip encoded" && v.user_id != "liblas" && v.user_id != "PDAL" &&
+               !(v.user_id == "LASF_Spec" && v.record_id == 4)) {
+      others = true;
     }
   };
   uint64_t off = header_size;
@@ -134,6 +141,149 @@ std::vector<LasVlr> read_crs_vlrs(const uint8_t* d, size_t size) {
     }
   }
   return out;
+}
+
+/// BL-118 / BL-051: one named per-point field stored after the standard record ("extra bytes").
+struct LasExtraDim {
+  std::string name;
+  uint8_t type = 9;        ///< LAS 1.4 data_type 1..10 (one value; arrays become one dim per element)
+  size_t rec_offset = 0;   ///< byte offset in the point record
+  bool has_no_data = false;
+  uint8_t no_data[8] = {}; ///< stored as uint64 / int64 / double, by the type's class
+  bool scaled = false;     ///< apply scale and offset (else the stored value as is, -0 included)
+  double scale = 1.0;
+  double offset = 0.0;
+};
+
+constexpr size_t kExtraDescriptorBytes = 192;
+constexpr size_t kMaxExtraDims = 65535 / kExtraDescriptorBytes;  // what one VLR can describe
+
+/// Byte size of an extra-bytes data_type 1..10; 0 for any other.
+size_t las_extra_type_size(uint8_t t) noexcept {
+  constexpr size_t kSize[11] = {0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+  return t <= 10 ? kSize[t] : 0;
+}
+
+/// The extra dimensions described by the first LASF_Spec / 4 record (VLR or 1.4 EVLR). Every
+/// descriptor is checked against the bytes a point record really has after its standard part; the
+/// walk ends at the first one that does not fit. Undescribed bytes are ignored, as before.
+std::vector<LasExtraDim> read_extra_dims(const uint8_t* d, size_t size, size_t base_len, size_t rec_len) {
+  std::vector<LasExtraDim> dims;
+  uint64_t at = 0, len = 0;
+  const uint16_t header_size = read_le<uint16_t>(d + 94);
+  const uint32_t vlr_count = read_le<uint32_t>(d + 100);
+  const auto is_eb = [&](uint64_t off) {
+    char uid[17] = {};
+    std::memcpy(uid, d + off + 2, 16);
+    return std::strcmp(uid, "LASF_Spec") == 0 && read_le<uint16_t>(d + off + 18) == 4;
+  };
+  uint64_t off = header_size;
+  for (uint32_t i = 0; i < vlr_count && at == 0; ++i) {
+    if (!range_ok(off, 54, size)) break;
+    const uint16_t l = read_le<uint16_t>(d + off + 20);
+    if (!range_ok(off + 54, l, size)) break;
+    if (is_eb(off)) {
+      at = off + 54;
+      len = l;
+    }
+    off += 54u + l;
+  }
+  if (at == 0 && d[25] >= 4 && header_size >= 375 && size >= 375) {
+    uint64_t eoff = read_le<uint64_t>(d + 235);
+    const uint32_t ecount = read_le<uint32_t>(d + 243);
+    for (uint32_t i = 0; i < ecount && eoff != 0 && at == 0; ++i) {
+      if (!range_ok(eoff, 60, size)) break;
+      const uint64_t l = read_le<uint64_t>(d + eoff + 20);
+      if (!range_ok(eoff + 60, l, size)) break;
+      if (is_eb(eoff)) {
+        at = eoff + 60;
+        len = l;
+      }
+      eoff += 60u + l;
+    }
+  }
+  if (at == 0) return dims;
+
+  const auto unique_name = [&](std::string base) {
+    // These names mean the cloud's own channels elsewhere in the program.
+    if (base == "Intensity" || base == "X" || base == "Y" || base == "Z") base += " (extra)";
+    std::string name = base;
+    for (int n = 2; std::any_of(dims.begin(), dims.end(), [&](const LasExtraDim& e) { return e.name == name; }); ++n) {
+      name = base + "_" + std::to_string(n);
+    }
+    return name;
+  };
+  size_t pos = base_len;
+  const size_t count = static_cast<size_t>(std::min<uint64_t>(len / kExtraDescriptorBytes, kMaxExtraDims));
+  for (size_t k = 0; k < count; ++k) {
+    const uint8_t* e = d + at + k * kExtraDescriptorBytes;
+    const uint8_t type = e[2];
+    const uint8_t options = e[3];
+    if (type == 0) {  // undocumented bytes: `options` is how many
+      if (options > rec_len - pos) break;
+      pos += options;
+      continue;
+    }
+    if (type > 30) break;  // reserved: its size is unknown, so nothing after it can be located
+    const uint8_t elem_type = static_cast<uint8_t>((type - 1) % 10 + 1);
+    const size_t elems = static_cast<size_t>((type - 1) / 10) + 1;  // 11..30: two or three values
+    const size_t bytes = las_extra_type_size(elem_type);
+    if (bytes * elems > rec_len - pos) break;
+    const char* raw = reinterpret_cast<const char*>(e + 4);
+    std::string base(raw, strnlen(raw, 32));
+    for (char& ch : base) {
+      if (static_cast<unsigned char>(ch) < ' ' || ch == 0x7f) ch = '_';
+    }
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    if (base.empty()) base = "Extra_" + std::to_string(k + 1);
+    for (size_t j = 0; j < elems; ++j) {
+      LasExtraDim x;
+      x.name = unique_name(elems == 1 ? base : base + std::to_string(j));
+      x.type = elem_type;
+      x.rec_offset = pos;
+      x.has_no_data = (options & 0x01u) != 0;
+      std::memcpy(x.no_data, e + 40 + j * 8, 8);
+      if ((options & 0x08u) != 0) {
+        const double sc = read_le<double>(e + 112 + j * 8);
+        if (std::isfinite(sc) && sc != 0.0) x.scale = sc;
+      }
+      if ((options & 0x10u) != 0) {
+        const double of = read_le<double>(e + 136 + j * 8);
+        if (std::isfinite(of)) x.offset = of;
+      }
+      x.scaled = x.scale != 1.0 || x.offset != 0.0;
+      dims.push_back(std::move(x));
+      pos += bytes;
+    }
+  }
+  return dims;
+}
+
+/// The value of `x` in the point record `rec`; NaN for the field's "no data" value.
+inline float decode_extra_dim(const uint8_t* rec, const LasExtraDim& x) noexcept {
+  const uint8_t* p = rec + x.rec_offset;
+  double v = 0.0;
+  bool none = false;
+  switch (x.type) {
+    case 1: case 3: case 5: case 7: {
+      const uint64_t u = x.type == 1 ? *p : x.type == 3 ? read_le<uint16_t>(p) : x.type == 5 ? read_le<uint32_t>(p) : read_le<uint64_t>(p);
+      none = x.has_no_data && u == read_le<uint64_t>(x.no_data);
+      v = static_cast<double>(u);
+      break;
+    }
+    case 2: case 4: case 6: case 8: {
+      const int64_t i = x.type == 2 ? static_cast<int8_t>(*p) : x.type == 4 ? read_le<int16_t>(p) : x.type == 6 ? read_le<int32_t>(p) : read_le<int64_t>(p);
+      none = x.has_no_data && i == read_le<int64_t>(x.no_data);
+      v = static_cast<double>(i);
+      break;
+    }
+    default:
+      v = x.type == 9 ? static_cast<double>(read_le<float>(p)) : read_le<double>(p);
+      none = x.has_no_data && v == read_le<double>(x.no_data);
+      break;
+  }
+  if (none) return std::numeric_limits<float>::quiet_NaN();
+  return static_cast<float>(x.scaled ? v * x.scale + x.offset : v);
 }
 
 // A LAZ file cannot plausibly hold more points than this per byte of point data (real files
@@ -312,6 +462,19 @@ bool las_rgb_low_bytes_zero(const uint16_t* r16, const uint16_t* g16, const uint
   return all_zero.load();
 }
 
+/// True when 8 bits hold every 16-bit colour written as value * 257 (BL-049).
+bool las_rgb_is_8bit_x257(const uint16_t* r16, const uint16_t* g16, const uint16_t* b16, size_t n) {
+  std::atomic<bool> all{true};
+  ThreadPool::global().parallel_for(n, 65536, [&](size_t b, size_t e, uint32_t /*w*/) {
+    if (!all.load(std::memory_order_relaxed)) return;
+    unsigned diff = 0;
+    const auto uneven = [](uint16_t v) { return static_cast<unsigned>((v >> 8) ^ (v & 0xFFu)); };
+    for (size_t i = b; i < e; ++i) diff |= uneven(r16[i]) | uneven(g16[i]) | uneven(b16[i]);
+    if (diff != 0) all.store(false, std::memory_order_relaxed);
+  });
+  return all.load();
+}
+
 /// Stores colour in `cloud` as 8 bits: `value >> 8` for a 16-bit file, else the value.
 void narrow_las_rgb16(
     const uint16_t* r16, const uint16_t* g16, const uint16_t* b16, size_t n, bool is_16bit, PointCloud& cloud) {
@@ -354,6 +517,7 @@ struct LasSource {
   int eb_count = 0;
   double scale[3]{};
   double eff_offset[3]{};  // header offset - global shift
+  std::vector<LasExtraDim> extra;        // named fields after the standard record
   std::vector<ParallelLazChunk> chunks;  // LAZ only
   PointCloud proto;
 };
@@ -409,7 +573,10 @@ bool open_las_source(const std::string& path, const LoadOptions& opts, LasSource
 
     // H-12: CRS records (GeoKeys and OGC WKT, in VLRs or 1.4 EVLRs) are kept verbatim for export;
     // the WKT also becomes the cloud's CRS string.
-    cloud.las_meta.crs_vlrs = read_crs_vlrs(s.mf.data(), s.mf.size());
+    bool other_records = false;
+    cloud.las_meta.crs_vlrs = read_crs_vlrs(s.mf.data(), s.mf.size(), other_records);
+    if (other_records) cloud.las_meta.not_kept |= LasMetadata::OtherRecords;
+    if (s.pdrf == 8) cloud.las_meta.not_kept |= LasMetadata::NirBand;
     for (const auto& v : cloud.las_meta.crs_vlrs) {
       if (v.record_id != 2112 || v.data.empty()) continue;
       size_t wlen = v.data.size();
@@ -434,6 +601,7 @@ bool open_las_source(const std::string& path, const LoadOptions& opts, LasSource
     s.rec_len = hdr.point_record_length;
     s.point_offset = hdr.point_offset;
     s.eb_count = hdr.ebCount();
+    s.extra = read_extra_dims(s.mf.data(), s.mf.size(), s.layout.min_record_len, s.rec_len);
     s.scale[0] = hdr.scale.x;
     s.scale[1] = hdr.scale.y;
     s.scale[2] = hdr.scale.z;
@@ -502,7 +670,12 @@ struct LasOut {
   uint16_t* b16 = nullptr;
   LasPointInfo* info = nullptr;
   double* gps = nullptr;
+  std::vector<float*> extra;  // one per LasSource::extra
 };
+
+inline void decode_extra_dims(const LasSource& s, const LasOut& o, const uint8_t* rec, size_t i) noexcept {
+  for (size_t f = 0; f < s.extra.size(); ++f) o.extra[f][i] = decode_extra_dim(rec, s.extra[f]);
+}
 
 /// Uncompressed: decodes records [begin, end) into `o` at index (record - begin), in parallel.
 void decode_las_records(
@@ -518,11 +691,13 @@ void decode_las_records(
         const double scale[3] = {s.scale[0], s.scale[1], s.scale[2]};
         const double eff_offset[3] = {s.eff_offset[0], s.eff_offset[1], s.eff_offset[2]};
         const LasOut out = o;
+        const bool has_extra = !s.extra.empty();
         for (size_t i = b; i < e; ++i) {
           if ((i & 65535u) == 0 && cancel && cancel->is_cancelled()) return;
           decode_las_record(
               pbase + i * rec_len, i, layout, scale, eff_offset,
               out.x, out.y, out.z, out.intensity, out.cls, out.r16, out.g16, out.b16, out.info, out.gps);
+          if (has_extra) decode_extra_dims(s, out, pbase + i * rec_len, i);
         }
       },
       cancel);
@@ -582,6 +757,7 @@ void decode_laz_chunks(
             decode_las_record(
                 reinterpret_cast<const uint8_t*>(rec_buf.data()), base + k, s.layout, s.scale, s.eff_offset,
                 o.x, o.y, o.z, o.intensity, o.cls, o.r16, o.g16, o.b16, o.info, o.gps);
+            if (!s.extra.empty()) decode_extra_dims(s, o, reinterpret_cast<const uint8_t*>(rec_buf.data()), base + k);
           }
         }
       },
@@ -603,7 +779,9 @@ LasOut prepare_las_columns(
     g16.resize(n);
     b16.resize(n);
   }
+  for (const LasExtraDim& x : s.extra) cloud.add_scalar_field(x.name, n);
   LasOut o;
+  for (auto& sf : cloud.scalar_fields) o.extra.push_back(sf.values.data());
   o.x = cloud.x.data();
   o.y = cloud.y.data();
   o.z = cloud.z.data();
@@ -628,6 +806,7 @@ public:
     schema_.las_info = true;
     schema_.gps_time = s_->layout.has_gps;
     schema_.rgb = s_->layout.has_rgb;
+    for (const LasExtraDim& x : s_->extra) schema_.scalar_fields.push_back(x.name);
     pending_ = s_->layout.has_rgb && s_->total_points > 0;
   }
 
@@ -837,6 +1016,10 @@ LoadResult load_las_laz(
                                    : las_rgb_low_bytes_zero(r16.data(), g16.data(), b16.data(), n)
                                        ? LasMetadata::RgbEncoding::Shift8
                                        : LasMetadata::RgbEncoding::Spec257;
+      if (cloud.las_meta.rgb_encoding == LasMetadata::RgbEncoding::Spec257 &&
+          !las_rgb_is_8bit_x257(r16.data(), g16.data(), b16.data(), n)) {
+        cloud.las_meta.not_kept |= LasMetadata::FineColor;
+      }
     }
 
     if (s.layout.has_gps && n > 0) {
@@ -844,6 +1027,7 @@ LoadResult load_las_laz(
     }
 
     cloud.recompute_bounds();
+    for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
     if (progress) progress->report(1.0f, "LAS/LAZ loaded", true);
 
     res.ok = true;
@@ -863,7 +1047,9 @@ namespace {
 struct LasWritePlan {
   bool las14 = false;
   int pdrf = 0;
-  uint16_t rec_len = 20;
+  uint16_t rec_len = 20;   // with the extra bytes
+  uint16_t base_len = 20;  // the standard record alone
+  std::vector<const float*> extra;  // BL-118: scalar fields written as float32 extra bytes
   bool rgb = false;
   bool gps = false;
   bool info = false;
@@ -944,7 +1130,46 @@ bool encode_las_point(const PointCloud& c, size_t i, const LasWritePlan& p, uint
     std::memcpy(rec + rgb_off + 2, &g16, 2);
     std::memcpy(rec + rgb_off + 4, &b16, 2);
   }
+  for (size_t f = 0; f < p.extra.size(); ++f) std::memcpy(rec + p.base_len + 4 * f, p.extra[f] + i, 4);
   return true;
+}
+
+/// Extra-bytes field names: at most 31 bytes (cut between UTF-8 characters), all different.
+std::vector<std::string> las_extra_names(const std::vector<const ScalarField*>& fields) {
+  constexpr size_t kMax = 31;
+  const auto cut = [](std::string s, size_t max) {
+    if (s.size() > max) {
+      while (max > 0 && (static_cast<unsigned char>(s[max]) & 0xC0u) == 0x80u) --max;
+      s.resize(max);
+    }
+    return s;
+  };
+  std::vector<std::string> names;
+  for (const ScalarField* sf : fields) {
+    const std::string base = sf->name.empty() ? std::string("scalar") : sf->name;
+    std::string name = cut(base, kMax);
+    for (int n = 2; std::find(names.begin(), names.end(), name) != names.end(); ++n) {
+      const std::string tail = "_" + std::to_string(n);
+      name = cut(base, kMax - tail.size()) + tail;
+    }
+    names.push_back(std::move(name));
+  }
+  return names;
+}
+
+/// The LAS 1.4 "Extra Bytes" record describing `names` as float32 fields (NaN = no value).
+LasVlr las_extra_bytes_vlr(const std::vector<std::string>& names) {
+  LasVlr v;
+  v.user_id = "LASF_Spec";
+  v.record_id = 4;
+  v.description = "Extra Bytes Record";
+  v.data.assign(names.size() * kExtraDescriptorBytes, 0);
+  for (size_t f = 0; f < names.size(); ++f) {
+    uint8_t* e = v.data.data() + f * kExtraDescriptorBytes;
+    e[2] = 9;  // float
+    std::memcpy(e + 4, names[f].data(), names[f].size());
+  }
+  return v;
 }
 
 struct ChunkOut {
@@ -1025,7 +1250,10 @@ bool save_las_laz(
           // return counts above 7, the overlap flag and scanner channels exist only in PDRF 6+
           // (and scan angles beyond the legacy +-90 degrees)
           if (li.return_number() > 7 || li.number_of_returns() > 7 || (li.flags & 0xC8u) != 0 ||
-              li.scan_angle < -15000 || li.scan_angle > 15000) {
+              li.scan_angle < -15000 || li.scan_angle > 15000 ||
+              // BL-118: an angle that is not a whole degree (1.4 data that came through PLY, E57, ...)
+              li.scan_angle != legacy_scan_angle_to_units(
+                                   static_cast<int8_t>(std::lround(li.scan_angle * kScanAngleUnitDeg)))) {
             need = true;
           }
         }
@@ -1044,7 +1272,18 @@ bool save_las_laz(
 
     plan.las14 = needs14.load();
     plan.pdrf = plan.las14 ? (plan.rgb ? 7 : 6) : (plan.gps ? (plan.rgb ? 3 : 1) : (plan.rgb ? 2 : 0));
-    plan.rec_len = las_record_length(plan.pdrf);
+    plan.base_len = las_record_length(plan.pdrf);
+    const std::vector<const ScalarField*> fields = scalar_fields_to_write(cloud);
+    if (fields.size() > kMaxExtraDims) {
+      if (err) {
+        *err = "LAS/LAZ can store at most " + std::to_string(kMaxExtraDims) + " scalar fields; this cloud has " +
+               std::to_string(fields.size()) + ": " + path;
+      }
+      return false;
+    }
+    for (const ScalarField* sf : fields) plan.extra.push_back(sf->values.data());
+    const size_t eb_bytes = 4 * fields.size();
+    plan.rec_len = static_cast<uint16_t>(plan.base_len + eb_bytes);
 
     // Scale / offset: the source's when every point fits its int32 grid, else 0.1 mm grown by 10x
     // per axis until the extent fits (never wraps).
@@ -1101,8 +1340,10 @@ bool save_las_laz(
     wkt_written = false;
     for (const auto& v : vlrs) wkt_written = wkt_written || v.record_id == 2112;
 
+    if (!fields.empty()) vlrs.push_back(las_extra_bytes_vlr(las_extra_names(fields)));
+
     const uint32_t chunk_size = lazperf::DefaultChunkSize;
-    lazperf::laz_vlr lazvlr(plan.pdrf, 0, chunk_size);
+    lazperf::laz_vlr lazvlr(plan.pdrf, static_cast<int>(eb_bytes), chunk_size);
 
     lazperf::header14 hdr;
     hdr.version.major = 1;
@@ -1168,12 +1409,14 @@ bool save_las_laz(
           co = ChunkOut{};
           const size_t k0 = (c0 + j) * chunk_size;
           const size_t k1 = std::min(m, k0 + chunk_size);
-          uint8_t rec[64];
+          std::vector<uint8_t> rec_buf(plan.rec_len);
+          uint8_t* const rec = rec_buf.data();
           int32_t q[3];
           lazperf::las_compressor::ptr comp;
           if (compressed_laz) {
             comp = lazperf::build_las_compressor(
-                [&co](const unsigned char* p, size_t len) { co.bytes.insert(co.bytes.end(), p, p + len); }, plan.pdrf, 0);
+                [&co](const unsigned char* p, size_t len) { co.bytes.insert(co.bytes.end(), p, p + len); }, plan.pdrf,
+                eb_bytes);
           } else {
             co.bytes.reserve((k1 - k0) * plan.rec_len);
           }

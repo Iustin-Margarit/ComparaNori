@@ -72,6 +72,18 @@ Napi::Object cloud_summary_to_js(Napi::Env env, const cnori::CloudSummary& s) {
   o.Set("name", Napi::String::New(env, s.name));
   o.Set("sourcePath", Napi::String::New(env, s.source_path));
   o.Set("crsWkt", Napi::String::New(env, s.crs_wkt));
+  if (s.linear_unit_code != 0) o.Set("linearUnitCode", Napi::Number::New(env, s.linear_unit_code));
+  if (s.las_not_kept != 0) {
+    using Meta = cnori::LasMetadata;
+    Napi::Array lost = Napi::Array::New(env);
+    const auto add = [&](Meta::NotKept bit, const char* name) {
+      if (s.las_not_kept & bit) lost.Set(lost.Length(), Napi::String::New(env, name));
+    };
+    add(Meta::NirBand, "nir");
+    add(Meta::FineColor, "fineColor");
+    add(Meta::OtherRecords, "records");
+    o.Set("lasNotKept", lost);
+  }
   o.Set("pointCount", Napi::Number::New(env, static_cast<double>(s.point_count)));
   o.Set("memoryBytes", Napi::Number::New(env, static_cast<double>(s.memory_bytes)));
   o.Set("version", Napi::Number::New(env, static_cast<double>(s.version)));
@@ -506,6 +518,41 @@ std::string commit_mesh(uint32_t id, const cnori::MeshVersionPtr& base, cnori::T
   return kCommitConflictMessage;
 }
 
+bool parse_entity_transform(Napi::Env env, const Napi::Value& v, cnori::EntityTransform& out) {
+  out.reset();
+  if (v.IsUndefined() || v.IsNull()) return true;
+  std::array<double, 16> m{};
+  bool ok = v.IsArray() && v.As<Napi::Array>().Length() == 16;
+  for (uint32_t i = 0; ok && i < 16; ++i) {
+    const Napi::Value e = v.As<Napi::Array>().Get(i);
+    ok = e.IsNumber() && std::isfinite(m[i] = e.As<Napi::Number>().DoubleValue());
+  }
+  if (!ok) {
+    Napi::TypeError::New(env, "Expected a 16-element row-major entity transform, or null").ThrowAsJavaScriptException();
+    return false;
+  }
+  out = m;
+  return true;
+}
+
+/// BL-086: optional entity transform argument `idx` (16 numbers, row-major). null / undefined means
+/// "shown where its data is". Anything else is refused: ignoring it would compute on wrong positions.
+bool parse_entity_transform(const Napi::CallbackInfo& info, size_t idx, cnori::EntityTransform& out) {
+  return parse_entity_transform(info.Env(), info.Length() > idx ? info[idx] : info.Env().Undefined(), out);
+}
+
+/// Runs a distance on `target` placed as shown and moves only the new fields onto its own points.
+template <typename Fn>
+cnori::PointCloud with_fields_computed_as_shown(
+    const cnori::CloudVersionPtr& target, const cnori::EntityTransform& entity, Fn&& compute) {
+  cnori::PointCloud work = *cnori::placed_as_shown(target, entity);
+  compute(work);
+  if (!entity) return work;
+  cnori::PointCloud next = *target;
+  next.scalar_fields = std::move(work.scalar_fields);
+  return next;
+}
+
 class LoadCloudWorker : public Napi::AsyncWorker {
 public:
   LoadCloudWorker(
@@ -665,7 +712,7 @@ Napi::Value GetSystemInfo(const Napi::CallbackInfo& info) {
   out.Set("logicalCores", Napi::Number::New(env, sys.logical_cores));
   out.Set("totalRamBytes", Napi::Number::New(env, static_cast<double>(sys.total_ram_bytes)));
   out.Set("simdLevel", Napi::String::New(env, cnori::simd_level_to_string(sys.simd_level)));
-  out.Set("addonVersion", Napi::String::New(env, "0.9.4"));
+  out.Set("addonVersion", Napi::String::New(env, CNORI_VERSION));
 #if defined(CNORI_CRT_STATIC)
   out.Set("crtStatic", Napi::Boolean::New(env, true));
 #else
@@ -1912,16 +1959,23 @@ Napi::Value MergeClouds(const Napi::CallbackInfo& info) {
   if (info.Length() < 1 || !info[0].IsArray()) return rejected(env, "Expected cloudIds array");
   Napi::Array ids = info[0].As<Napi::Array>();
   std::vector<cnori::CloudVersionPtr> list;
+  std::vector<cnori::EntityTransform> placed;  // BL-086: per cloud, where the scene shows it
+  const bool has_transforms = info.Length() >= 3 && info[2].IsArray();
   for (uint32_t i = 0; i < ids.Length(); ++i) {
+    cnori::EntityTransform t;
+    if (has_transforms && !parse_entity_transform(env, info[2].As<Napi::Array>().Get(i), t)) return env.Null();
     auto c = cnori::CloudRegistry::global().get(ids.Get(i).ToNumber().Uint32Value());
-    if (c) list.push_back(std::move(c));
+    if (!c) continue;
+    list.push_back(std::move(c));
+    placed.push_back(t);
   }
   if (list.empty()) return rejected(env, "No valid clouds to merge");
   std::string name = (info.Length() >= 2 && info[1].IsString()) ? info[1].As<Napi::String>().Utf8Value() : "Merged_Cloud";
   return queue_lambda<cnori::CloudSummary>(
       env, "cnori_merge",
-      [list = std::move(list), name = std::move(name)]() {
+      [list = std::move(list), placed = std::move(placed), name = std::move(name)]() mutable {
         auto& reg = cnori::CloudRegistry::global();
+        for (size_t i = 0; i < list.size(); ++i) list[i] = cnori::placed_as_shown(std::move(list[i]), placed[i]);
         const uint32_t new_id = reg.add(cnori::merge_clouds(list, name));
         return reg.summarize(new_id);
       },
@@ -1941,9 +1995,13 @@ Napi::Value ApplyTransformToCloud(const Napi::CallbackInfo& info) {
   for (uint32_t i = 0; i < 16; ++i) m[i] = arr.Get(i).ToNumber().DoubleValue();
   const bool apply_to_global =
       (info.Length() >= 3 && info[2].IsBoolean()) ? info[2].As<Napi::Boolean>().Value() : false;
+  // BL-086: a cloud the scene shows elsewhere is moved from there; its transform ends up in the data.
+  cnori::EntityTransform shown;
+  if (!parse_entity_transform(info, 3, shown)) return env.Null();
+  if (shown && !apply_to_global) return rejected(env, "An entity transform needs applyToGlobal");
   return queue_lambda<cnori::CloudSummary>(
       env, "cnori_transform_cloud",
-      [cloud_id, m, apply_to_global]() {
+      [cloud_id, m, apply_to_global, shown]() {
         // A transform is a delta, so on a conflict it is re-applied to the newer head (rebase)
         // instead of failing: two quick gizmo moves must both land.
         auto& reg = cnori::CloudRegistry::global();
@@ -1952,7 +2010,7 @@ Napi::Value ApplyTransformToCloud(const Napi::CallbackInfo& info) {
           if (!base) throw std::runtime_error("The cloud was deleted while the operation was running.");
           cnori::PointCloud next = *base;  // shares columns; x/y/z (+normals) detach when written
           if (apply_to_global) {
-            cnori::apply_global_transform_to_cloud(next, m, true);
+            cnori::apply_global_transform_to_cloud(next, cnori::shown_global_matrix(shown, next.global_shift, m), true);
           } else {
             cnori::apply_transform_to_cloud(next, m.data());
           }
@@ -3539,6 +3597,7 @@ public:
     Napi::Object out = Napi::Object::New(env);
     out.Set("mesh", mesh_summary_to_js(env, summary_));
     out.Set("elapsedMs", Napi::Number::New(env, res_.elapsed_ms));
+    out.Set("skippedParts", Napi::Number::New(env, static_cast<double>(res_.skipped_parts)));
     deferred_.Resolve(out);
   }
 private:
@@ -3694,6 +3753,27 @@ Napi::Value ApplyTransformToMesh(const Napi::CallbackInfo& info) {
           if (st == cnori::CommitStatus::NotFound) throw std::runtime_error("The mesh was deleted while the operation was running.");
         }
         throw std::runtime_error(kCommitConflictMessage);
+      },
+      [](Napi::Env e, cnori::MeshSummary& sm) -> Napi::Value { return mesh_summary_to_js(e, sm); });
+}
+
+/// BL-124: moveMesh(meshId, mat16RowMajor, shown) -> summary of a NEW mesh: the source moved by the
+/// absolute matrix from where the scene shows it. The source stays as it is, for undo.
+Napi::Value MoveMesh(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 3 || !info[0].IsNumber()) return rejected(env, "Expected (meshId, mat16RowMajor, shown)");
+  const auto src = cnori::CloudRegistry::global().get_mesh(info[0].As<Napi::Number>().Uint32Value());
+  if (!src) return rejected(env, "Mesh ID not found");
+  cnori::EntityTransform mat, shown;
+  if (!parse_entity_transform(info, 1, mat) || !parse_entity_transform(info, 2, shown)) return env.Null();
+  if (!mat) return rejected(env, "Expected a 16-element row-major matrix");
+  return queue_lambda<cnori::MeshSummary>(
+      env, "cnori_move_mesh",
+      [src, m = *mat, shown]() {
+        cnori::TriangleMesh next = cnori::moved_mesh(*src, shown, m);
+        cnori::MeshSummary summary = cnori::CloudRegistry::summarize_mesh_obj(0, next);
+        summary.id = cnori::CloudRegistry::global().add_mesh(std::move(next));
+        return summary;
       },
       [](Napi::Env e, cnori::MeshSummary& sm) -> Napi::Value { return mesh_summary_to_js(e, sm); });
 }
@@ -3856,17 +3936,20 @@ public:
       uint32_t target_scan_id,
       cnori::CloudVersionPtr target_scan,
       cnori::AlignConstraints constraints,
+      std::array<cnori::EntityTransform, 3> shown,
       Napi::Promise::Deferred deferred)
       : JobWorker(env, deferred),
         ref_targets_(std::move(ref_targets)),
         ali_targets_(std::move(ali_targets)),
         target_scan_id_(target_scan_id),
         target_scan_(std::move(target_scan)),
-        constraints_(constraints) {}
+        constraints_(constraints),
+        shown_(shown) {}
   void Execute() override {
     auto reporter = job_reporter(job_id_);
     reporter.report(0.0f, "Matching target labels");
-    res_ = cnori::align_by_target_labels(*ref_targets_, *ali_targets_, constraints_);
+    res_ = cnori::align_by_target_labels(
+        *cnori::placed_as_shown(ref_targets_, shown_[0]), *cnori::placed_as_shown(ali_targets_, shown_[1]), constraints_);
     if (!res_.ok || !target_scan_) {
       cancelled_ = token_->is_cancelled();
       return;
@@ -3877,7 +3960,8 @@ public:
       return;
     }
     cnori::PointCloud next = *target_scan_;
-    cnori::apply_global_transform_to_cloud(next, res_.transform, true);
+    cnori::apply_global_transform_to_cloud(
+        next, cnori::shown_global_matrix(shown_[2], next.global_shift, res_.transform), true);
     // Never commit after a cancel: the scan keeps its previous version.
     if (token_->is_cancelled()) {
       cancelled_ = true;
@@ -3907,6 +3991,7 @@ private:
   uint32_t target_scan_id_ = 0;
   cnori::CloudVersionPtr target_scan_;
   cnori::AlignConstraints constraints_;
+  std::array<cnori::EntityTransform, 3> shown_;  // BL-086: reference targets, aligned targets, scan
   cnori::PointPairAlignResult res_;
   cnori::CloudSummary updated_scan_;
   bool applied_scan_ = false;
@@ -3928,13 +4013,17 @@ Napi::Value AlignByTargetLabelsAsync(const Napi::CallbackInfo& info) {
     if (scan_id > 0) scan_c = cnori::CloudRegistry::global().get(scan_id);
   }
   const auto constraints = (info.Length() >= 4) ? parse_align_constraints(info[3]) : cnori::AlignConstraints{};
+  std::array<cnori::EntityTransform, 3> shown;
+  for (size_t i = 0; i < 3; ++i) {
+    if (!parse_entity_transform(info, 4 + i, shown[i])) return env.Null();
+  }
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!ref_c || !ali_c) {
     deferred.Reject(Napi::Error::New(env, "Reference or aligned target cloud ID not found").Value());
     return deferred.Promise();
   }
   auto* worker = new AlignTargetLabelsWorker(
-      env, std::move(ref_c), std::move(ali_c), scan_id, std::move(scan_c), constraints, deferred);
+      env, std::move(ref_c), std::move(ali_c), scan_id, std::move(scan_c), constraints, shown, deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -3948,6 +4037,7 @@ public:
       cnori::CloudVersionPtr ali,
       cnori::IcpOptions opts,
       bool apply_transform,
+      std::array<cnori::EntityTransform, 2> shown,
       uint32_t job_id,
       std::shared_ptr<cnori::CancellationToken> token,
       Napi::Promise::Deferred deferred)
@@ -3957,17 +4047,20 @@ public:
         ali_(std::move(ali)),
         opts_(opts),
         apply_transform_(apply_transform),
+        shown_(shown),
         job_id_(job_id),
         token_(std::move(token)),
         deferred_(deferred) {}
 
   void Execute() override {
     auto reporter = job_reporter(job_id_);
-    res_ = cnori::run_icp(*ref_, *ali_, opts_, token_.get(), &reporter);
+    res_ = cnori::run_icp(
+        *cnori::placed_as_shown(ref_, shown_[0]), *cnori::placed_as_shown(ali_, shown_[1]), opts_, token_.get(), &reporter);
     if (stop_before_commit(res_, token_)) return;
     if (apply_transform_) {
       cnori::PointCloud next = *ali_;
-      cnori::apply_global_transform_to_cloud(next, res_.transform, true);
+      cnori::apply_global_transform_to_cloud(
+          next, cnori::shown_global_matrix(shown_[1], next.global_shift, res_.transform), true);
       const std::string err = commit_cloud(ali_id_, ali_, std::move(next));
       if (!err.empty()) {
         res_.ok = false;
@@ -4014,6 +4107,7 @@ private:
   cnori::CloudVersionPtr ali_;
   cnori::IcpOptions opts_;
   bool apply_transform_;
+  std::array<cnori::EntityTransform, 2> shown_;  // BL-086: reference, aligned
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4054,6 +4148,8 @@ Napi::Value RunIcpAsync(const Napi::CallbackInfo& info) {
   const bool apply_tf = (info.Length() >= 4 && info[3].IsBoolean()) ? info[3].As<Napi::Boolean>().Value() : true;
   auto ref_c = cnori::CloudRegistry::global().get(ref_id);
   auto ali_c = cnori::CloudRegistry::global().get(ali_id);
+  std::array<cnori::EntityTransform, 2> shown;
+  if (!parse_entity_transform(info, 4, shown[0]) || !parse_entity_transform(info, 5, shown[1])) return env.Null();
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!ref_c || !ali_c) {
     deferred.Reject(Napi::Error::New(env, "Reference or aligned cloud ID not found").Value());
@@ -4061,7 +4157,7 @@ Napi::Value RunIcpAsync(const Napi::CallbackInfo& info) {
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new IcpWorker(env, std::move(ref_c), ali_id, std::move(ali_c), opts, apply_tf, job_id, std::move(token), deferred);
+  auto* worker = new IcpWorker(env, std::move(ref_c), ali_id, std::move(ali_c), opts, apply_tf, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4069,16 +4165,18 @@ Napi::Value RunIcpAsync(const Napi::CallbackInfo& info) {
 class C2CWorker : public Napi::AsyncWorker {
 public:
   C2CWorker(Napi::Env env, cnori::CloudVersionPtr ref, uint32_t cmp_id,
-            cnori::CloudVersionPtr cmp, cnori::C2COptions opts,
+            cnori::CloudVersionPtr cmp, cnori::C2COptions opts, std::array<cnori::EntityTransform, 2> shown,
             uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
       : Napi::AsyncWorker(env), ref_(std::move(ref)), cmp_id_(cmp_id), cmp_(std::move(cmp)),
-        opts_(opts), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
+        opts_(opts), shown_(shown), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
   void Execute() override {
     // The distance field is written into a private copy of the compared cloud (ADR-0002); the
     // reference is read from its own snapshot, so comparing a cloud with itself is safe too.
-    cnori::PointCloud next = *cmp_;
     auto reporter = job_reporter(job_id_);
-    res_ = cnori::compute_c2c_distance(*ref_, next, opts_, token_.get(), &reporter);
+    const auto ref = cnori::placed_as_shown(ref_, shown_[0]);
+    cnori::PointCloud next = with_fields_computed_as_shown(cmp_, shown_[1], [&](cnori::PointCloud& cmp) {
+      res_ = cnori::compute_c2c_distance(*ref, cmp, opts_, token_.get(), &reporter);
+    });
     if (!stop_before_commit(res_, token_)) {
       const std::string err = commit_cloud(cmp_id_, cmp_, std::move(next));
       if (!err.empty()) {
@@ -4109,6 +4207,7 @@ private:
   uint32_t cmp_id_;
   cnori::CloudVersionPtr cmp_;
   cnori::C2COptions opts_;
+  std::array<cnori::EntityTransform, 2> shown_;  // BL-086: reference, compared
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4140,6 +4239,8 @@ Napi::Value ComputeC2CDistanceAsync(const Napi::CallbackInfo& info) {
   }
   auto ref_c = cnori::CloudRegistry::global().get(ref_id);
   auto cmp_c = cnori::CloudRegistry::global().get(cmp_id);
+  std::array<cnori::EntityTransform, 2> shown;
+  if (!parse_entity_transform(info, 3, shown[0]) || !parse_entity_transform(info, 4, shown[1])) return env.Null();
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!ref_c || !cmp_c) {
     deferred.Reject(Napi::Error::New(env, "Reference or compared cloud ID not found").Value());
@@ -4147,7 +4248,7 @@ Napi::Value ComputeC2CDistanceAsync(const Napi::CallbackInfo& info) {
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new C2CWorker(env, std::move(ref_c), cmp_id, std::move(cmp_c), opts, job_id, std::move(token), deferred);
+  auto* worker = new C2CWorker(env, std::move(ref_c), cmp_id, std::move(cmp_c), opts, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4156,14 +4257,25 @@ class C2MWorker : public Napi::AsyncWorker {
 public:
   C2MWorker(Napi::Env env, uint32_t mesh_id, cnori::MeshVersionPtr mesh,
             uint32_t cmp_id, cnori::CloudVersionPtr cmp, cnori::C2MOptions opts,
+            std::array<cnori::EntityTransform, 2> shown,
             uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
       : Napi::AsyncWorker(env), mesh_id_(mesh_id), mesh_(std::move(mesh)), cmp_id_(cmp_id),
-        cmp_(std::move(cmp)), opts_(opts), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
+        cmp_(std::move(cmp)), opts_(opts), shown_(shown), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
   void Execute() override {
     // Mesh and BVH come as one consistent pair: the BVH is always built for exactly that version.
     auto reporter = job_reporter(job_id_);
     reporter.report(0.0f, "Building mesh BVH");
-    auto mb = cnori::CloudRegistry::global().get_mesh_with_bvh(mesh_id_, token_.get());
+    cnori::CloudRegistry::MeshWithBvh mb;
+    if (shown_[0]) {
+      auto mesh = std::make_shared<cnori::TriangleMesh>(*mesh_);
+      cnori::apply_global_transform_to_mesh(*mesh, cnori::shown_global_matrix(shown_[0], mesh->global_shift), true);
+      auto bvh = std::make_shared<cnori::MeshBvh>();
+      bvh->build(*mesh, token_.get());
+      mb.mesh = std::move(mesh);
+      mb.bvh = std::move(bvh);
+    } else {
+      mb = cnori::CloudRegistry::global().get_mesh_with_bvh(mesh_id_, token_.get());
+    }
     if (token_->is_cancelled()) {
       res_.cancelled = true;
       return;
@@ -4172,9 +4284,10 @@ public:
       res_.error = mb.mesh ? "Failed to build SAH BVH for mesh" : "Mesh ID not found";
       return;
     }
-    cnori::PointCloud next = *cmp_;
     cnori::ProgressReporter dist_progress = cnori::sub_progress(&reporter, 0.2f, 1.0f);
-    res_ = cnori::compute_c2m_distance(*mb.mesh, *mb.bvh, next, opts_, token_.get(), &dist_progress);
+    cnori::PointCloud next = with_fields_computed_as_shown(cmp_, shown_[1], [&](cnori::PointCloud& cmp) {
+      res_ = cnori::compute_c2m_distance(*mb.mesh, *mb.bvh, cmp, opts_, token_.get(), &dist_progress);
+    });
     if (!stop_before_commit(res_, token_)) {
       const std::string err = commit_cloud(cmp_id_, cmp_, std::move(next));
       if (!err.empty()) {
@@ -4206,6 +4319,7 @@ private:
   uint32_t cmp_id_;
   cnori::CloudVersionPtr cmp_;
   cnori::C2MOptions opts_;
+  std::array<cnori::EntityTransform, 2> shown_;  // BL-086: mesh, compared
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4230,6 +4344,8 @@ Napi::Value ComputeC2MDistanceAsync(const Napi::CallbackInfo& info) {
   }
   auto mesh = cnori::CloudRegistry::global().get_mesh(mesh_id);
   auto cmp = cnori::CloudRegistry::global().get(cmp_id);
+  std::array<cnori::EntityTransform, 2> shown;
+  if (!parse_entity_transform(info, 3, shown[0]) || !parse_entity_transform(info, 4, shown[1])) return env.Null();
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!mesh || !cmp) {
     deferred.Reject(Napi::Error::New(env, "Mesh ID or compared cloud ID not found").Value());
@@ -4237,7 +4353,7 @@ Napi::Value ComputeC2MDistanceAsync(const Napi::CallbackInfo& info) {
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new C2MWorker(env, mesh_id, std::move(mesh), cmp_id, std::move(cmp), opts, job_id, std::move(token), deferred);
+  auto* worker = new C2MWorker(env, mesh_id, std::move(mesh), cmp_id, std::move(cmp), opts, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4245,14 +4361,16 @@ Napi::Value ComputeC2MDistanceAsync(const Napi::CallbackInfo& info) {
 class M3C2Worker : public Napi::AsyncWorker {
 public:
   M3C2Worker(Napi::Env env, uint32_t c1_id, cnori::CloudVersionPtr c1,
-             cnori::CloudVersionPtr c2, cnori::M3C2Options opts,
+             cnori::CloudVersionPtr c2, cnori::M3C2Options opts, std::array<cnori::EntityTransform, 2> shown,
              uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
       : Napi::AsyncWorker(env), c1_id_(c1_id), c1_(std::move(c1)), c2_(std::move(c2)),
-        opts_(opts), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
+        opts_(opts), shown_(shown), job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
   void Execute() override {
-    cnori::PointCloud next = *c1_;
     auto reporter = job_reporter(job_id_);
-    res_ = cnori::compute_m3c2_distance(next, *c2_, opts_, token_.get(), &reporter);
+    const auto c2 = cnori::placed_as_shown(c2_, shown_[1]);
+    cnori::PointCloud next = with_fields_computed_as_shown(c1_, shown_[0], [&](cnori::PointCloud& c1) {
+      res_ = cnori::compute_m3c2_distance(c1, *c2, opts_, token_.get(), &reporter);
+    });
     if (!stop_before_commit(res_, token_)) {
       const std::string err = commit_cloud(c1_id_, c1_, std::move(next));
       if (!err.empty()) {
@@ -4283,6 +4401,7 @@ private:
   cnori::CloudVersionPtr c1_;
   cnori::CloudVersionPtr c2_;
   cnori::M3C2Options opts_;
+  std::array<cnori::EntityTransform, 2> shown_;  // BL-086: cloud 1, cloud 2
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4310,6 +4429,8 @@ Napi::Value ComputeM3C2DistanceAsync(const Napi::CallbackInfo& info) {
   }
   auto c1 = cnori::CloudRegistry::global().get(c1_id);
   auto c2 = cnori::CloudRegistry::global().get(c2_id);
+  std::array<cnori::EntityTransform, 2> shown;
+  if (!parse_entity_transform(info, 3, shown[0]) || !parse_entity_transform(info, 4, shown[1])) return env.Null();
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!c1 || !c2) {
     deferred.Reject(Napi::Error::New(env, "Cloud 1 or Cloud 2 ID not found").Value());
@@ -4317,7 +4438,7 @@ Napi::Value ComputeM3C2DistanceAsync(const Napi::CallbackInfo& info) {
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new M3C2Worker(env, c1_id, std::move(c1), std::move(c2), opts, job_id, std::move(token), deferred);
+  auto* worker = new M3C2Worker(env, c1_id, std::move(c1), std::move(c2), opts, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4396,6 +4517,28 @@ Napi::Value SaveE57MultiAsync(const Napi::CallbackInfo& info) {
   return deferred.Promise();
 }
 
+/// Sets `localBounds`, `vertices` and `lineIndices` on `o`.
+void set_line_geometry(Napi::Env env, Napi::Object& o, const cnori::PolylineGpuBuffers& g) {
+  Napi::Object b = Napi::Object::New(env);
+  b.Set("valid", Napi::Boolean::New(env, g.bounds_valid));
+  b.Set("minX", Napi::Number::New(env, g.bounds_min[0]));
+  b.Set("minY", Napi::Number::New(env, g.bounds_min[1]));
+  b.Set("minZ", Napi::Number::New(env, g.bounds_min[2]));
+  b.Set("maxX", Napi::Number::New(env, g.bounds_max[0]));
+  b.Set("maxY", Napi::Number::New(env, g.bounds_max[1]));
+  b.Set("maxZ", Napi::Number::New(env, g.bounds_max[2]));
+  o.Set("localBounds", b);
+  // In-sandbox buffers (Electron forbids external ones), filled with one copy each.
+  const size_t vbytes = g.vertices.size() * sizeof(float);
+  Napi::ArrayBuffer vab = Napi::ArrayBuffer::New(env, vbytes);
+  if (vbytes > 0) std::memcpy(vab.Data(), g.vertices.data(), vbytes);
+  o.Set("vertices", Napi::Float32Array::New(env, g.vertices.size(), vab, 0));
+  const size_t ibytes = g.line_indices.size() * sizeof(uint32_t);
+  Napi::ArrayBuffer iab = Napi::ArrayBuffer::New(env, ibytes);
+  if (ibytes > 0) std::memcpy(iab.Data(), g.line_indices.data(), ibytes);
+  o.Set("lineIndices", Napi::Uint32Array::New(env, g.line_indices.size(), iab, 0));
+}
+
 class LoadVectorWorker : public JobWorker {
 public:
   LoadVectorWorker(Napi::Env env, std::string path, std::optional<std::array<double, 3>> shift,
@@ -4425,27 +4568,10 @@ public:
     Napi::Array sh = Napi::Array::New(env, 3);
     for (uint32_t a = 0; a < 3; ++a) sh.Set(a, Napi::Number::New(env, gpu_.global_shift[a]));
     o.Set("globalShift", sh);
-    Napi::Object b = Napi::Object::New(env);
-    b.Set("valid", Napi::Boolean::New(env, gpu_.bounds_valid));
-    b.Set("minX", Napi::Number::New(env, gpu_.bounds_min[0]));
-    b.Set("minY", Napi::Number::New(env, gpu_.bounds_min[1]));
-    b.Set("minZ", Napi::Number::New(env, gpu_.bounds_min[2]));
-    b.Set("maxX", Napi::Number::New(env, gpu_.bounds_max[0]));
-    b.Set("maxY", Napi::Number::New(env, gpu_.bounds_max[1]));
-    b.Set("maxZ", Napi::Number::New(env, gpu_.bounds_max[2]));
-    o.Set("localBounds", b);
     Napi::Array layers = Napi::Array::New(env, gpu_.layers.size());
     for (size_t i = 0; i < gpu_.layers.size(); ++i) layers.Set(static_cast<uint32_t>(i), Napi::String::New(env, gpu_.layers[i]));
     o.Set("layers", layers);
-    // In-sandbox buffers (Electron forbids external ones), filled with one copy each.
-    const size_t vbytes = gpu_.vertices.size() * sizeof(float);
-    Napi::ArrayBuffer vab = Napi::ArrayBuffer::New(env, vbytes);
-    if (vbytes > 0) std::memcpy(vab.Data(), gpu_.vertices.data(), vbytes);
-    o.Set("vertices", Napi::Float32Array::New(env, gpu_.vertices.size(), vab, 0));
-    const size_t ibytes = gpu_.line_indices.size() * sizeof(uint32_t);
-    Napi::ArrayBuffer iab = Napi::ArrayBuffer::New(env, ibytes);
-    if (ibytes > 0) std::memcpy(iab.Data(), gpu_.line_indices.data(), ibytes);
-    o.Set("lineIndices", Napi::Uint32Array::New(env, gpu_.line_indices.size(), iab, 0));
+    set_line_geometry(env, o, gpu_);
     deferred_.Resolve(o);
   }
 private:
@@ -4485,6 +4611,89 @@ Napi::Value LoadVectorPolylinesAsync(const Napi::CallbackInfo& info) {
   }
   auto deferred = Napi::Promise::Deferred::New(env);
   auto* worker = new LoadVectorWorker(env, info[0].As<Napi::String>().Utf8Value(), shift, deferred);
+  worker->Queue();
+  return deferred.Promise();
+}
+
+/// BL-121: writes a polyline item's geometry as a project asset. The arrays stay referenced (not
+/// copied) while the worker reads them; in the native host nothing else holds them.
+class SaveLineGeometryWorker : public JobWorker {
+public:
+  SaveLineGeometryWorker(Napi::Env env, Napi::Float32Array vertices, Napi::Uint32Array indices, std::string path,
+                         Napi::Promise::Deferred deferred)
+      : JobWorker(env, deferred), vertices_(vertices.Data(), vertices.ElementLength()),
+        indices_(indices.Data(), indices.ElementLength()), path_(std::move(path)),
+        vertices_ref_(Napi::Persistent(vertices.As<Napi::Object>())),
+        indices_ref_(Napi::Persistent(indices.As<Napi::Object>())) {}
+  void Execute() override {
+    const double t0 = cnori::now_seconds();
+    auto reporter = job_reporter(job_id_);
+    res_ = run_write(token_, &reporter, [&](std::string* err, const cnori::CancellationToken* c, cnori::ProgressReporter* r) {
+      return cnori::save_line_geometry(vertices_, indices_, path_, err, c, r);
+    });
+    elapsed_ms_ = (cnori::now_seconds() - t0) * 1000.0;
+  }
+  void Resolve(Napi::Env env) override {
+    if (!res_.ok) return reject(env, failure_message(res_, "Saving polylines"));
+    Napi::Object o = Napi::Object::New(env);
+    o.Set("ok", Napi::Boolean::New(env, true));
+    o.Set("elapsedMs", Napi::Number::New(env, elapsed_ms_));
+    deferred_.Resolve(o);
+  }
+private:
+  std::span<const float> vertices_;
+  std::span<const uint32_t> indices_;
+  std::string path_;
+  Napi::ObjectReference vertices_ref_, indices_ref_;
+  WriteOutcome res_;
+  double elapsed_ms_ = 0.0;
+};
+
+/// saveLineGeometryAsync(vertices: Float32Array, lineIndices: Uint32Array, path)
+Napi::Value SaveLineGeometryAsync(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  const auto is_array = [&](size_t i, napi_typedarray_type type) {
+    return info.Length() > i && info[i].IsTypedArray() && info[i].As<Napi::TypedArray>().TypedArrayType() == type;
+  };
+  if (!is_array(0, napi_float32_array) || !is_array(1, napi_uint32_array) || info.Length() < 3 || !info[2].IsString()) {
+    Napi::TypeError::New(env, "Expected (vertices: Float32Array, lineIndices: Uint32Array, filePath)").ThrowAsJavaScriptException();
+    return env.Null();
+  }
+  auto deferred = Napi::Promise::Deferred::New(env);
+  auto* worker = new SaveLineGeometryWorker(env, info[0].As<Napi::Float32Array>(), info[1].As<Napi::Uint32Array>(),
+                                            info[2].As<Napi::String>().Utf8Value(), deferred);
+  worker->Queue();
+  return deferred.Promise();
+}
+
+class LoadLineGeometryWorker : public JobWorker {
+public:
+  LoadLineGeometryWorker(Napi::Env env, std::string path, Napi::Promise::Deferred deferred)
+      : JobWorker(env, deferred), path_(std::move(path)) {}
+  void Execute() override {
+    auto reporter = job_reporter(job_id_);
+    res_ = cnori::load_line_geometry(path_, token_.get(), &reporter);
+  }
+  void Resolve(Napi::Env env) override {
+    if (!res_.ok) return reject(env, failure_message(res_, "Loading polylines"));
+    Napi::Object o = Napi::Object::New(env);
+    set_line_geometry(env, o, res_.geometry);
+    deferred_.Resolve(o);
+  }
+private:
+  std::string path_;
+  cnori::LineGeometryResult res_;
+};
+
+/// loadLineGeometryAsync(path) -> { vertices, lineIndices, localBounds }
+Napi::Value LoadLineGeometryAsync(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsString()) {
+    Napi::TypeError::New(env, "Expected filePath").ThrowAsJavaScriptException();
+    return env.Null();
+  }
+  auto deferred = Napi::Promise::Deferred::New(env);
+  auto* worker = new LoadLineGeometryWorker(env, info[0].As<Napi::String>().Utf8Value(), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4586,12 +4795,14 @@ Napi::Value RunCsfAsync(const Napi::CallbackInfo& info) {
 class RasterizeWorker : public Napi::AsyncWorker {
 public:
   RasterizeWorker(Napi::Env env, cnori::CloudVersionPtr cloud, cnori::RasterizeParams params,
-                  uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
-      : Napi::AsyncWorker(env), cloud_(std::move(cloud)), params_(params),
+                  cnori::EntityTransform shown, uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
+      : Napi::AsyncWorker(env), cloud_(std::move(cloud)), params_(params), shown_(shown),
         job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
   void Execute() override {
     auto reporter = job_reporter(job_id_);
-    res_ = cnori::rasterize_cloud(*cloud_, params_, token_.get(), &reporter);
+    // BL-125: the raster, its cloud and mesh, and later GeoTIFF / contour files lie where the scene shows the cloud.
+    const auto placed = cnori::placed_as_shown(cloud_, shown_);
+    res_ = cnori::rasterize_cloud(*placed, params_, token_.get(), &reporter);
     if (!stop_before_commit(res_, token_)) {
       width_ = res_.grid.width;
       height_ = res_.grid.height;
@@ -4630,6 +4841,7 @@ public:
     o.Set("maxHeight", Napi::Number::New(env, max_h_));
     o.Set("validCells", Napi::Number::New(env, static_cast<double>(valid_cells_)));
     o.Set("contourCount", Napi::Number::New(env, static_cast<double>(contour_count_)));
+    o.Set("contourLevelsSkipped", Napi::Number::New(env, static_cast<double>(res_.contour_levels_skipped)));
     o.Set("elapsedMs", Napi::Number::New(env, res_.elapsed_ms));
     if (!hillshade_rgba_.empty()) {
       auto ab = Napi::ArrayBuffer::New(env, hillshade_rgba_.size());
@@ -4647,6 +4859,7 @@ public:
 private:
   cnori::CloudVersionPtr cloud_;
   cnori::RasterizeParams params_;
+  cnori::EntityTransform shown_;  // BL-125
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4663,7 +4876,7 @@ private:
 Napi::Value RasterizeCloudAsync(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   if (info.Length() < 1 || !info[0].IsNumber()) {
-    Napi::TypeError::New(env, "Expected (cloudId, params?)").ThrowAsJavaScriptException();
+    Napi::TypeError::New(env, "Expected (cloudId, params?, transform?)").ThrowAsJavaScriptException();
     return env.Null();
   }
   auto cloud = cnori::CloudRegistry::global().get(info[0].As<Napi::Number>().Uint32Value());
@@ -4688,9 +4901,11 @@ Napi::Value RasterizeCloudAsync(const Napi::CallbackInfo& info) {
     if (o.Has("contourInterval")) params.contour_interval = o.Get("contourInterval").ToNumber().DoubleValue();
     if (o.Has("contourStart") && o.Get("contourStart").IsNumber()) params.contour_start = o.Get("contourStart").ToNumber().DoubleValue();
   }
+  cnori::EntityTransform shown;
+  if (!parse_entity_transform(info, 2, shown)) return env.Null();
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new RasterizeWorker(env, std::move(cloud), params, job_id, std::move(token), deferred);
+  auto* worker = new RasterizeWorker(env, std::move(cloud), params, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -4751,7 +4966,8 @@ public:
     const double t0 = cnori::now_seconds();
     auto reporter = job_reporter(job_id_);
     auto extract_progress = cnori::sub_progress(&reporter, 0.0f, 0.5f);
-    auto polylines = cnori::extract_contours(*grid_, interval_, start_elev_, token_.get(), &extract_progress);
+    auto polylines = cnori::extract_contours(*grid_, interval_, start_elev_, token_.get(), &extract_progress,
+                                             &levels_skipped_);
     if (token_->is_cancelled()) {
       res_.cancelled = true;
       elapsed_ms_ = (cnori::now_seconds() - t0) * 1000.0;
@@ -4769,12 +4985,14 @@ public:
     Napi::Object o = Napi::Object::New(env);
     o.Set("ok", Napi::Boolean::New(env, true));
     o.Set("contourCount", Napi::Number::New(env, static_cast<double>(count_)));
+    o.Set("contourLevelsSkipped", Napi::Number::New(env, static_cast<double>(levels_skipped_)));
     o.Set("elapsedMs", Napi::Number::New(env, elapsed_ms_));
     deferred_.Resolve(o);
   }
 private:
   cnori::RasterPtr grid_;
   double interval_, start_elev_;  // start: absolute (H-32)
+  uint64_t levels_skipped_ = 0;   // BL-033
   std::string path_;
   size_t count_ = 0;
   WriteOutcome res_;
@@ -4806,12 +5024,15 @@ class Volume2d5Worker : public Napi::AsyncWorker {
 public:
   Volume2d5Worker(Napi::Env env, cnori::CloudVersionPtr ground,
                   cnori::CloudVersionPtr ceil_c, cnori::Volume2d5Params params,
+                  std::array<cnori::EntityTransform, 2> shown,
                   uint32_t job_id, std::shared_ptr<cnori::CancellationToken> token, Napi::Promise::Deferred deferred)
-      : Napi::AsyncWorker(env), ground_(std::move(ground)), ceil_(std::move(ceil_c)), params_(params),
+      : Napi::AsyncWorker(env), ground_(std::move(ground)), ceil_(std::move(ceil_c)), params_(params), shown_(shown),
         job_id_(job_id), token_(std::move(token)), deferred_(deferred) {}
   void Execute() override {
     auto reporter = job_reporter(job_id_);
-    res_ = cnori::compute_volume_2d5(ground_.get(), *ceil_, params_, token_.get(), &reporter);
+    const auto ground = cnori::placed_as_shown(ground_, shown_[0]);
+    const auto ceil_c = cnori::placed_as_shown(ceil_, shown_[1]);
+    res_ = cnori::compute_volume_2d5(ground.get(), *ceil_c, params_, token_.get(), &reporter);
     if (!stop_before_commit(res_, token_)) {
       raster_id_ = cnori::CloudRegistry::global().add_raster(std::move(res_.diff_grid));
       if (res_.has_diff_cloud) {
@@ -4857,6 +5078,7 @@ public:
 private:
   cnori::CloudVersionPtr ground_, ceil_;
   cnori::Volume2d5Params params_;
+  std::array<cnori::EntityTransform, 2> shown_;  // BL-086: ground, ceil
   uint32_t job_id_;
   std::shared_ptr<cnori::CancellationToken> token_;
   Napi::Promise::Deferred deferred_;
@@ -4877,6 +5099,8 @@ Napi::Value ComputeVolume2d5Async(const Napi::CallbackInfo& info) {
     ground = cnori::CloudRegistry::global().get(info[0].As<Napi::Number>().Uint32Value());
   }
   auto ceil_c = cnori::CloudRegistry::global().get(info[1].As<Napi::Number>().Uint32Value());
+  std::array<cnori::EntityTransform, 2> shown;
+  if (!parse_entity_transform(info, 3, shown[0]) || !parse_entity_transform(info, 4, shown[1])) return env.Null();
   auto deferred = Napi::Promise::Deferred::New(env);
   if (!ceil_c) {
     deferred.Reject(Napi::Error::New(env, "Ceil cloud ID not found").Value());
@@ -4893,10 +5117,11 @@ Napi::Value ComputeVolume2d5Async(const Napi::CallbackInfo& info) {
     if (o.Has("constantPlaneZ")) params.constant_plane_z = o.Get("constantPlaneZ").ToNumber().DoubleValue();
     if (o.Has("generateDiffCloud")) params.generate_diff_cloud = o.Get("generateDiffCloud").ToBoolean().Value();
     if (o.Has("generateDiffMesh")) params.generate_diff_mesh = o.Get("generateDiffMesh").ToBoolean().Value();
+    if (o.Get("unit").IsString()) params.unit = o.Get("unit").As<Napi::String>().Utf8Value();
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
-  auto* worker = new Volume2d5Worker(env, std::move(ground), std::move(ceil_c), params, job_id, std::move(token), deferred);
+  auto* worker = new Volume2d5Worker(env, std::move(ground), std::move(ceil_c), params, shown, job_id, std::move(token), deferred);
   worker->Queue();
   return deferred.Promise();
 }
@@ -5221,6 +5446,7 @@ Napi::Value ExtractFacetsAsync(const Napi::CallbackInfo& info) {
     if (o.Has("minPoints")) p.min_points = static_cast<size_t>(o.Get("minPoints").ToNumber().Int64Value());
     if (o.Has("maxEdgeLength")) p.max_edge_length = o.Get("maxEdgeLength").ToNumber().FloatValue();
     if (o.Has("generateMesh")) p.generate_mesh = o.Get("generateMesh").ToBoolean().Value();
+    if (o.Get("unit").IsString()) p.unit = o.Get("unit").As<Napi::String>().Utf8Value();
   }
   std::shared_ptr<cnori::CancellationToken> token;
   const uint32_t job_id = acquire_job(token);
@@ -5418,9 +5644,21 @@ Napi::Value LabelConnectedSurfacesAsync(const Napi::CallbackInfo& info) {
   return deferred.Promise();
 }
 
+/// 12.1a: setIdBase(base) — called once by the engine host, before anything is loaded.
+Napi::Value SetIdBase(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 1 || !info[0].IsNumber()) {
+    Napi::TypeError::New(env, "Expected (base)").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  cnori::CloudRegistry::global().set_id_base(info[0].As<Napi::Number>().Uint32Value());
+  return env.Undefined();
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // Phase 0
   exports.Set("getSystemInfo", Napi::Function::New(env, GetSystemInfo));
+  exports.Set("setIdBase", Napi::Function::New(env, SetIdBase));
   exports.Set("computeMinMax", Napi::Function::New(env, ComputeMinMax));
   exports.Set("createZeroCopyTestSpiral", Napi::Function::New(env, CreateZeroCopyTestSpiral));
   exports.Set("testSpiralAsync", Napi::Function::New(env, TestSpiralAsync));
@@ -5481,6 +5719,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("createDemoMesh", Napi::Function::New(env, CreateDemoMesh));
   exports.Set("removeMesh", Napi::Function::New(env, RemoveMesh));
   exports.Set("applyTransformToMesh", Napi::Function::New(env, ApplyTransformToMesh));
+  exports.Set("moveMesh", Napi::Function::New(env, MoveMesh));
   exports.Set("getMeshBuffers", Napi::Function::New(env, GetMeshBuffers));
   exports.Set("samplePointsOnMeshAsync", Napi::Function::New(env, SamplePointsOnMeshAsync));
   exports.Set("alignPointPairs", Napi::Function::New(env, AlignPointPairs));
@@ -5492,6 +5731,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // Phase 7
   exports.Set("saveE57MultiAsync", Napi::Function::New(env, SaveE57MultiAsync));
   exports.Set("loadVectorPolylinesAsync", Napi::Function::New(env, LoadVectorPolylinesAsync));
+  exports.Set("saveLineGeometryAsync", Napi::Function::New(env, SaveLineGeometryAsync));
+  exports.Set("loadLineGeometryAsync", Napi::Function::New(env, LoadLineGeometryAsync));
   exports.Set("runCsfAsync", Napi::Function::New(env, RunCsfAsync));
   exports.Set("rasterizeCloudAsync", Napi::Function::New(env, RasterizeCloudAsync));
   exports.Set("exportGeoTiffAsync", Napi::Function::New(env, ExportGeoTiffAsync));

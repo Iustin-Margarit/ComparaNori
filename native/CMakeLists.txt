@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(cnori_native VERSION 0.1.0 LANGUAGES CXX)
+project(cnori_native VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ set(CNORI_CORE_SOURCES
   src/io/mesh_io.cpp
   src/io/e57_pcd_io.cpp
   src/io/vector_io.cpp
+  src/io/scalar_columns.cpp
   src/spatial/octree_builder.cpp
   src/spatial/gpu_tile.cpp
   src/spatial/cnori_cache.cpp
@@ -177,6 +178,7 @@ if(EXISTS "${NODE_API_HEADERS_DIR}/include/node_api.h" AND EXISTS "${NODE_ADDON_
   target_compile_definitions(cnori_native PRIVATE
     NAPI_VERSION=9
     NODE_ADDON_API_CPP_EXCEPTIONS
+    CNORI_VERSION="${PROJECT_VERSION}"  # shown in Help > About; a test compares it with package.json
   )
 
   set_target_properties(cnori_native PROPERTIES
@@ -270,6 +272,8 @@ if(CNORI_BUILD_TESTS)
     tests/test_las_e57_scalars.cpp
     tests/test_e57_bl056.cpp
     tests/test_operator_outputs_bl112.cpp
+    tests/test_shown_position_bl086.cpp
+    tests/test_scalar_fields_bl118.cpp
   )
   target_link_libraries(cnori_tests PRIVATE cnori_core Catch2::Catch2WithMain)
   target_compile_definitions(cnori_tests PRIVATE CNORI_REPO_ROOT_STR="${CNORI_REPO_ROOT_CMAKE}")

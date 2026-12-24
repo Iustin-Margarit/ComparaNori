@@ -8,7 +8,7 @@ const read = (p: string) => readFileSync(resolve(__dirname, '..', p), 'utf-8');
 describe('11.0d CloudCompare parity fixes (Volume LeaveEmpty + M3C2 + GeoReconPanel)', () => {
   it('GeoReconPanel filters hidden clouds with operatorClouds and defaults Volume emptyFill to leaveEmpty', () => {
     const src = read('src/ui/components/GeoReconPanel.tsx');
-    expect(src).toMatch(/import \{ operatorClouds \} from '\.\/pairPicker'/);
+    expect(src).toMatch(/import \{ operatorClouds, .*\} from '\.\/pairPicker'/);
     expect(src).toMatch(/useState<EmptyCellFillType>\('leaveEmpty'\)/);
     expect(src).toMatch(/emptyFill:\s*volEmptyFill/);
   });

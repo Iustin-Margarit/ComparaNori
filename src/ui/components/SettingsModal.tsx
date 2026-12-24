@@ -6,7 +6,9 @@ import {
   LayoutGrid,
   Monitor,
   Palette,
+  Pipette,
   RotateCcw,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -17,7 +19,8 @@ import {
   THEME_BY_ID,
   THEME_LIST,
   VIEWPORT_BG_LIST,
-  isLightTheme,
+  accentHexIn,
+  customAccentMeta,
   useUiPrefsStore,
   type AccentMeta,
   type ThemeMeta,
@@ -25,7 +28,9 @@ import {
 } from '@ui/stores/uiPrefsStore';
 import { requestViewportRemount } from '@ui/actions/workspaceActions';
 import { SegmentedControl, SliderField, ToggleSwitch } from '@ui/components/ui';
-import { AppearancePreview, contrastGrade, contrastRatio, themeSwatchVars } from './AppearancePreview';
+import { AssistantSettingsTab } from './AssistantSettingsTab';
+import { accentVars, contrastRatio } from '@ui/accent';
+import { AppearancePreview, contrastGrade, themeSwatchVars } from './AppearancePreview';
 
 export interface SettingsModalProps {
   onResetLayout: () => void;
@@ -63,8 +68,6 @@ function rgbCss(rgb: readonly [number, number, number]): string {
   return `rgb(${Math.round(rgb[0] * 255)}, ${Math.round(rgb[1] * 255)}, ${Math.round(rgb[2] * 255)})`;
 }
 
-const accentHexOn = (accent: AccentMeta, light: boolean): string => (light ? accent.lightHex : accent.darkHex);
-
 /** Top and bottom colour of a 3D background; "Match UI Theme" takes them from the theme. */
 const bgColors = (bg: ViewportBgMeta, theme: ThemeMeta): [string, string] =>
   bg.id === 'match-theme' ? [rgbCss(theme.bgTop), rgbCss(theme.bgBottom)] : [bg.cssTop, bg.cssBottom];
@@ -84,6 +87,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
   const theme = useUiPrefsStore((s) => s.theme);
   const accent = useUiPrefsStore((s) => s.accent);
+  const customAccent = useUiPrefsStore((s) => s.customAccent);
   const density = useUiPrefsStore((s) => s.density);
   const viewportBgPreset = useUiPrefsStore((s) => s.viewportBgPreset);
   const showTelemetryHud = useUiPrefsStore((s) => s.showTelemetryHud);
@@ -92,6 +96,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
   const setTheme = useUiPrefsStore((s) => s.setTheme);
   const setAccent = useUiPrefsStore((s) => s.setAccent);
+  const setCustomAccent = useUiPrefsStore((s) => s.setCustomAccent);
   const setDensity = useUiPrefsStore((s) => s.setDensity);
   const setViewportBgPreset = useUiPrefsStore((s) => s.setViewportBgPreset);
   const setShowTelemetryHud = useUiPrefsStore((s) => s.setShowTelemetryHud);
@@ -140,16 +145,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
 
   if (!open) return null;
 
-  const light = isLightTheme(theme);
-  const activeAccentMeta = ACCENT_LIST.find((a) => a.id === accent) ?? ACCENT_LIST[0];
-  const activeAccentHex = accentHexOn(activeAccentMeta, light);
   const activeThemeMeta = THEME_BY_ID[theme];
+  const ownAccent = customAccentMeta(customAccent);
+  const ownAccentHex = accentHexIn(ownAccent, activeThemeMeta);
+  const activeAccentMeta = accent === 'custom' ? ownAccent : (ACCENT_LIST.find((a) => a.id === accent) ?? ACCENT_LIST[0]);
+  const activeAccentHex = accentHexIn(activeAccentMeta, activeThemeMeta);
   const activeBgMeta = VIEWPORT_BG_LIST.find((b) => b.id === viewportBgPreset) ?? VIEWPORT_BG_LIST[0];
 
   const shownTheme = peek?.theme ?? activeThemeMeta;
   const shownBg = peek?.bg ?? activeBgMeta;
-  const shownAccent = peek?.accent ?? activeAccentMeta;
-  const shownAccentHex = accentHexOn(shownAccent, shownTheme.isLight);
+  // The own colour changes while the pointer is on its tile, so the peek only says that it is that one.
+  const shownAccent = peek?.accent?.id === 'custom' ? ownAccent : (peek?.accent ?? activeAccentMeta);
+  const shownAccentHex = accentHexIn(shownAccent, shownTheme);
   const shownBgColors = bgColors(shownBg, shownTheme);
   const textContrast = contrastRatio(shownTheme.swatchText, shownTheme.swatchPanel);
   const peekProps = (p: Peek) => ({
@@ -198,6 +205,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                 { id: 'appearance', label: 'Appearance', icon: <Palette size={14} /> },
                 { id: 'rendering', label: 'Rendering & GPU', icon: <Monitor size={14} /> },
                 { id: 'memory', label: 'Memory & Data', icon: <Database size={14} /> },
+                { id: 'assistant', label: 'AI Server', icon: <Sparkles size={14} /> },
                 { id: 'shortcuts', label: 'Shortcuts', icon: <Keyboard size={14} /> },
               ] as const
             ).map((item) => (
@@ -228,7 +236,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                           key={t.id}
                           type="button"
                           className="theme-chip"
-                          style={themeSwatchVars(t, accentHexOn(activeAccentMeta, t.isLight))}
+                          style={themeSwatchVars(t, accentHexIn(activeAccentMeta, t))}
                           title={t.description}
                           aria-pressed={t.id === theme}
                           onClick={() => setTheme(t.id)}
@@ -239,7 +247,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                             <i style={{ background: t.swatchApp }} />
                             <i style={{ background: t.swatchSurface }} />
                             <i style={{ background: t.swatchText }} />
-                            <i style={{ background: accentHexOn(activeAccentMeta, t.isLight) }} />
+                            <i style={{ background: accentHexIn(activeAccentMeta, t) }} />
                           </span>
                         </button>
                       ))}
@@ -251,7 +259,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                       Accent
                       <span className="settings-group-value">
                         {shownAccent.name}
-                        <span className="mono">{shownAccentHex}</span>
+                        <span className="mono">{shownAccentHex.toUpperCase()}</span>
                       </span>
                     </div>
                     <div className="accent-row">
@@ -260,7 +268,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                           key={a.id}
                           type="button"
                           className="accent-chip"
-                          style={{ background: accentHexOn(a, light) }}
+                          style={{ background: accentHexIn(a, activeThemeMeta) }}
                           title={a.name}
                           aria-label={a.name}
                           aria-pressed={accent === a.id}
@@ -268,6 +276,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                           {...peekProps({ accent: a })}
                         />
                       ))}
+                      <label
+                        className={`accent-chip accent-own${accent === 'custom' ? ' on' : ''}`}
+                        style={{ background: ownAccentHex, color: accentVars(ownAccentHex, activeThemeMeta.isLight)['--accent-fg'] }}
+                        title="Pick your own color"
+                        {...peekProps({ accent: ownAccent })}
+                      >
+                        <Pipette size={13} />
+                        <input
+                          type="color"
+                          aria-label={`Custom accent color${accent === 'custom' ? ', in use' : ''}`}
+                          value={customAccent}
+                          onClick={() => setAccent('custom')}
+                          onChange={(e) => setCustomAccent(e.target.value)}
+                        />
+                      </label>
                     </div>
                   </div>
 
@@ -499,6 +522,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ onResetLayout }) =
                 </div>
               </>
             )}
+
+            {tab === 'assistant' && <AssistantSettingsTab />}
 
             {tab === 'shortcuts' && (
               <div className="settings-group">

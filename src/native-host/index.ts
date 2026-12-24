@@ -36,8 +36,13 @@ function main(): void {
     setTimeout(() => process.exit(1), 50);
     return;
   }
+  // 12.1a: before anything is loaded, so no id of a crashed engine can name an object of this one.
+  native.setIdBase(Number(process.env.CNORI_ID_BASE) || 0);
   // H-27b3: main creates the cache folder and passes it in the environment.
-  const server = createEngineServer(native, { cacheDir: process.env.CNORI_CACHE_DIR || undefined });
+  const server = createEngineServer(native, {
+    cacheDir: process.env.CNORI_CACHE_DIR || undefined,
+    onWriting: (active) => sendToMain({ kind: 'writing', active }),
+  });
 
   process.parentPort.on('message', (ev) => {
     const msg = ev.data as HostControlRequest;
@@ -49,6 +54,9 @@ function main(): void {
       case 'revoke-all':
         server.revokeAll();
         sendToMain({ kind: 'ack', reqId: msg.reqId });
+        break;
+      case 'stop-writing':
+        server.stopWriting();
         break;
       case 'attach-renderer': {
         const port = ev.ports[0];

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
+import { installDescribeTip } from './actions/assistantActions';
 import {
   DockviewReact,
   type DockviewApi,
@@ -11,9 +12,11 @@ import { useSceneStore, buildTrsMatrix4 } from '@ui/stores/sceneStore';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import {
   isLightTheme,
+  LAYOUT_STORAGE_KEY,
   useUiPrefsStore,
   type WorkbenchId,
 } from '@ui/stores/uiPrefsStore';
+import { offerTutorial } from '@ui/stores/tutorialStore';
 import { installFeedback } from '@ui/feedback';
 import { installTaskbarProgress } from '@ui/taskbarProgress';
 import { runGpuBench } from '@ui/gpuBench';
@@ -28,6 +31,7 @@ import {
   requestViewportRemount,
   getViewportReadyEpochMs,
 } from '@ui/actions/workspaceActions';
+import { engineRestartedNote } from '@ui/actions/lostItemActions';
 import { saveProjectAction, trackAnnotationEdits } from '@ui/actions/projectActions';
 import { handleAppKeyDown } from '@ui/shortcuts';
 import {
@@ -59,9 +63,10 @@ import { MainToolbar } from '@ui/components/MainToolbar';
 import { StatusBar } from '@ui/components/StatusBar';
 import { ConsoleDrawer } from '@ui/components/ConsoleDrawer';
 import { FileDropLayer } from '@ui/components/FileDropLayer';
+import { PipelinePanel } from '@ui/components/PipelinePanel';
+import { FlythroughPanel } from '@ui/components/FlythroughPanel';
+import { TutorialLayer } from '@ui/components/Tutorial';
 import { ToastHost } from '@ui/components/ui';
-
-const LAYOUT_STORAGE_KEY = 'cnori.dockview.layout.v9';
 
 /** Unified right-side Workbench host driven cleanly by TitleBar tabs (eliminates redundant Dockview tab clutter). */
 const WorkbenchHost: React.FC = () => {
@@ -79,6 +84,8 @@ const PANEL_COMPONENTS: Record<string, React.FunctionComponent<IDockviewPanelPro
   inspector: () => <InspectorPanel />,
   scalarHistogram: () => <ScalarHistogramPanel />,
   tools: () => <ToolsPanel />,
+  pipeline: () => <PipelinePanel />,
+  video: () => <FlythroughPanel />,
   processing: () => <ProcessingPanel />,
   registrationCompare: () => <RegistrationComparePanel />,
   geoRecon: () => <GeoReconPanel />,
@@ -135,6 +142,8 @@ export const App: React.FC = () => {
   const dockApiRef = useRef<DockviewApi | null>(null);
   const bootDoneRef = useRef(false);
   const isSmokeRef = useRef(false);
+  /** Resolves to whether the app was started by opening files. */
+  const launchedWithFilesRef = useRef<Promise<boolean>>(Promise.resolve(false));
 
   const handleSelectWorkbench = useCallback((wb: WorkbenchId) => {
     selectWorkbench(wb);
@@ -268,7 +277,9 @@ export const App: React.FC = () => {
     const live = (): boolean => !isSmokeRef.current;
     const offFeedback = installFeedback(live);
     const offTaskbar = installTaskbarProgress((p, attention) => void window.cnori.setTaskProgress(p, attention), live);
+    const offTip = installDescribeTip(live);
     return () => {
+      offTip();
       offFeedback();
       offTaskbar();
     };
@@ -296,8 +307,9 @@ export const App: React.FC = () => {
     // Subscribe first, then fetch what is already waiting: no launch file can fall in between.
     const openWaitingLaunchFiles = (): void => {
       if (isSmokeRef.current || !window.cnori?.consumeLaunchFiles) return;
-      void window.cnori.consumeLaunchFiles().then((paths) => {
+      launchedWithFilesRef.current = window.cnori.consumeLaunchFiles().then((paths) => {
         if (paths.length > 0) void openFilesAction(paths);
+        return paths.length > 0;
       });
     };
     const offLaunch = window.cnori?.onLaunchFiles ? window.cnori.onLaunchFiles(openWaitingLaunchFiles) : () => {};
@@ -332,10 +344,7 @@ export const App: React.FC = () => {
           ? `Native engine crashed and was restarted. ${ev.reason}`
           : `Native engine unavailable: ${ev.reason}`,
         ev.type === 'restarted'
-          ? {
-              title: 'The processing engine crashed and was restarted',
-              message: 'What you see can no longer be edited or saved. Open the files again to continue.',
-            }
+          ? engineRestartedNote()
           : {
               title: 'The processing engine stopped working',
               message: 'Close ComparaNori and start it again.',
@@ -542,7 +551,7 @@ export const App: React.FC = () => {
           // Exercise Phase 6: Hybrid Triangle Mesh, Signed C2M, and Point-Pair Alignment
           const demoMesh = await window.cnori.createDemoMesh('icosphere', 5.0, 2, 'SmokeSphere');
           const meshEid = store.addMeshEntity({ name: demoMesh.name, meshSummary: demoMesh, recordUndo: false });
-          const c2mRes = await window.cnori.computeC2MDistance(demoMesh.id, syn1.cloud.id, { signedDistance: true });
+          const c2mRes = await window.cnori.computeC2MDistance(demoMesh.id, syn1.cloud.id, { signedDistance: true }, null, null);
           if (!c2mRes.ok || c2mRes.validCount !== 120_000) {
             throw new Error(`Phase 6 smoke check failed: C2M validCount=${c2mRes.validCount}`);
           }
@@ -575,7 +584,7 @@ export const App: React.FC = () => {
             useConstantPlane: true,
             constantPlaneZ: 0.0,
             generateDiffCloud: false,
-          });
+          }, null, null);
           if (!volSmoke.ok || volSmoke.validCells <= 0) {
             throw new Error(`Phase 7 smoke check failed: Volume validCells=${volSmoke.validCells}`);
           }
@@ -812,6 +821,7 @@ export const App: React.FC = () => {
           return;
         }
 
+        offerTutorial((await launchedWithFilesRef.current) || useUiPrefsStore.getState().loadSampleOnStartup);
         // Normal interactive launch: show clean Welcome Overlay by default; auto-load 1M sample only if enabled in Settings
         if (
           useUiPrefsStore.getState().loadSampleOnStartup &&
@@ -868,6 +878,7 @@ export const App: React.FC = () => {
       <HelpModal />
       <TransformModal />
       <ToastHost />
+      <TutorialLayer />
       <FileDropLayer />
     </div>
   );

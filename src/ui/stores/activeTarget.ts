@@ -1,11 +1,12 @@
 import { useMemo } from 'react';
+import { isLostItem, lostReason, useLostItemsStore } from '@ui/stores/lostItems';
 import {
   isEntityEffectivelyVisible,
   useSceneStore,
   type SceneEntity,
 } from '@ui/stores/sceneStore';
 
-export type ActiveCloudTargetStatus = 'ready' | 'hidden' | 'verifying' | 'none';
+export type ActiveCloudTargetStatus = 'ready' | 'hidden' | 'verifying' | 'lost' | 'none';
 
 export interface ActiveCloudTarget {
   status: ActiveCloudTargetStatus;
@@ -54,6 +55,8 @@ export function resolveActiveCloudTarget(
     };
   }
 
+  if (isLostItem(ent)) return { status: 'lost', entity: ent, canRun: false, reason: lostReason(ent.name) };
+
   if (!options.allowOctreeOnly && ent.cloudId === null) {
     if (ent.octreeMeta !== null) {
       return {
@@ -91,9 +94,10 @@ export function resolveActiveCloudTarget(
 export function useActiveCloudTarget(options?: ActiveCloudTargetOptions): ActiveCloudTarget {
   const entities = useSceneStore((s) => s.entities);
   const selectedIds = useSceneStore((s) => s.selectedIds);
+  const lostIds = useLostItemsStore((s) => s.ids);
   const allowOctreeOnly = Boolean(options?.allowOctreeOnly);
   return useMemo(
     () => resolveActiveCloudTarget(entities, selectedIds, { allowOctreeOnly }),
-    [entities, selectedIds, allowOctreeOnly]
+    [entities, selectedIds, allowOctreeOnly, lostIds]
   );
 }

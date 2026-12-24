@@ -192,6 +192,7 @@ describe('BL-082: reconstruction quick actions run as jobs', () => {
       minHeight: 0,
       maxHeight: 1,
       contourCount: 0,
+      contourLevelsSkipped: 0,
       elapsedMs: 1,
     });
     // Kept: the caller owns the raster of a successful run (GeoTIFF / contour export).

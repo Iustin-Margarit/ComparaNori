@@ -1,4 +1,5 @@
 /** The `.cnoriproj` manifest: its types and the pure steps that turn it back into a scene. */
+import { type LengthUnit } from '@shared/units';
 import type { CloudDisplaySettings, CloudSummary, OctreeMeta } from '@shared/ipc';
 import type { ProjectionMode } from '@engine/camera/cadCamera';
 import { displayTransform } from '@engine/scene/sceneFrame';
@@ -10,6 +11,8 @@ import {
   type VectorLayerData,
 } from '@ui/stores/sceneStore';
 import type { PersistentAnnotation } from '@ui/stores/toolStore';
+import { limitView, type CameraView } from '@engine/film/cameraPath';
+import { fitGaps, MAX_FLYTHROUGH_VIEWS, newPictureKey, newViewId, type FlythroughView, type Trip } from '@ui/stores/flythroughStore';
 
 export interface ProjectCameraManifest {
   target: [number, number, number];
@@ -28,8 +31,9 @@ export interface ProjectPolylineDataManifest {
   vertexCount: number;
   globalShift: [number, number, number];
   layers: string[];
-  vertices: number[];
-  lineIndices: number[];
+  /** Only in files written before BL-121; since then the geometry is the entity's `assetEntry`. */
+  vertices?: number[];
+  lineIndices?: number[];
   localBounds: VectorLayerData['geometry']['localBounds'];
 }
 
@@ -42,6 +46,8 @@ export interface ProjectEntityManifest {
   expanded: boolean;
   transform: number[];
   display: CloudDisplaySettings;
+  /** BL-144: `display` has a range of heights. Older projects can hold another field's range there. */
+  heightRange?: true;
   meshDisplay?: MeshDisplaySettings;
   /** Archive entry name inside `.cnoriproj`, e.g. `assets/a_0_ent_1.cnori` */
   assetEntry?: string;
@@ -51,12 +57,19 @@ export interface ProjectEntityManifest {
   sourceName?: string;
   /** BL-114: a mesh's global shift when saved; loading its asset picks a shift of its own. */
   globalShift?: [number, number, number];
-  /** Inline vector polyline geometry (DXF/SHP contours). */
+  /** What a polyline item (DXF/SHP contours) keeps besides its geometry. */
   vectorData?: ProjectPolylineDataManifest;
 }
 
-export interface ProjectManifestV1 {
-  formatVersion: 1;
+/**
+ * Version 2 (BL-121) differs from 1 only in polylines kept as assets. A program that knows version 1
+ * would open them as empty items, so a file that has any says 2 and is refused there; a file without
+ * polylines still says 1.
+ */
+export const PROJECT_FORMAT_VERSIONS: readonly number[] = [1, 2];
+
+export interface ProjectManifest {
+  formatVersion: 1 | 2;
   appName: string;
   savedAt: string;
   rootOrder: string[];
@@ -64,8 +77,76 @@ export interface ProjectManifestV1 {
   entities: ProjectEntityManifest[];
   camera?: ProjectCameraManifest;
   /** BL-114: the scene frame `camera` and the annotations' `worldXyz` are in. */
+  /** 12.1c: absent in projects saved before it. */
+  lengthUnit?: LengthUnit;
   sceneOrigin?: [number, number, number] | null;
   annotations?: PersistentAnnotation[];
+  /** Phase 8.7: the views of the flythrough video. Versions without it skip this field. */
+  flythrough?: ProjectFlythroughManifest;
+}
+
+export interface ProjectFlythroughManifest {
+  views: Array<{ camera: ProjectCameraManifest; origin: [number, number, number] | null; picture?: string }>;
+  /** Seconds between the views. */
+  gaps: number[];
+  gentle: boolean;
+}
+
+const PICTURE_START = 'data:image/jpeg;base64,';
+const MAX_PICTURE_LENGTH = 200_000;
+
+export function flythroughToManifest(trip: Trip, pictures: Readonly<Record<string, string>>): ProjectFlythroughManifest | undefined {
+  if (trip.views.length === 0) return undefined;
+  return {
+    views: trip.views.map((v) => ({
+      camera: { ...v.camera, target: [...v.camera.target] },
+      origin: v.origin,
+      ...(pictures[v.picture] ? { picture: pictures[v.picture] } : {}),
+    })),
+    gaps: [...trip.gaps],
+    gentle: trip.gentle,
+  };
+}
+
+function readCamera(raw: unknown): CameraView | null {
+  const c = raw as Partial<ProjectCameraManifest> | null | undefined;
+  const target = toVec3(c?.target);
+  const inRange = (v: unknown, lo: number, hi: number): v is number => typeof v === 'number' && v >= lo && v <= hi;
+  if (
+    !c ||
+    !target ||
+    !inRange(c.yaw, -1e6, 1e6) ||
+    !inRange(c.pitch, -1.6, 1.6) ||
+    !inRange(c.distance, 1e-9, 1e12) ||
+    !inRange(c.fovDeg, 1, 175) ||
+    !inRange(c.sceneRadius, 1e-9, 1e12) ||
+    (c.projection !== 'perspective' && c.projection !== 'orthographic')
+  ) {
+    return null;
+  }
+  return limitView({ target, yaw: c.yaw, pitch: c.pitch, distance: c.distance, fovDeg: c.fovDeg, projection: c.projection, sceneRadius: c.sceneRadius });
+}
+
+/** The views in a project file (untrusted); null when it has none. Throws when they are damaged. */
+export function flythroughFromManifest(raw: unknown): { trip: Trip; pictures: Record<string, string> } | null {
+  if (raw === undefined || raw === null) return null;
+  const f = raw as Partial<ProjectFlythroughManifest>;
+  if (!Array.isArray(f.views) || !Array.isArray(f.gaps) || f.views.length > MAX_FLYTHROUGH_VIEWS) {
+    throw new Error('Malformed project: unreadable video views');
+  }
+  const pictures: Record<string, string> = {};
+  const views = f.views.map((v): FlythroughView => {
+    const camera = readCamera(v?.camera);
+    const origin = v?.origin == null ? null : toVec3(v.origin);
+    if (!camera || (v.origin != null && !origin)) throw new Error('Malformed project: unreadable video view');
+    const picture = newPictureKey();
+    if (typeof v.picture === 'string' && v.picture.startsWith(PICTURE_START) && v.picture.length <= MAX_PICTURE_LENGTH) {
+      pictures[picture] = v.picture;
+    }
+    return { id: newViewId(), camera, origin, picture };
+  });
+  if (views.length === 0) return null;
+  return { trip: { views, gaps: fitGaps(f.gaps, views.length), gentle: f.gentle !== false }, pictures };
 }
 
 /**

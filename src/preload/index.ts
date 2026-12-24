@@ -30,6 +30,10 @@ const shell: ShellApi = {
     ipcRenderer.invoke(IPC_CHANNELS.SAVE_TEXT_FILE, defaultName, extension, content),
   savePngFile: (defaultName: string, pngBytes: Uint8Array) =>
     ipcRenderer.invoke(IPC_CHANNELS.SAVE_PNG_FILE, defaultName, pngBytes),
+  beginFilmExport: (format, defaultName) => ipcRenderer.invoke(IPC_CHANNELS.BEGIN_FILM_EXPORT, format, defaultName),
+  writeFilm: (token, at, bytes) => ipcRenderer.invoke(IPC_CHANNELS.WRITE_FILM, token, at, bytes),
+  commitFilm: (token) => ipcRenderer.invoke(IPC_CHANNELS.COMMIT_FILM, token),
+  abortFilm: (token) => ipcRenderer.invoke(IPC_CHANNELS.ABORT_FILM, token),
 
   // H-23: File.path was removed in Electron 32. Only real dropped/picked files resolve to a path
   // here (synthetic File objects yield ''), and main grants them read access for the engine.
@@ -60,6 +64,7 @@ const shell: ShellApi = {
   getRecentFiles: () => ipcRenderer.invoke(IPC_CHANNELS.GET_RECENT_FILES),
   openRecentFile: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.OPEN_RECENT_FILE, filePath),
   clearRecentFiles: () => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_RECENT_FILES),
+  forgetRecentFile: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.FORGET_RECENT_FILE, filePath),
 
   beginProjectSave: (defaultName, assets) =>
     ipcRenderer.invoke(IPC_CHANNELS.BEGIN_PROJECT_SAVE, defaultName, assets),
@@ -67,6 +72,8 @@ const shell: ShellApi = {
     ipcRenderer.invoke(IPC_CHANNELS.COMMIT_PROJECT_SAVE, token, manifestJson),
   abortProjectSave: (token) => ipcRenderer.invoke(IPC_CHANNELS.ABORT_PROJECT_SAVE, token),
   openProjectDialog: () => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PROJECT_DIALOG),
+  savePipelineFile: (defaultName, content) => ipcRenderer.invoke(IPC_CHANNELS.SAVE_PIPELINE_FILE, defaultName, content),
+  openPipelineFile: () => ipcRenderer.invoke(IPC_CHANNELS.OPEN_PIPELINE_FILE),
   extractProject: (projectPath) => ipcRenderer.invoke(IPC_CHANNELS.EXTRACT_PROJECT, projectPath),
   cleanupProjectSession: (token) => ipcRenderer.invoke(IPC_CHANNELS.CLEANUP_PROJECT_SESSION, token),
   chooseBatchExportPaths: (items) => ipcRenderer.invoke(IPC_CHANNELS.CHOOSE_BATCH_EXPORT_PATHS, items),
@@ -89,6 +96,10 @@ const shell: ShellApi = {
   },
   setTaskProgress: (progress, attention) => ipcRenderer.invoke(IPC_CHANNELS.SET_TASK_PROGRESS, progress, attention),
   showInFolder: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.SHOW_IN_FOLDER, filePath),
+  getAssistantSettings: () => ipcRenderer.invoke(IPC_CHANNELS.GET_ASSISTANT_SETTINGS),
+  setAssistantSettings: (change) => ipcRenderer.invoke(IPC_CHANNELS.SET_ASSISTANT_SETTINGS, change),
+  askAssistant: (messages) => ipcRenderer.invoke(IPC_CHANNELS.ASK_ASSISTANT, messages),
+  cancelAssistant: () => ipcRenderer.invoke(IPC_CHANNELS.CANCEL_ASSISTANT),
 
   isSmokeTest: () => ipcRenderer.invoke(IPC_CHANNELS.IS_SMOKE_TEST),
   reportSmokeResult: (report: SmokeTestReport) => ipcRenderer.invoke(IPC_CHANNELS.REPORT_SMOKE_RESULT, report),

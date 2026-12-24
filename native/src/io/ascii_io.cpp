@@ -2,6 +2,7 @@
 #include "cnori/io.hpp"
 #include "cnori/line_scan.hpp"
 #include "cnori/platform.hpp"
+#include "scalar_columns.hpp"
 
 #include <fast_float/fast_float.h>
 
@@ -113,6 +114,7 @@ LoadResult load_ascii(
     std::string_view text;
   };
   std::vector<SampleLine> samples;
+  std::string_view slash_header;  // BL-118: CloudCompare names the columns in a line "//X Y Z ..."
   size_t scan = 0;
   // Skip UTF-8 BOM if present
   if (total_size >= 3 && base[0] == 0xEF && base[1] == 0xBB && base[2] == 0xBF) {
@@ -124,6 +126,8 @@ LoadResult load_ascii(
     sv = trim_sv(sv);
     if (!sv.empty() && sv[0] != '#' && !(sv.size() >= 2 && sv[0] == '/' && sv[1] == '/')) {
       samples.push_back({scan, sv});
+    } else if (samples.empty() && sv.size() > 2 && sv[0] == '/' && sv[1] == '/') {
+      slash_header = trim_sv(sv.substr(2));
     }
     scan = (nl < total_size) ? (nl + 1) : total_size;
   }
@@ -149,6 +153,7 @@ LoadResult load_ascii(
 
   // Detect header row or PTS single-integer point count line
   bool first_is_header = false;
+  size_t first_data_sample = 1;  // with a header: the sample line that holds the first point
   if (opts.ascii_skip_lines > 0) {
     size_t skipped = 0;
     size_t p = (total_size >= 3 && base[0] == 0xEF && base[1] == 0xBB && base[2] == 0xBF) ? 3 : 0;
@@ -172,6 +177,22 @@ LoadResult load_ascii(
       if (num_numeric == 0 && samples.size() >= 2) {
         first_is_header = true;
         data_offset = samples[1].offset;
+      }
+    }
+    // Any comment may start with "//": it is a header only if it names X, Y and Z and has one name
+    // per column of the first data line.
+    if (!first_is_header && !slash_header.empty()) {
+      const size_t data_line = data_offset == samples[0].offset ? 0 : 1;
+      std::vector<std::string_view> names, values;
+      split_tokens(slash_header, delim, names);
+      split_tokens(samples[data_line].text, delim, values);
+      const auto has = [&](const char* axis) {
+        return std::any_of(names.begin(), names.end(), [&](std::string_view t) { return to_lower_str(t) == axis; });
+      };
+      if (names.size() == values.size() && has("x") && has("y") && has("z")) {
+        first_is_header = true;
+        tok0 = names;
+        first_data_sample = data_line;
       }
     }
   }
@@ -199,9 +220,9 @@ LoadResult load_ascii(
     }
     // 11.0 review U-04: a column whose first value is text (P1, T07, ...) is a point name, not a
     // number: the first such column becomes the label, any other is ignored, whatever its header.
-    if (samples.size() >= 2) {
+    if (samples.size() > first_data_sample) {
       std::vector<std::string_view> dtoks;
-      split_tokens(samples[1].text, delim, dtoks);
+      split_tokens(samples[first_data_sample].text, delim, dtoks);
       bool have_label = false;
       for (const auto& c : cols) have_label = have_label || c.role == ColRole::Label;
       for (size_t i = 0; i < cols.size() && i < dtoks.size(); ++i) {
@@ -266,6 +287,7 @@ LoadResult load_ascii(
   int col_r = -1, col_g = -1, col_b = -1;
   int col_nx = -1, col_ny = -1, col_nz = -1;
   int col_int = -1, col_lbl = -1;
+  int col_gps = -1;  // BL-118: "GpsTime" keeps its double precision
   std::vector<int> col_scalars;
   for (int i = 0; i < static_cast<int>(cols.size()); ++i) {
     switch (cols[static_cast<size_t>(i)].role) {
@@ -280,7 +302,10 @@ LoadResult load_ascii(
       case ColRole::Nz: col_nz = i; break;
       case ColRole::Intensity: col_int = i; break;
       case ColRole::Label: col_lbl = i; break;
-      case ColRole::Scalar: col_scalars.push_back(i); break;
+      case ColRole::Scalar:
+        if (col_gps < 0 && cols[static_cast<size_t>(i)].name == "GpsTime") col_gps = i;
+        else col_scalars.push_back(i);
+        break;
       case ColRole::Ignore: break;
     }
   }
@@ -294,6 +319,7 @@ LoadResult load_ascii(
   const bool has_normals = (col_nx >= 0 && col_ny >= 0 && col_nz >= 0);
   const bool has_intensity = (col_int >= 0);
   const bool has_labels = (col_lbl >= 0);
+  const bool has_gps = (col_gps >= 0);
 
   // Peek first valid data row for auto Global Shift
   if (opts.auto_global_shift && data_offset < total_size) {
@@ -334,6 +360,7 @@ LoadResult load_ascii(
     std::vector<uint8_t> r, g, b;
     std::vector<float> nx, ny, nz;
     std::vector<float> intensity;
+    std::vector<double> gps;
     std::vector<std::vector<float>> scalars;
     std::vector<std::string> labels;
   };
@@ -362,6 +389,7 @@ LoadResult load_ascii(
           if (has_normals) { tc.nx.reserve(est_lines); tc.ny.reserve(est_lines); tc.nz.reserve(est_lines); }
           if (has_intensity) tc.intensity.reserve(est_lines);
           if (has_labels) tc.labels.reserve(est_lines);
+          if (has_gps) tc.gps.reserve(est_lines);
           tc.scalars.resize(col_scalars.size());
           for (auto& sv : tc.scalars) sv.reserve(est_lines);
 
@@ -417,10 +445,16 @@ LoadResult load_ascii(
             }
             if (has_labels) {
               if (static_cast<size_t>(col_lbl) < toks.size()) {
-                tc.labels.emplace_back(toks[static_cast<size_t>(col_lbl)]);
+                const std::string_view lbl = toks[static_cast<size_t>(col_lbl)];
+                tc.labels.emplace_back(lbl == "-" ? std::string_view{} : lbl);  // "-": no name
               } else {
                 tc.labels.emplace_back();
               }
+            }
+            if (has_gps) {
+              double vt = 0.0;
+              if (static_cast<size_t>(col_gps) < toks.size()) is_number_sv(toks[static_cast<size_t>(col_gps)], vt);
+              tc.gps.push_back(vt);
             }
             for (size_t s = 0; s < col_scalars.size(); ++s) {
               double vs = 0.0;
@@ -452,6 +486,7 @@ LoadResult load_ascii(
   if (has_normals) cloud.enable_normals_uninitialized(total_pts);
   if (has_intensity) cloud.enable_intensity_uninitialized(total_pts);
   if (has_labels) cloud.point_labels.resize(total_pts);
+  if (has_gps) cloud.gps_time.resize_uninitialized(total_pts);
   for (int ci : col_scalars) {
     cloud.add_scalar_field(cols[static_cast<size_t>(ci)].name, total_pts);
   }
@@ -477,6 +512,7 @@ LoadResult load_ascii(
     if (has_intensity) {
       std::memcpy(cloud.intensity.data() + off, tc.intensity.data(), cnt * sizeof(float));
     }
+    if (has_gps) std::memcpy(cloud.gps_time.data() + off, tc.gps.data(), cnt * sizeof(double));
     if (has_labels) {
       for (size_t k = 0; k < cnt; ++k) cloud.point_labels[off + k] = tc.labels[k];
     }
@@ -485,6 +521,8 @@ LoadResult load_ascii(
     }
   }
 
+  adopt_las_scalar_fields(cloud);
+  cloud.las_meta.gps_time_shift = compute_gps_time_display_shift(cloud);
   cloud.recompute_bounds();
   for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
   if (progress) progress->report(1.0f, "ASCII loaded", true);
@@ -514,8 +552,34 @@ bool save_ascii(const PointCloud& cloud, const std::string& path, char delimiter
   const double sy = cloud.global_shift[1];
   const double sz = cloud.global_shift[2];
 
-  if (has_labels) {
-    ofs << "TargetID" << delimiter << "X" << delimiter << "Y" << delimiter << "Z\n";
+  // BL-118: named columns need a header line. A cloud without any keeps the plain "X Y Z [I] [R G B]"
+  // layout, which every program reads.
+  const std::vector<LasColumn> las_cols = las_columns_to_write(cloud, true);
+  const std::vector<const ScalarField*> fields = scalar_fields_to_write(cloud);
+  if (n > 0 && (has_labels || !las_cols.empty() || !fields.empty())) {
+    std::vector<std::string> head;
+    if (has_labels) head.emplace_back("TargetID");
+    for (const char* c : {"X", "Y", "Z"}) head.emplace_back(c);
+    if (has_intensity) head.emplace_back("Intensity");
+    if (has_rgb) {
+      for (const char* c : {"R", "G", "B"}) head.emplace_back(c);
+    }
+    for (const LasColumn& c : las_cols) head.emplace_back(c.name);
+    ColumnNameRules rules;
+    rules.separator = delimiter;
+    rules.reserved = {"x", "coord_x", "easting", "y", "coord_y", "northing", "z", "coord_z", "elevation", "r", "red",
+                      "g", "green", "b", "blue", "nx", "normal_x", "ny", "normal_y", "nz", "normal_z", "i",
+                      "intensity", "id", "label", "targetid", "name", "pct", "point", "pointid", "point_id",
+                      "pointname", "point_name", "target", "target_id", "station"};
+    for (std::string& name : scalar_column_names(fields, rules, head)) head.push_back(std::move(name));
+    // CloudCompare takes the names only from a header that starts with "//". Tables (comma, tab) and
+    // named targets keep the plain header other programs expect.
+    if (delimiter == ' ' && !has_labels) ofs << "//";
+    for (size_t k = 0; k < head.size(); ++k) {
+      if (k > 0) ofs << delimiter;
+      ofs << head[k];
+    }
+    ofs << '\n';
   }
 
   char buf[512];
@@ -528,7 +592,11 @@ bool save_ascii(const PointCloud& cloud, const std::string& path, char delimiter
     const double gy = static_cast<double>(cloud.y[i]) + sy;
     const double gz = static_cast<double>(cloud.z[i]) + sz;
     if (has_labels) {
-      ofs << cloud.point_labels[i] << delimiter;
+      // A separator inside a name would move every column after it.
+      std::string label = cloud.point_labels[i];
+      if (label.empty() && delimiter == ' ') label = "-";
+      std::replace(label.begin(), label.end(), delimiter, '_');
+      ofs << label << delimiter;
     }
     int len = std::snprintf(buf, sizeof(buf), "%.6f%c%.6f%c%.6f", gx, delimiter, gy, delimiter, gz);
     ofs.write(buf, len);
@@ -538,6 +606,16 @@ bool save_ascii(const PointCloud& cloud, const std::string& path, char delimiter
     }
     if (has_rgb) {
       len = std::snprintf(buf, sizeof(buf), "%c%u%c%u%c%u", delimiter, cloud.r[i], delimiter, cloud.g[i], delimiter, cloud.b[i]);
+      ofs.write(buf, len);
+    }
+    for (const LasColumn& c : las_cols) {
+      ofs.put(delimiter);
+      len = las_column_text(cloud, c, i, buf);
+      ofs.write(buf, len);
+    }
+    for (const ScalarField* sf : fields) {
+      ofs.put(delimiter);
+      len = float_text(sf->values[i], buf, sizeof(buf));
       ofs.write(buf, len);
     }
     ofs.put('\n');

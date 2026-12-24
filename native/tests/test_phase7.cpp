@@ -491,6 +491,13 @@ TEST_CASE("Phase 7.4: 2.5D Volume recovers exact analytical Cut, Fill & Net volu
   REQUIRE(vres.has_diff_cloud);
   REQUIRE(vres.has_diff_mesh);
   REQUIRE(vres.report.find("Net Volume") != std::string::npos);
+  REQUIRE(vres.report.find(" m^3") != std::string::npos);
+
+  vp.unit = "ft";  // BL-134: names the unit only
+  const auto in_feet = cnori::compute_volume_2d5(&before, after, vp);
+  REQUIRE(in_feet.net_volume == vres.net_volume);
+  REQUIRE(in_feet.report.find(" ft^3") != std::string::npos);
+  REQUIRE(in_feet.report.find(" m^") == std::string::npos);
 }
 
 // =============================================================================

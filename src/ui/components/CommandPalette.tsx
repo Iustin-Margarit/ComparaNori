@@ -1,7 +1,10 @@
+import { currentUnit, shortLength } from '@shared/units';
 import React, { useEffect, useMemo, useState } from 'react';
 import { backdropDismissProps } from '@ui/components/ui/backdropDismiss';
 import { Search } from 'lucide-react';
 import { CACHE_EXT, PROJECT_EXT } from '@shared/appIdentity';
+import { useLostItemsStore } from '@ui/stores/lostItems';
+import { startTutorial } from '@ui/stores/tutorialStore';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
 import {
@@ -19,6 +22,10 @@ import {
   type WorkbenchId,
 } from '@ui/stores/uiPrefsStore';
 import { GEOM_FEATURE_FLAGS } from '@shared/ipc';
+import { MAX_REQUEST_LENGTH, compileRequest, type RequestScene } from '@shared/assistant/compile';
+import { exampleRequests } from '@shared/assistant/examples';
+import { openVideoPanelAction, turnAroundAction } from '@ui/actions/flythroughActions';
+import { buildFromPaletteAction, openDescribeAction, requestScene, stepList } from '@ui/actions/assistantActions';
 import {
   analyzeCloudDnaAction,
   captureAndSaveScreenshotAction,
@@ -206,6 +213,24 @@ export function filterPaletteActions<T extends Pick<PaletteAction, 'label' | 'ca
   return scored.map((s) => s.item);
 }
 
+/**
+ * 8.2: a sentence becomes "Build Steps: …". It comes first when it holds several steps or names no
+ * command, and last when a command matches too, so typing a command's name still finds the command.
+ */
+export function withRecipeEntry(found: readonly PaletteAction[], rawQuery: string, scene: RequestScene): PaletteAction[] {
+  const text = rawQuery.trim();
+  if (!/\S\s+\S/.test(text) || text.length > MAX_REQUEST_LENGTH) return [...found];
+  const { steps } = compileRequest(text, scene);
+  if (steps.length === 0) return [...found];
+  const entry: PaletteAction = {
+    id: 'recipe-from-text',
+    category: 'Pipeline',
+    label: `Build Steps: ${stepList(steps)}`,
+    run: () => void buildFromPaletteAction(text),
+  };
+  return steps.length > 1 || found.length === 0 ? [entry, ...found] : [...found.slice(0, 59), entry];
+}
+
 interface CommandPaletteProps {
   onResetLayout: () => void;
   onSelectWorkbench?: (wb: WorkbenchId) => void;
@@ -218,6 +243,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const open = useSceneStore((s) => s.commandPaletteOpen);
   const setOpen = useSceneStore((s) => s.setCommandPaletteOpen);
   const entities = useSceneStore((s) => s.entities);
+  const lostIds = useLostItemsStore((s) => s.ids); // read by `requestScene`; a crash changes nothing else
 
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -341,9 +367,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'open-help',
         category: 'Help',
         label: 'Open User Guide',
-        keywords: 'help docs documentation manual tutorial guide howto',
+        keywords: 'help docs documentation manual guide howto',
         shortcut: 'F1',
         run: () => useUiPrefsStore.getState().openHelp('quickstart'),
+      },
+      {
+        id: 'open-tutorial',
+        category: 'Help',
+        label: 'Tutorial: The First Steps',
+        keywords: 'tour introduction intro beginner new start learn help tutorial',
+        run: startTutorial,
       },
       {
         id: 'open-about',
@@ -633,6 +666,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => focusDockPanel('tools'),
       },
       {
+        id: 'open-pipeline',
+        category: 'Workspace',
+        label: 'Open Pipeline (Describe What to Do, or Line Up Steps)',
+        keywords: 'ai assistant ask describe words sentence natural language pipeline recipe workflow batch chain steps automate preset template cnori-pipe',
+        run: openDescribeAction,
+      },
+      {
         id: 'open-scalar-histogram',
         category: 'Workspace',
         label: 'Open Scalar Histogram & Range Filter',
@@ -724,6 +764,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         run: () => void captureAndSaveScreenshotAction(),
       },
       {
+        id: 'video-panel',
+        category: 'Export',
+        label: 'Export: Make a Video or Image Sequence (Camera Flythrough, Animation, Movie)',
+        run: openVideoPanelAction,
+      },
+      {
+        id: 'video-circle',
+        category: 'Export',
+        label: 'Video: Turn Around the Scene (Full Circle, Turntable)',
+        run: () => {
+          openVideoPanelAction();
+          turnAroundAction();
+        },
+      },
+      {
         id: 'p5-dna',
         category: 'Process',
         label: 'Cloud DNA: Analyze Spacing, Density & Suggest Optimal Parameters',
@@ -732,7 +787,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'p5-sub-spatial',
         category: 'Process',
-        label: 'Subsample: Spatial Minimum-Distance (0.05 m)',
+        label: `Subsample: Spatial Minimum-Distance (0.05 ${currentUnit()})`,
         run: () => void subsampleSelectedAction({ mode: 'spatial', minDistance: 0.05 }),
       },
       {
@@ -744,7 +799,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'p5-ror',
         category: 'Filter',
-        label: 'Filter: ROR Radius Outlier Removal (r=0.25 m, min=4)',
+        label: `Filter: ROR Radius Outlier Removal (r=0.25 ${currentUnit()}, min=4)`,
         run: () => void filterOutliersSelectedAction({ method: 'ror', radius: 0.25, minNeighbors: 4 }),
       },
       {
@@ -756,7 +811,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'p5-dedup',
         category: 'Filter',
-        label: 'Filter: Remove Duplicate Points (eps=1 mm)',
+        label: `Filter: Remove Duplicate Points (eps=${shortLength(0.001)})`,
         run: () => void filterOutliersSelectedAction({ method: 'duplicates', epsilon: 0.001 }),
       },
       {
@@ -786,7 +841,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     ];
   }, [entities, onResetLayout, onSelectWorkbench]);
 
-  const filtered = useMemo(() => filterPaletteActions(actions, query), [actions, query]);
+  const filtered = useMemo(
+    () => withRecipeEntry(filterPaletteActions(actions, query), query, requestScene(entities)),
+    [actions, query, entities, lostIds]
+  );
+
+  const examples = useMemo(() => exampleRequests(requestScene(entities), 2), [entities, lostIds]);
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -815,7 +875,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             className="palette-input"
             autoFocus
-            placeholder="Search commands, entities, workbenches, themes (e.g. light, sor, zen)…"
+            placeholder="Find a command, or say what to do in your own words"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -837,9 +897,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <span className="ui-kbd">Esc</span>
         </div>
 
+        {query === '' && (
+          <div className="palette-examples">
+            <span className="palette-examples-title">Or say what to do:</span>
+            {examples.map((t) => (
+              <button
+                key={t}
+                type="button"
+                className="say-chip"
+                onClick={() => {
+                  setOpen(false);
+                  void buildFromPaletteAction(t);
+                }}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="palette-list">
           {filtered.length === 0 ? (
-            <div className="empty-hint">No matching commands, entities, or themes.</div>
+            <div className="empty-hint">
+              No matching commands, items or themes. To describe a task, name what to do, for example “{examples[0]}”.
+            </div>
           ) : (
             filtered.slice(0, 60).map((a, idx) => (
               <div

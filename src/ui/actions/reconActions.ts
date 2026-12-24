@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import type {
   CloudSummary,
   CsfParams,
@@ -17,7 +18,7 @@ import type {
   VirtualBroomParams,
   VirtualBroomResult,
 } from '@shared/ipc';
-import { isEntityEffectivelyVisible, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
+import { IDENTITY_MAT4, isEntityEffectivelyVisible, shownTransform, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import { runInUndoGroup } from '@ui/stores/historyStore';
 import { undoStepAction } from '@ui/feedback';
@@ -63,34 +64,41 @@ async function buildJobClouds(api: EngineApi, clouds: ReadonlyArray<CloudSummary
 }
 
 /** Adds an output cloud next to `src`, with its transform: outputs are in `src`'s local frame (BL-079). */
-function addDerivedCloud({ cloud, oct }: BuiltCloud, src: SceneEntity): string {
+function addDerivedCloud({ cloud, oct }: BuiltCloud, src: SceneEntity, transform: number[] = src.transform): string {
   return useSceneStore.getState().addPointCloudEntity({
     name: cloud.name,
     cloudId: cloud.id,
     octreeMeta: oct,
     cloudSummary: cloud,
     parentId: src.parentId,
-    transform: src.transform,
+    transform,
     recordUndo: true,
   });
 }
 
 /**
  * Adds everything a run produced as one undo step. Called once all octrees are built, so a run that
- * fails or is cancelled half way adds nothing (the job then releases what it made).
+ * fails or is cancelled half way adds nothing (the job then releases what it made). `transform` is
+ * the source's own, unless the outputs were already made where the scene shows it (BL-125).
  */
-function mountOutputs(label: string, src: SceneEntity, clouds: BuiltCloud[], mesh?: MeshSummary | null): void {
+function mountOutputs(
+  label: string,
+  src: SceneEntity,
+  clouds: BuiltCloud[],
+  mesh?: MeshSummary | null,
+  transform: number[] = src.transform
+): void {
   runInUndoGroup(`${label} ${src.name}`, () => {
-    for (const c of clouds) addDerivedCloud(c, src);
-    if (mesh) addDerivedMesh(mesh, src);
+    for (const c of clouds) addDerivedCloud(c, src, transform);
+    if (mesh) addDerivedMesh(mesh, src, transform);
   });
 }
 
 /** Adds a mesh built from `src`'s local points next to `src`, with its transform (BL-079). */
-function addDerivedMesh(mesh: MeshSummary, src: SceneEntity): string {
+function addDerivedMesh(mesh: MeshSummary, src: SceneEntity, transform: number[] = src.transform): string {
   return useSceneStore
     .getState()
-    .addMeshEntity({ name: mesh.name, meshSummary: mesh, parentId: src.parentId, transform: src.transform });
+    .addMeshEntity({ name: mesh.name, meshSummary: mesh, parentId: src.parentId, transform });
 }
 
 /**
@@ -176,7 +184,7 @@ export async function reconstructPoissonAction(entityId: string, params: Screene
       return r;
     },
     (r) =>
-      `Screened Poisson (depth ${depth ?? 'auto'}): ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (Area=${r.mesh.surfaceArea.toFixed(2)} m²) in ${r.elapsedMs.toFixed(1)} ms`,
+      `Screened Poisson (depth ${depth ?? 'auto'}): ${r.mesh.vertexCount.toLocaleString()} verts, ${r.mesh.triangleCount.toLocaleString()} tris (Area=${r.mesh.surfaceArea.toFixed(2)} ${currentUnit()}²) in ${r.elapsedMs.toFixed(1)} ms`,
     (r) => ({ title: 'Mesh created', message: `${r.mesh.triangleCount.toLocaleString()} triangles` })
   );
   if (res) fitCameraToSelectionOrAll();
@@ -210,18 +218,27 @@ export async function detectRansacAction(entityId: string, params: RansacParams)
   );
 }
 
+/** BL-033: said when contour lines stop at the engine's level limit instead of leaving some out in silence. */
+export function warnContourLimit(levelsSkipped: number): void {
+  if (levelsSkipped <= 0) return;
+  useSceneStore
+    .getState()
+    .log('warn', `Contour lines stop after 500 heights: the ${levelsSkipped.toLocaleString()} highest were left out. A larger contour interval includes them.`);
+}
+
 export async function rasterizeCloudAction(
   entityId: string,
   params: RasterizeParams
 ): Promise<RasterizeResult | null> {
   const src = cloudEntity(entityId);
   if (!src) return null;
-  return runAsJob(
+  const shown = shownTransform(src);
+  const out = await runAsJob(
     '2.5D Rasterize / DEM',
     'Projecting grid, filling gaps & hillshading...',
     'Rasterize',
     async (api, mountApi) => {
-      const res = await api.rasterizeCloud(src.cloudId, params);
+      const res = await api.rasterizeCloud(src.cloudId, params, shown);
       let clouds: BuiltCloud[];
       try {
         clouds = await buildJobClouds(mountApi, [res.rasterCloud]);
@@ -231,13 +248,16 @@ export async function rasterizeCloudAction(
         void window.cnori.removeRaster(res.rasterId);
         throw err;
       }
-      mountOutputs('Rasterize', src, clouds, res.rasterMesh);
+      // BL-125: made where the scene shows the cloud, so the outputs need no transform of their own.
+      mountOutputs('Rasterize', src, clouds, res.rasterMesh, [...IDENTITY_MAT4]);
       return res;
     },
     (res) =>
-      `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} m, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`,
+      `DEM Raster ${res.width}x${res.height} (step=${res.gridStep} ${currentUnit()}, Z=[${res.minHeight.toFixed(2)}, ${res.maxHeight.toFixed(2)}], ${res.contourCount} contours) in ${res.elapsedMs.toFixed(1)} ms`,
     (res) => ({ title: 'Raster created', message: `${res.width} × ${res.height} cells, ${res.contourCount} contour lines` })
   );
+  if (out) warnContourLimit(out.contourLevelsSkipped);
+  return out;
 }
 
 export async function extractFacetsAction(

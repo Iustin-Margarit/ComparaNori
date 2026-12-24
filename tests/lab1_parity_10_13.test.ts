@@ -307,6 +307,6 @@ describe('10.13 follow-up 6: Swap Ref / Aligned after an alignment aligns the ot
     // The move back is the opposite of each recorded move: forward -> inverse matrix, inverse -> forward.
     expect(panel).toMatch(/const mat = st\.inverted\[id\] \? st\.result\.transform : inverseMat;/);
     // And it is an ordinary undoable edit per cloud.
-    expect(panel).toMatch(/refreshCloudAfterNativeEdit\(id, updated, undefined, `Align \$\{ent\.name\} \(move back\)`\)/);
+    expect(panel).toMatch(/moveCloudAction\(ent, mat, `Align \$\{ent\.name\} \(move back\)`\)/);
   });
 });

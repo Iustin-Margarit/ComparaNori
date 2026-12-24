@@ -206,11 +206,19 @@
   background: var(--accent);
 }
 
+/* Equal columns, so ICP gets the same frame as Compare. */
 .tb-group {
-  display: inline-flex;
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+}
+
+/* Holds the small icon-only buttons too, which keep their own width. */
+.tb-group.cat-file {
+  grid-auto-columns: auto;
 }
 
 .tb-sep {
@@ -223,9 +231,10 @@
 
 .tb-btn {
   --tone: var(--cat-file);
-  min-width: 38px;
+  /* The widest label (Histogram, 53 px) and its frame: every labelled button is this wide. */
+  min-width: 64px;
   height: 40px;
-  padding: 3px 7px;
+  padding: 3px 4px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
   background: transparent;
@@ -237,7 +246,8 @@
   gap: 4px;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background var(--dur-fast) var(--ease-ui),
+  /* Colour only: animating `background` also slides the corner marks of the active frame into place. */
+  transition: background-color var(--dur-fast) var(--ease-ui),
     color var(--dur-fast) var(--ease-ui),
     border-color var(--dur-fast) var(--ease-ui);
 }
@@ -269,7 +279,9 @@
   color: var(--text-primary);
 }
 
-.tb-btn.active:hover {
+/* Pressed looks the same as active under the pointer, so nothing changes on release. */
+.tb-btn.active:hover,
+.tb-btn:active:not(:disabled) {
   --wash: 20%;
 }
 
@@ -325,7 +337,8 @@
 .tb-group.cat-gis .tb-btn svg { color: var(--cat-gis); }
 .tb-group.cat-util .tb-btn svg { color: var(--cat-util); }
 
-.tb-btn.active svg {
+.tb-btn.active svg,
+.tb-btn:active:not(:disabled) svg {
   filter: saturate(1.15);
 }
 
@@ -367,8 +380,8 @@
   height: 100%;
 }
 
-/* Between the full toolbar (1563 px) and icons only: same labels, tighter spacing. */
-@media (max-width: 1580px) {
+/* The full toolbar needs 2077 px. Narrower: still one width for all, tighter spacing. */
+@media (max-width: 2095px) {
   .main-toolbar {
     padding: 0 4px;
     gap: 0;
@@ -377,8 +390,8 @@
     gap: 0;
   }
   .tb-btn {
-    padding: 3px 6px;
-    min-width: 34px;
+    padding: 3px 2px;
+    min-width: 60px;
   }
   .tb-btn.tb-icon-only {
     min-width: 25px;
@@ -391,15 +404,50 @@
   }
 }
 
-/* 1366 px laptops: the last labelled step */
-@media (max-width: 1400px) {
+@media (max-width: 1865px) {
+  .tb-btn {
+    padding: 3px 0;
+    min-width: 56px;
+  }
   .tb-lbl {
     font-size: var(--text-xs);
   }
 }
 
+/* One width for all no longer fits: equal within each group. */
+@media (max-width: 1755px) {
+  .tb-btn {
+    padding: 3px;
+    min-width: 38px;
+  }
+}
+
+/* No room for equal widths with labels: each button is as wide as its label. */
+@media (max-width: 1575px) {
+  .tb-group {
+    grid-auto-columns: auto;
+  }
+  .tb-btn {
+    padding: 3px 6px;
+    min-width: 34px;
+  }
+}
+
+@media (max-width: 1440px) {
+  .tb-btn {
+    padding: 3px 5px;
+  }
+}
+
+/* 1366 px laptops: the last labelled step */
+@media (max-width: 1400px) {
+  .tb-btn {
+    padding: 3px 4px;
+  }
+}
+
 /* 10.12 P2-3: below 1360 px the labelled toolbar no longer fits; show icons only (each button
- * keeps its title tooltip) so all 27 tools stay reachable down to the 1024 px minimum window. */
+ * keeps its title tooltip) so all 29 tools stay reachable down to the 1024 px minimum window. */
 @media (max-width: 1360px) {
   .main-toolbar .tb-lbl {
     display: none;
@@ -414,12 +462,18 @@
   }
 }
 
+/* The name goes before the search label does: the label is what tells people they can just ask. */
+@media (max-width: 1200px) {
+  .titlebar-brand-text {
+    display: none;
+  }
+}
+
 @media (max-width: 1120px) {
   .tb-btn,
   .tb-btn.tb-icon-only {
-    min-width: 30px;
+    min-width: 29px;
   }
-  .titlebar-brand-text,
   .titlebar-cmd-label {
     display: none;
   }
@@ -481,6 +535,63 @@
 
 .statusbar-left {
   flex: 1 1 220px;
+}
+
+/* 12.2a: what just went well, next to the console button */
+.statusbar-left:has(.status-line-text) {
+  flex-grow: 2;
+}
+
+.status-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.status-line-text,
+.status-line-action {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  animation: status-line-in var(--dur-med) var(--ease-ui);
+}
+
+.status-line-text {
+  gap: 6px;
+  min-width: 0;
+  padding: 0 4px;
+  color: var(--text-primary);
+}
+
+.status-line-text > svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.status-line-text.success > svg {
+  color: var(--ok);
+}
+
+.status-line-action {
+  flex-shrink: 0;
+  padding: 0 7px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.status-line-action:hover {
+  background: var(--bg-hover);
+}
+
+@keyframes status-line-in {
+  from { opacity: 0; }
 }
 
 .statusbar-center {
@@ -1198,6 +1309,10 @@
   color: var(--warn);
   font-size: var(--text-sm);
   line-height: 1.4;
+}
+
+.insp-lost-banner {
+  flex-direction: column;
 }
 
 .spin {
@@ -2022,8 +2137,8 @@
 
 /* Settings Modal */
 .settings-modal {
-  width: min(940px, 94vw);
-  height: min(576px, 88vh);
+  width: min(1200px, 94vw);
+  height: min(800px, 88vh);
   background-color: var(--bg-panel);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-xs);
@@ -2070,10 +2185,11 @@
   flex: 1;
   min-height: 0;
   display: flex;
+  container: settings / size;
 }
 
 .settings-nav {
-  width: 176px;
+  width: clamp(176px, 18%, 216px);
   flex-shrink: 0;
   padding: 12px 0;
   border-right: 1px solid var(--border-subtle);
@@ -2119,8 +2235,7 @@
  * Built-in Offline User Guide (HelpModal)
  * ========================================================================== */
 .help-modal {
-  width: min(880px, 92vw);
-  height: min(640px, 84vh);
+  width: min(1060px, 94vw);
 }
 
 .help-modal .settings-nav {
@@ -2192,6 +2307,14 @@
   gap: 6px;
 }
 
+.help-card-steps {
+  padding-left: 20px;
+}
+
+.help-card-steps li + li {
+  margin-top: 4px;
+}
+
 .help-card-title {
   margin: 0;
   font-family: var(--font-label);
@@ -2252,10 +2375,10 @@
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  padding: 16px 18px;
+  padding: 22px 26px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 22px;
 }
 
 .settings-group {
@@ -2364,7 +2487,7 @@
 
 .accent-row {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 9px;
 }
 
@@ -2372,6 +2495,22 @@
   height: 26px;
   padding: 0;
   border: none;
+}
+
+/* The tile is the color picker itself, so its window opens next to it */
+.accent-own {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+.accent-own > input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
 }
 
 .bg-row {
@@ -2404,6 +2543,7 @@
 
 :root .theme-chip[aria-pressed='true'],
 :root .accent-chip[aria-pressed='true'],
+:root .accent-own.on,
 :root .bg-chip[aria-pressed='true'] {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -2412,6 +2552,7 @@
 /* Keyboard focus must not look like the pick */
 :root .theme-chip:focus-visible,
 :root .accent-chip:focus-visible,
+:root .accent-own:has(:focus-visible),
 :root .bg-chip:focus-visible {
   outline: 2px solid var(--text-primary);
   outline-offset: 2px;
@@ -2528,6 +2669,46 @@
 .look-reset {
   margin-top: auto;
   align-self: flex-end;
+}
+
+/* A large window gets larger tiles and a larger preview, not empty space */
+@container settings (min-width: 1000px) and (min-height: 660px) {
+  .look-layout {
+    grid-template-columns: minmax(0, 1fr) 340px;
+    gap: 32px;
+  }
+
+  .look-controls {
+    gap: 30px;
+  }
+
+  .look-controls .settings-group {
+    gap: 11px;
+  }
+
+  .theme-chip {
+    height: 98px;
+  }
+
+  .theme-chip-ramp {
+    height: 22px;
+  }
+
+  .accent-chip {
+    height: 38px;
+  }
+
+  .bg-chip {
+    height: 62px;
+  }
+
+  .look-preview {
+    height: 312px;
+  }
+
+  .look-toggles {
+    gap: 13px;
+  }
 }
 
 /* Shortcuts Grid */

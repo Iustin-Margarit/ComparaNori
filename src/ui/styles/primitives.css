@@ -853,6 +853,84 @@
   background: var(--border-subtle);
 }
 
+/* 12.2: a card that points at a part of the window. Under menus and dialogs, over the panels. */
+.callout-frame {
+  position: fixed;
+  z-index: 55;
+  border: 2px solid var(--accent);
+  border-radius: var(--r-xs);
+  pointer-events: none;
+}
+
+.callout-frame.in-titlebar {
+  z-index: 61;
+}
+
+.callout {
+  position: fixed;
+  z-index: 56;
+  width: 296px;
+  padding: 10px 12px 11px;
+  border: 1px solid var(--accent-border);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+}
+
+.callout-arrow {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+  border-right: none;
+  border-bottom: none;
+}
+
+.callout-arrow.on-top {
+  top: 0;
+  transform: translate(-50%, calc(-50% - 1px)) rotate(45deg);
+}
+
+.callout-arrow.on-left {
+  left: 0;
+  transform: translate(calc(-50% - 1px), -50%) rotate(-45deg);
+}
+
+.callout-head,
+.callout-foot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.callout-title {
+  flex: 1;
+  font-family: var(--font-label);
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.callout-text {
+  position: relative;
+  margin: 4px 0 0;
+  font-size: var(--text-base);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.callout-foot {
+  margin-top: 10px;
+}
+
+.callout-count {
+  flex: 1;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 /* ToastHost — Industrial Alert Slips */
 .ui-toast-host {
   position: fixed;
@@ -864,7 +942,7 @@
   flex-direction: column;
   gap: 6px;
   pointer-events: none;
-  width: min(340px, calc(var(--vp-width, 460px) - 122px));
+  width: min(300px, calc(var(--vp-width, 460px) - 122px));
   min-width: 240px;
 }
 

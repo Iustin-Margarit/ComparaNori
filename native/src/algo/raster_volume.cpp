@@ -614,7 +614,8 @@ RasterizeResult rasterize_cloud(
 
   if (params.contour_interval > 0.0) {
     auto contour_progress = sub_progress(progress, 0.70f, 0.80f);
-    res.contours = extract_contours(grid, params.contour_interval, params.contour_start, cancel, &contour_progress);
+    res.contours = extract_contours(grid, params.contour_interval, params.contour_start, cancel, &contour_progress,
+                                    &res.contour_levels_skipped);
     if (is_cancelled()) return cancelled_result();
   }
 
@@ -760,8 +761,10 @@ std::vector<Polyline3D> extract_contours(
     double interval,
     double start_elevation,
     const CancellationToken* cancel,
-    ProgressReporter* progress) {
+    ProgressReporter* progress,
+    uint64_t* levels_skipped) {
   std::vector<Polyline3D> contours;
+  if (levels_skipped) *levels_skipped = 0;
   if (!(interval > 0.0) || !std::isfinite(interval) || grid.width < 2 || grid.height < 2) return contours;
 
   const uint32_t w = grid.width;
@@ -776,14 +779,20 @@ std::vector<Polyline3D> extract_contours(
   const double abs_max = static_cast<double>(grid.max_height) + shift;
   // Level k is `base + k * interval` (no running sum, so no drift over many levels).
   const bool from_start = std::isfinite(start_elevation);
-  const double first_k = from_start ? 0.0 : std::ceil(abs_min / interval);
-  const double z_start = from_start ? start_elevation : first_k * interval;
-  const int max_levels = 500;
+  // Levels below the grid's lowest cell draw nothing, so they are not counted against the limit.
+  const double base = from_start ? start_elevation : 0.0;
+  const double lowest_k = std::ceil((abs_min - base) / interval);
+  const double first_k = from_start ? std::max(0.0, lowest_k) : lowest_k;
+  const double z_start = base + first_k * interval;
+  const int max_levels = kMaxContourLevels;
   const auto is_cancelled = [cancel]() noexcept { return cancel && cancel->is_cancelled(); };
   const double level_span = (abs_max - z_start) / interval;
   const uint64_t level_total = level_span >= 0.0
       ? static_cast<uint64_t>(std::min(static_cast<double>(max_levels), std::floor(level_span) + 1.0))
       : 0u;
+  if (levels_skipped && level_span >= static_cast<double>(max_levels)) {
+    *levels_skipped = static_cast<uint64_t>(std::min(1e15, std::floor(level_span) + 1.0 - max_levels));
+  }
   StageProgress stage(progress, "Extracting contours", level_total);
   stage.begin();
 
@@ -800,8 +809,7 @@ std::vector<Polyline3D> extract_contours(
   };
 
   for (int lv = 0; lv < max_levels; ++lv) {
-    const double abs_level = from_start ? start_elevation + static_cast<double>(lv) * interval
-                                        : (first_k + static_cast<double>(lv)) * interval;
+    const double abs_level = base + (first_k + static_cast<double>(lv)) * interval;
     if (abs_level > abs_max) break;
     const float level = static_cast<float>(abs_level - shift);  // in the cells' local frame
     if (is_cancelled()) return {};
@@ -1495,15 +1503,16 @@ Volume2d5Result compute_volume_2d5(
   diff.valid_cells = valid;
 
   std::ostringstream rep;
+  const std::string& unit = params.unit;
   rep << std::fixed << std::setprecision(4);
   rep << "=== ComparaNori 2.5D Volume Report ===\n";
-  rep << "Grid: " << w << " x " << h << " cells (step = " << step << " m)\n";
+  rep << "Grid: " << w << " x " << h << " cells (step = " << step << " " << unit << ")\n";
   rep << "Matched Cells: " << valid << " / " << total << " (" << (100.0 * valid / total) << "%)\n";
-  rep << "Matched Surface Area: " << res.matched_area << " m^2\n";
-  rep << "Added Volume (Fill):  +" << res.fill_volume << " m^3\n";
-  rep << "Removed Volume (Cut): -" << res.cut_volume << " m^3\n";
-  rep << "Net Volume (Fill-Cut): " << res.net_volume << " m^3\n";
-  rep << "Height Diff Range: [" << res.min_diff << ", " << res.max_diff << "] m (Mean = " << res.mean_diff << " m)\n";
+  rep << "Matched Surface Area: " << res.matched_area << " " << unit << "^2\n";
+  rep << "Added Volume (Fill):  +" << res.fill_volume << " " << unit << "^3\n";
+  rep << "Removed Volume (Cut): -" << res.cut_volume << " " << unit << "^3\n";
+  rep << "Net Volume (Fill-Cut): " << res.net_volume << " " << unit << "^3\n";
+  rep << "Height Diff Range: [" << res.min_diff << ", " << res.max_diff << "] " << unit << " (Mean = " << res.mean_diff << " " << unit << ")\n";
   res.report = rep.str();
 
   const double abs_max = std::max({std::fabs(min_d), std::fabs(max_d), 1e-6});

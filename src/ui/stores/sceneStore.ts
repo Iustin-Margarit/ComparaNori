@@ -1,9 +1,11 @@
+import { displayAfterEdit } from '@ui/components/colorRange';
 import { create, type StateCreator } from 'zustand';
 import type {
   Aabb3,
   CloudDisplaySettings,
   CloudSummary,
   ColorRampId,
+  EntityTransformArg,
   GpuBackend,
   GpuCapabilityInfo,
   LabeledPoint,
@@ -16,6 +18,7 @@ import type {
 } from '@shared/ipc';
 import type { ProjectionMode } from '@engine/camera/cadCamera';
 import { displayTransform, reconcileSceneOrigin } from '@engine/scene/sceneFrame';
+import { commonUnit, setCurrentUnit, unitFromEpsgCode, unitFromWkt, type LengthUnit } from '@shared/units';
 import { isCancelledError } from '@shared/engineProtocol';
 import { describeCancel } from '@ui/format';
 import { useHistoryStore } from './historyStore';
@@ -237,6 +240,12 @@ interface SceneState {
    * store on every change of `entities`; never set it directly.
    */
   sceneOrigin: [number, number, number] | null;
+  /**
+   * 12.1c: what lengths are shown in: the unit the clouds' coordinate systems name, 'm' when none
+   * does. Kept while the scene is not empty (a mesh made from a cloud in feet names no unit). Set by
+   * the store on every change of `entities`; coordinates are never converted.
+   */
+  lengthUnit: LengthUnit;
   selectedIds: string[];
   searchQuery: string;
 
@@ -263,6 +272,7 @@ interface SceneState {
     projectPath: string;
     /** The scene origin the project was saved with (it stays while any item has a shift). */
     sceneOrigin?: [number, number, number] | null;
+    lengthUnit?: LengthUnit;
   }) => void;
   clearScene: () => void;
   setSysInfo: (info: NativeSystemInfo) => void;
@@ -310,7 +320,8 @@ interface SceneState {
     recordUndo?: boolean;
   }) => string;
   updateMeshDisplay: (id: string, patch: Partial<MeshDisplaySettings>) => void;
-  updateMeshSummary: (id: string, meshSummary: MeshSummary) => void;
+  /** Shows `meshSummary` on a mesh entity, at `transform`. */
+  updateMeshSummary: (id: string, meshSummary: MeshSummary, transform: readonly number[]) => void;
 
   // Undoable Scene Tree & Inspector operations
   toggleVisibility: (id: string) => void;
@@ -331,7 +342,9 @@ interface SceneState {
     id: string,
     cloudSummary: CloudSummary,
     octreeMeta?: OctreeMeta,
-    labels?: LabeledPoint[]
+    labels?: LabeledPoint[],
+    /** BL-086: the entity transform that belongs to this data; unchanged when omitted. */
+    transform?: readonly number[]
   ) => boolean;
   /**
    * BL-076: gives a view-only point cloud entity the cloud a deferred `.cnori` open verified
@@ -350,6 +363,11 @@ interface SceneState {
    * and its native data is released at once (an open that failed verification or was cancelled).
    */
   discardEntity: (id: string) => void;
+  /**
+   * 12.1a: each reopened item takes the place of the lost one: its name, folder, position, visibility
+   * and colours. The lost items, and the folders the reopened ones came in, go. Not undoable.
+   */
+  replaceLostItems: (pairs: ReadonlyArray<{ lostId: string; newId: string }>) => void;
   applyMatrixTransform: (id: string, deltaMat16RowMajor: number[], label?: string) => void;
   setEntityTransformRaw: (id: string, mat16RowMajor: number[]) => void;
   commitEntityTransform: (
@@ -623,6 +641,14 @@ export function hasUnbakedTransform(e: SceneEntity): boolean {
 }
 
 /**
+ * BL-086: where the scene shows `e`, for the engine operations that take several entities: its
+ * transform when that is not in its data yet, else null (the engine then keeps using its caches).
+ */
+export function shownTransform(e: SceneEntity): EntityTransformArg {
+  return hasUnbakedTransform(e) ? [...e.transform] : null;
+}
+
+/**
  * BL-074: the model matrix that places an entity in the viewport's scene frame,
  * `T(shift − sceneOrigin) · transform`. Use it wherever local coordinates meet viewport world space:
  * drawing, picking, clipping, segmentation, slicing, profiles and the gizmo.
@@ -663,6 +689,28 @@ export function nextSceneOrigin(
   return reconcileSceneOrigin(prev, anyShifted, anyShifted && !prev ? preferredSceneShift(entities, rootOrder) : undefined);
 }
 
+/** The unit an item's file names; null when it names none. */
+export function entityUnit(e: SceneEntity): LengthUnit | null {
+  if (e.cloudSummary) return unitFromWkt(e.cloudSummary.crsWkt) ?? unitFromEpsgCode(e.cloudSummary.linearUnitCode);
+  return e.vectorData ? unitFromWkt(e.vectorData.crsWkt) : null;
+}
+
+/** 12.1c: the scene's unit after `entities` changed (sticky; see `SceneState.lengthUnit`). */
+export function nextLengthUnit(prev: LengthUnit, entities: Record<string, SceneEntity>): LengthUnit {
+  const items = Object.values(entities);
+  return items.length === 0 ? 'm' : commonUnit(items.map(cachedUnit), prev);
+}
+
+/** Entities are replaced on every edit, their summaries are not: a WKT is read once. */
+const unitCache = new WeakMap<object, LengthUnit | null>();
+function cachedUnit(e: SceneEntity): LengthUnit | null {
+  const key = e.cloudSummary ?? e.vectorData;
+  if (!key) return null;
+  let unit = unitCache.get(key);
+  if (unit === undefined) unitCache.set(key, (unit = entityUnit(e)));
+  return unit;
+}
+
 /**
  * BL-074: wraps the store's `set` so that every update that changes `entities` also brings
  * `sceneOrigin` up to date, in the same update (one notification, never a stale origin).
@@ -681,6 +729,11 @@ const trackSceneOrigin =
             : Object.keys(patch.entities).length > 0;
         const next: Partial<SceneState> = { ...patch, projectDirty: nextDirty };
         if (origin !== s.sceneOrigin) next.sceneOrigin = origin;
+        const unit = nextLengthUnit(s.lengthUnit, patch.entities);
+        if (unit !== s.lengthUnit) {
+          next.lengthUnit = unit;
+          setCurrentUnit(unit); // before React renders with it
+        }
         return next;
       }, replace as false | undefined);
     }) as typeof set;
@@ -715,6 +768,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
   rootOrder: [],
   childOrder: {},
   sceneOrigin: null,
+  lengthUnit: 'm',
   selectedIds: [],
   searchQuery: '',
 
@@ -746,9 +800,10 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
       ...(projectPath !== undefined ? { currentProjectPath: projectPath } : { currentProjectPath: s.currentProjectPath }),
     })),
 
-  restoreProjectTree: ({ entities, rootOrder, childOrder, projectPath, sceneOrigin }) => {
+  restoreProjectTree: ({ entities, rootOrder, childOrder, projectPath, sceneOrigin, lengthUnit }) => {
     useHistoryStore.getState().clear();
-    set({ sceneOrigin: sceneOrigin ?? null });
+    set({ sceneOrigin: sceneOrigin ?? null, lengthUnit: lengthUnit ?? 'm' });
+    setCurrentUnit(lengthUnit ?? 'm');
     set({
       entities,
       rootOrder: [...rootOrder],
@@ -1043,7 +1098,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
       };
     }),
 
-  updateMeshSummary: (id, meshSummary) =>
+  updateMeshSummary: (id, meshSummary, transform) =>
     set((s) => {
       const ent = s.entities[id];
       if (!ent || ent.kind !== 'mesh') return s;
@@ -1055,6 +1110,7 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
             meshId: meshSummary.id,
             meshSummary,
             meshVersion: (ent.meshVersion ?? 1) + 1,
+            transform: [...transform],
           },
         },
       };
@@ -1353,7 +1409,52 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
       };
     }),
 
-  updateCloudEntityData: (id, cloudSummary, octreeMeta, labels) => {
+  replaceLostItems: (pairs) =>
+    set((s) => {
+      const entities = { ...s.entities };
+      const lostOf = new Map<string, string>(); // new id -> lost id
+      const newOf = new Map<string, string>(); // lost id -> new id
+      const emptied = new Set<string>();
+      for (const { lostId, newId } of pairs) {
+        const lost = entities[lostId];
+        const opened = entities[newId];
+        if (!lost || !opened) continue;
+        if (opened.parentId && opened.parentId !== lost.parentId) emptied.add(opened.parentId);
+        const sameField = lost.octreeMeta?.scalarName === opened.octreeMeta?.scalarName;
+        entities[newId] = {
+          ...opened,
+          name: lost.name,
+          parentId: lost.parentId,
+          visible: lost.visible,
+          transform: [...lost.transform],
+          display: sameField ? displayAfterEdit(lost.display, lost.octreeMeta, opened.octreeMeta) : opened.display,
+          ...(lost.meshDisplay ? { meshDisplay: lost.meshDisplay } : {}),
+        };
+        delete entities[lostId];
+        lostOf.set(newId, lostId);
+        newOf.set(lostId, newId);
+      }
+      for (const gid of emptied) {
+        if (!Object.values(entities).some((e) => e.parentId === gid)) delete entities[gid];
+      }
+      const place = (list: readonly string[]): string[] =>
+        list
+          .filter((id) => !lostOf.has(id))
+          .map((id) => newOf.get(id) ?? id)
+          .filter((id) => entities[id]);
+      return {
+        entities,
+        rootOrder: place(s.rootOrder),
+        childOrder: Object.fromEntries(
+          Object.entries(s.childOrder)
+            .filter(([gid]) => entities[gid])
+            .map(([gid, list]) => [gid, place(list)])
+        ),
+        selectedIds: [...new Set(s.selectedIds.map((id) => newOf.get(id) ?? id))].filter((id) => entities[id]),
+      };
+    }),
+
+  updateCloudEntityData: (id, cloudSummary, octreeMeta, labels, transform) => {
     const cur = get().entities[id];
     if (!cur) return false;
     set((s) => ({
@@ -1363,7 +1464,9 @@ export const useSceneStore = create<SceneState>()(trackSceneOrigin((set, get) =>
           ...cur,
           cloudSummary,
           octreeMeta: octreeMeta ?? cur.octreeMeta,
+          display: displayAfterEdit(cur.display, cur.octreeMeta, octreeMeta ?? cur.octreeMeta),
           labels: labels ?? cur.labels,
+          transform: transform ? [...transform] : cur.transform,
         },
       },
     }));

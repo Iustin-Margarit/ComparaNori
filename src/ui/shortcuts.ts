@@ -1,7 +1,9 @@
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useToolStore } from '@ui/stores/toolStore';
+import { endTutorial, hideTip, useTutorialStore } from '@ui/stores/tutorialStore';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
+import { cancelDrag } from '@ui/viewportDrag';
 import {
   fitCameraToSelectionOrAll,
   openFilesAction,
@@ -9,6 +11,8 @@ import {
   setCameraStandardView,
   toggleCameraProjection,
 } from '@ui/actions/workspaceActions';
+import { stopPreviewAction } from '@ui/actions/flythroughActions';
+import { useFlythroughStore } from '@ui/stores/flythroughStore';
 import { newSceneAction, saveProjectAction } from '@ui/actions/projectActions';
 
 export const ZEN_SHORTCUT_LABEL = 'F11';
@@ -29,6 +33,7 @@ export interface KeyEventLike {
   shiftKey: boolean;
   altKey: boolean;
   target: EventTarget | null;
+  defaultPrevented?: boolean;
   preventDefault(): void;
 }
 
@@ -93,7 +98,7 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
 
   if (ctrl && key === 'z' && !e.shiftKey) {
     e.preventDefault();
-    undoWithFeedback();
+    if (!cancelDrag()) undoWithFeedback(); // the newest change is the one still under the mouse
     return true;
   }
   if ((ctrl && key === 'y') || (ctrl && key === 'z' && e.shiftKey)) {
@@ -124,6 +129,7 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
     return true;
   }
   if (e.key === 'Escape') {
+    if (e.defaultPrevented) return false; // it just closed a menu or a popover
     const ui = useUiPrefsStore.getState();
     if (ui.helpOpen) {
       e.preventDefault();
@@ -135,10 +141,32 @@ export function handleAppKeyDown(e: KeyEventLike): boolean {
       ui.setSettingsOpen(false);
       return true;
     }
+    if (useFlythroughStore.getState().playing) {
+      e.preventDefault();
+      stopPreviewAction();
+      return true;
+    }
+    if (cancelDrag()) {
+      e.preventDefault();
+      return true;
+    }
     const ts = useToolStore.getState();
+    if (ts.segPolyNdc.length > 0 || ts.brushStrokes.length > 0) {
+      e.preventDefault();
+      ts.clearSegSelection();
+      return true;
+    }
     if (ts.activeTool !== 'navigate') {
       e.preventDefault();
       ts.setActiveTool('navigate');
+      return true;
+    }
+    // Last: everything else that Esc can close comes first.
+    const guide = useTutorialStore.getState();
+    if (!modalOpen && (guide.step !== null || guide.tip)) {
+      e.preventDefault();
+      if (guide.step !== null) endTutorial();
+      else hideTip();
       return true;
     }
     return false;

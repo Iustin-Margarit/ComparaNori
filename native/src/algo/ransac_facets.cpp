@@ -1476,7 +1476,7 @@ FacetsResult extract_facets(
 
   std::ostringstream csv;
   csv << std::fixed << std::setprecision(4);
-  csv << "facet_id,point_count,dip_deg,dip_dir_deg,area_m2,rms_m,cx,cy,cz,nx,ny,nz\n";
+  csv << "facet_id,point_count,dip_deg,dip_dir_deg,area_" << params.unit << "2,rms_" << params.unit << ",cx,cy,cz,nx,ny,nz\n";
 
   for (size_t fi = 0; fi < merged_facets.size(); ++fi) {
     const auto& mf = merged_facets[fi];

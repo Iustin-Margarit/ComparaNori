@@ -9,11 +9,14 @@
  *    into a newer one).
  *  - Every engine start has a `generation`. The port handed to renderers and the `restarted`
  *    event carry it, so the renderer acts on `restarted` only once it holds the new port.
+ *  - Every engine start hands out ids from a range of its own (`idBaseOf`): an item that outlived a
+ *    crash can only be "not found", never another file's data.
  */
 import { MessageChannelMain, utilityProcess, type UtilityProcess, type WebContents } from 'electron';
 import path from 'node:path';
 import type { NativeSystemInfo } from '@shared/ipc';
 import { grantKey } from '@shared/grantKey';
+import { removePartialExports } from './leftovers';
 import {
   ENGINE_IPC,
   type EngineEvent,
@@ -31,6 +34,10 @@ export interface EngineReadyInfo {
 }
 
 const MAX_RESTARTS_PER_MINUTE = 3;
+
+/** 12.1a: ids one engine start may use. Ids are uint32, so the ranges repeat only after 4,000 starts. */
+const IDS_PER_ENGINE = 1_000_000;
+export const idBaseOf = (generation: number): number => ((generation - 1) % 4_000) * IDS_PER_ENGINE;
 
 interface PendingAck {
   child: UtilityProcess;
@@ -50,6 +57,9 @@ export class EngineHost {
   private readonly renderers = new Set<WebContents>();
   private restartTimes: number[] = [];
   private shuttingDown = false;
+  /** 12.1b: calls of the current host that are writing a file. */
+  private writing = 0;
+  private writingDone: Array<() => void> = [];
   /** Terminal: a fatal host report, or the restart limit was hit. whenReady() rejects from then on. */
   private terminalError: string | null = null;
 
@@ -67,9 +77,18 @@ export class EngineHost {
     const child = utilityProcess.fork(this.entryPath, [], {
       serviceName: 'ComparaNori Native Engine',
       stdio: 'inherit',
-      env: { ...process.env, ...this.extraEnv, CNORI_RESOURCES_PATH: process.resourcesPath ?? '' },
+      env: {
+        ...process.env,
+        ...this.extraEnv,
+        CNORI_RESOURCES_PATH: process.resourcesPath ?? '',
+        CNORI_ID_BASE: String(idBaseOf(generation)),
+      },
     });
     this.child = child;
+    this.setWriting(0);
+    // `pid` is undefined again by the time 'exit' is delivered.
+    let pid: number | undefined;
+    child.on('spawn', () => (pid = child.pid));
 
     child.on('message', (msg: HostControlReply) => {
       switch (msg?.kind) {
@@ -94,6 +113,9 @@ export class EngineHost {
           }
           break;
         }
+        case 'writing':
+          if (this.child === child) this.setWriting(msg.active);
+          break;
         case 'fatal':
           this.rejectAcksOf(child, msg.error);
           this.setTerminal(msg.error);
@@ -109,9 +131,37 @@ export class EngineHost {
       if (this.child !== child) return;
       this.child = null;
       this.readyInfo = null;
+      this.setWriting(0);
+      if (pid) removePartialExports(this.writeDirs(), pid);
       if (this.shuttingDown || this.terminalError) return;
       this.handleUnexpectedExit(code);
     });
+  }
+
+  private setWriting(active: number): void {
+    this.writing = active;
+    if (active === 0) for (const done of this.writingDone.splice(0)) done();
+  }
+
+  /** The folders of every file the engine was allowed to write this session. */
+  private writeDirs(): string[] {
+    return [...this.grantLog.values()].filter((g) => g.modes.has('write')).map((g) => path.dirname(g.path));
+  }
+
+  /** True while the engine is writing a file. */
+  get isWriting(): boolean {
+    return this.writing > 0;
+  }
+
+  /** 12.1b: cancels every file being written; resolves when they are gone, or after `limitMs`. */
+  async stopWriting(limitMs: number): Promise<void> {
+    if (!this.child || !this.postTo(this.child, { kind: 'stop-writing' }) || !this.isWriting) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      new Promise<void>((resolve) => this.writingDone.push(resolve)),
+      new Promise<void>((resolve) => (timer = setTimeout(resolve, limitMs))),
+    ]);
+    clearTimeout(timer);
   }
 
   private rejectAcksOf(child: UtilityProcess, reason: string): void {
@@ -263,7 +313,10 @@ export class EngineHost {
     this.setTerminal('Native engine stopped');
     if (child) {
       this.rejectAcksOf(child, 'Native engine stopped');
+      const pid = child.pid;
       child.kill();
+      // Only a writer that did not stop in time (or an app ended without closing its window) left one.
+      if (this.isWriting && pid) removePartialExports(this.writeDirs(), pid);
     }
   }
 }

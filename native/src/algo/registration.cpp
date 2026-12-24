@@ -550,6 +550,27 @@ void apply_global_transform_to_cloud(
   cloud.recompute_bounds();
 }
 
+std::array<double, 16> shown_global_matrix(
+    const EntityTransform& entity,
+    const std::array<double, 3>& global_shift,
+    const std::array<double, 16>& then) {
+  if (!entity) return then;
+  std::array<double, 16> to_local = mat4_identity();
+  std::array<double, 16> to_global = mat4_identity();
+  for (size_t r = 0; r < 3; ++r) {
+    to_local[r * 4 + 3] = -global_shift[r];
+    to_global[r * 4 + 3] = global_shift[r];
+  }
+  return mat4_mul(then, mat4_mul(to_global, mat4_mul(*entity, to_local)));
+}
+
+std::shared_ptr<const PointCloud> placed_as_shown(std::shared_ptr<const PointCloud> src, const EntityTransform& entity) {
+  if (!src || !entity) return src;
+  auto placed = std::make_shared<PointCloud>(*src);  // shares every column; the moved ones detach
+  apply_global_transform_to_cloud(*placed, shown_global_matrix(entity, src->global_shift), true);
+  return placed;
+}
+
 void apply_global_transform_to_mesh(
     TriangleMesh& mesh,
     const std::array<double, 16>& mat4,
@@ -584,6 +605,12 @@ void apply_global_transform_to_mesh(
   mesh.compute_normals_and_pseudonormals();
   double area_unused = 0.0, vol_unused = 0.0;
   mesh.compute_area_and_volume(area_unused, vol_unused);
+}
+
+TriangleMesh moved_mesh(const TriangleMesh& src, const EntityTransform& entity, const std::array<double, 16>& mat4) {
+  TriangleMesh next = src;
+  apply_global_transform_to_mesh(next, shown_global_matrix(entity, src.global_shift, mat4), true);
+  return next;
 }
 
 // =============================================================================

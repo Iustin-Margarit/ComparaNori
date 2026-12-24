@@ -4,6 +4,7 @@
 #include "cnori/cloud_ops.hpp"
 #include "cnori/kdtree.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <tuple>
 #include <unordered_set>
@@ -144,6 +145,13 @@ size_t CloudRegistry::history_bytes_locked() const {
   return bytes;
 }
 
+void CloudRegistry::set_id_base(uint32_t base) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  for (uint32_t* next : {&next_cloud_id_, &next_octree_id_, &next_mesh_id_, &next_raster_id_}) {
+    if (*next <= base) *next = base + 1;
+  }
+}
+
 uint32_t CloudRegistry::add(PointCloud&& cloud) {
   cloud.freeze();
   auto head = std::make_shared<const PointCloud>(std::move(cloud));
@@ -282,6 +290,29 @@ void CloudRegistry::clear() {
   purge_kdtree_cache();
 }
 
+namespace {
+
+/// BL-134: ProjLinearUnitsGeoKey (3076) of the LAS GeoKeyDirectory record, 0 when there is none.
+/// The record comes from the file: every read stays inside its bytes.
+uint32_t linear_unit_of(const std::vector<LasVlr>& vlrs) {
+  for (const LasVlr& v : vlrs) {
+    if (v.record_id != 34735 || v.user_id != "LASF_Projection") continue;
+    const auto u16 = [&](size_t i) {
+      return static_cast<uint32_t>(v.data[i * 2]) | (static_cast<uint32_t>(v.data[i * 2 + 1]) << 8);
+    };
+    const size_t words = v.data.size() / 2;
+    if (words < 4) continue;
+    const size_t keys = std::min<size_t>(u16(3), (words - 4) / 4);
+    for (size_t k = 0; k < keys; ++k) {
+      const size_t at = 4 + k * 4;
+      if (u16(at) == 3076 && u16(at + 1) == 0) return u16(at + 3);
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
 CloudSummary CloudRegistry::summarize_cloud(uint32_t id, const PointCloud& cloud, uint64_t version) {
   CloudSummary s{};
   s.id = id;
@@ -289,6 +320,8 @@ CloudSummary CloudRegistry::summarize_cloud(uint32_t id, const PointCloud& cloud
   s.name = cloud.name;
   s.source_path = cloud.source_path;
   s.crs_wkt = cloud.crs_wkt;
+  s.linear_unit_code = linear_unit_of(cloud.las_meta.crs_vlrs);
+  s.las_not_kept = cloud.las_meta.not_kept;
   s.point_count = cloud.size();
   s.memory_bytes = cloud.memory_bytes();
   s.global_shift = cloud.global_shift;

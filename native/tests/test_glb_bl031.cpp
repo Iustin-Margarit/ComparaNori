@@ -156,6 +156,14 @@ TEST_CASE("BL-031: the GLB container length must fit the format's uint32 fields"
   CHECK_FALSE(glb_container_length(0, std::numeric_limits<uint64_t>::max()).has_value());
 }
 
+TEST_CASE("BL-081: a binary STL never writes a triangle count cut to 32 bits", "[bl081][io]") {
+  using cnori::detail::binary_stl_triangle_count;
+  CHECK(binary_stl_triangle_count(0) == 0u);
+  CHECK(binary_stl_triangle_count(0xFFFFFFFFull) == 0xFFFFFFFFu);
+  CHECK_FALSE(binary_stl_triangle_count(0x100000000ull).has_value());
+  CHECK_FALSE(binary_stl_triangle_count(std::numeric_limits<uint64_t>::max()).has_value());
+}
+
 TEST_CASE("BL-031: a third-party glTF's node translation is applied (Khronos SimpleMeshes)", "[bl031][gltf][io]") {
   // Two root nodes instance one triangle (0,0,0) (1,0,0) (0,1,0); the second is translated by +1 x.
   const auto r = cnori::load_triangle_mesh(third_party("SimpleMeshes.gltf"), false);

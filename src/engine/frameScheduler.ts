@@ -9,11 +9,17 @@ export class FrameScheduler {
   private lastSig: Float64Array | null = null;
   renderedFrames = 0;
   skippedFrames = 0;
+  /** Whether the camera or viewport was different at the last call (the view is moving). */
+  viewChanged = false;
   /** Why frames were rendered (diagnostics). */
   readonly reasons = { invalidated: 0, viewChanged: 0, continuous: 0 };
 
+  /** Told about every `invalidate`, so that a resting loop starts again. */
+  onInvalidate: (() => void) | null = null;
+
   invalidate(): void {
     this.dirty = true;
+    this.onInvalidate?.();
   }
 
   /** Decides for this rAF tick; `sig` describes everything the camera / viewport contributes. */
@@ -32,6 +38,7 @@ export class FrameScheduler {
       if (!this.lastSig || this.lastSig.length !== sig.length) this.lastSig = new Float64Array(sig.length);
       this.lastSig.set(sig);
     }
+    this.viewChanged = changed;
     const render = this.dirty || changed || continuous;
     if (this.dirty) this.reasons.invalidated += 1;
     else if (changed) this.reasons.viewChanged += 1;

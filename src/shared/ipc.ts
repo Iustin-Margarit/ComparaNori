@@ -1,4 +1,6 @@
 import type { EngineEvent, JobEvent } from './engineProtocol';
+import type { FilmFormat } from './film';
+import type { AssistantSettings, AssistantSettingsChange, ChatMessage } from './assistant/settings';
 
 export interface IsaFlags {
   sse2: boolean;
@@ -108,6 +110,10 @@ export interface CloudSummary {
   name: string;
   sourcePath: string;
   crsWkt: string;
+  /** EPSG code of the map unit a LAS file's GeoKeys name (9001 metre, 9002 foot, 9003 US foot); 0 = none. */
+  linearUnitCode?: number;
+  /** What the LAS file it came from had that a saved LAS / LAZ copy will not (BL-049, BL-051, BL-105). */
+  lasNotKept?: Array<'nir' | 'fineColor' | 'records'>;
   pointCount: number;
   memoryBytes: number;
   /** ADR-0002: registry version of this snapshot (1 on add, +1 per commit). */
@@ -673,6 +679,8 @@ export interface MeshSummary {
 export interface LoadMeshResult {
   mesh: MeshSummary;
   elapsedMs: number;
+  /** BL-037: glTF parts left out because they are not plain triangles (lines, points, strips, fans). */
+  skippedParts: number;
 }
 
 /** H-31: what a PLY header declares (read without the body). A PLY with faces is a mesh. */
@@ -820,6 +828,9 @@ export interface VectorLoadResult {
   elapsedMs: number;
 }
 
+/** BL-121: the geometry part of a `VectorLoadResult`, as read back from a project asset. */
+export type LineGeometry = Pick<VectorLoadResult, 'vertices' | 'lineIndices' | 'localBounds'>;
+
 export interface VectorLoadOptions {
   /**
    * Preferred shift (e.g. a cloud's, so the lines overlay it): used when the data lies near it,
@@ -885,6 +896,8 @@ export interface RasterizeResult {
   rasterCloud?: CloudSummary;
   rasterMesh?: MeshSummary;
   contourCount: number;
+  /** BL-033: heights above the engine's limit of 500 contour levels, not drawn. */
+  contourLevelsSkipped: number;
   elapsedMs: number;
 }
 
@@ -897,6 +910,8 @@ export interface Volume2d5Params {
   constantPlaneZ?: number;
   generateDiffCloud?: boolean;
   generateDiffMesh?: boolean;
+  /** What the report calls the data's length unit (default "m"). Nothing is converted. */
+  unit?: string;
 }
 
 export interface Volume2d5Result {
@@ -987,6 +1002,8 @@ export interface FacetsParams {
   minPoints?: number;
   maxEdgeLength?: number;
   generateMesh?: boolean;
+  /** The length unit named in the CSV header (default "m"). Nothing is converted. */
+  unit?: string;
 }
 
 export interface FacetSummaryInfo {
@@ -1143,6 +1160,10 @@ export const IPC_CHANNELS = {
   SEGMENT_CLOUD_BRUSH: 'cnori:segment-cloud-brush',
   SAVE_TEXT_FILE: 'cnori:save-text-file',
   SAVE_PNG_FILE: 'cnori:save-png-file',
+  BEGIN_FILM_EXPORT: 'cnori:begin-film-export',
+  WRITE_FILM: 'cnori:write-film',
+  COMMIT_FILM: 'cnori:commit-film',
+  ABORT_FILM: 'cnori:abort-film',
   // Phase 5
   SUBSAMPLE_CLOUD: 'cnori:subsample-cloud',
   FILTER_OUTLIERS: 'cnori:filter-outliers',
@@ -1190,11 +1211,14 @@ export const IPC_CHANNELS = {
   GET_RECENT_FILES: 'cnori:get-recent-files',
   OPEN_RECENT_FILE: 'cnori:open-recent-file',
   CLEAR_RECENT_FILES: 'cnori:clear-recent-files',
+  FORGET_RECENT_FILE: 'cnori:forget-recent-file',
   // Desktop project & batch export shell channels
   BEGIN_PROJECT_SAVE: 'cnori:begin-project-save',
   COMMIT_PROJECT_SAVE: 'cnori:commit-project-save',
   ABORT_PROJECT_SAVE: 'cnori:abort-project-save',
   OPEN_PROJECT_DIALOG: 'cnori:open-project-dialog',
+  SAVE_PIPELINE_FILE: 'cnori:save-pipeline-file',
+  OPEN_PIPELINE_FILE: 'cnori:open-pipeline-file',
   EXTRACT_PROJECT: 'cnori:extract-project',
   CLEANUP_PROJECT_SESSION: 'cnori:cleanup-project-session',
   CHOOSE_BATCH_EXPORT_PATHS: 'cnori:choose-batch-export-paths',
@@ -1205,6 +1229,10 @@ export const IPC_CHANNELS = {
   LAUNCH_FILES: 'cnori:launch-files',
   SET_TASK_PROGRESS: 'cnori:set-task-progress',
   SHOW_IN_FOLDER: 'cnori:show-in-folder',
+  GET_ASSISTANT_SETTINGS: 'cnori:get-assistant-settings',
+  SET_ASSISTANT_SETTINGS: 'cnori:set-assistant-settings',
+  ASK_ASSISTANT: 'cnori:ask-assistant',
+  CANCEL_ASSISTANT: 'cnori:cancel-assistant',
 } as const;
 
 export interface ProjectAssetSpec {
@@ -1247,6 +1275,13 @@ export interface RecentFileEntry {
   ext: string;
   openedAt: number;
 }
+
+/**
+ * BL-086: where the scene shows an entity whose data was not moved with it: its row-major 4x4 entity
+ * transform (`shownTransform(entity)`), or null when it is shown where its data is. Operations on two
+ * or more entities take one per entity, as required arguments, so no caller can forget the move.
+ */
+export type EntityTransformArg = number[] | null;
 
 export interface CnoriBridgeApi {
   getSystemInfo(): Promise<NativeSystemInfo>;
@@ -1303,11 +1338,19 @@ export interface CnoriBridgeApi {
     splitOutside: boolean
   ): Promise<LoadCloudResult>;
   cloneCloud(cloudId: number, newName?: string): Promise<CloudSummary>;
-  mergeClouds(cloudIds: number[], mergedName?: string): Promise<CloudSummary>;
+  /** BL-086: `shown[i]` is where the scene shows cloud `i`; the merged points lie there. */
+  mergeClouds(cloudIds: number[], mergedName: string, shown: EntityTransformArg[]): Promise<CloudSummary>;
+  /**
+   * Moves the points by an absolute matrix (`applyToGlobal`) or a local one. With `shown` (needs
+   * `applyToGlobal`) the cloud is moved from where the scene shows it: its entity transform ends up
+   * in the points, so the entity must go back to the identity (`bakedTransform` of
+   * `commitCloudEdit`).
+   */
   applyTransformToCloud(
     cloudId: number,
     mat16RowMajor: number[],
-    applyToGlobal?: boolean
+    applyToGlobal?: boolean,
+    shown?: EntityTransformArg
   ): Promise<CloudSummary>;
   // Phase 4
   pickPointOctree(
@@ -1349,6 +1392,14 @@ export interface CnoriBridgeApi {
     content: string
   ): Promise<string | null>;
   savePngFile(defaultName: string, pngBytes: Uint8Array): Promise<string | null>;
+  /** 8.7: asks where to put a flythrough and starts writing it; null when the user backs out. */
+  beginFilmExport(format: FilmFormat, defaultName: string): Promise<string | null>;
+  /** `at` is a byte position in a video, or the number of a picture (from 1). */
+  writeFilm(token: string, at: number, bytes: Uint8Array): Promise<void>;
+  /** The finished video file, or the folder with the pictures. */
+  commitFilm(token: string): Promise<string>;
+  /** Removes everything the export wrote. */
+  abortFilm(token: string): Promise<void>;
   // Phase 5
   subsampleCloud(cloudId: number | null, params: SubsampleParams): Promise<SubsampleCloudResult>;
   filterOutliers(cloudId: number, params: OutlierFilterParams): Promise<OutlierFilterResult>;
@@ -1392,6 +1443,11 @@ export interface CnoriBridgeApi {
     mat16RowMajor: number[],
     applyToGlobal?: boolean
   ): Promise<MeshSummary>;
+  /**
+   * BL-124: a new mesh: this one moved by an absolute matrix from where the scene shows it (`shown`,
+   * its unbaked entity transform). The source mesh is not changed, so undo can show it again.
+   */
+  moveMesh(meshId: number, mat16RowMajor: number[], shown: EntityTransformArg): Promise<MeshSummary>;
   getMeshBuffers(meshId: number, scalarIndex?: number): Promise<MeshBuffersResult>;
   samplePointsOnMesh(meshId: number, sampleCount: number, seed?: number): Promise<SampleMeshResult>;
   alignPointPairs(
@@ -1401,29 +1457,40 @@ export interface CnoriBridgeApi {
   alignByTargetLabels(
     refTargetCloudId: number,
     alignedTargetCloudId: number,
-    linkedScanCloudId?: number,
-    constraints?: AlignConstraints
+    linkedScanCloudId: number,
+    constraints: AlignConstraints,
+    refShown: EntityTransformArg,
+    alignedShown: EntityTransformArg,
+    scanShown: EntityTransformArg
   ): Promise<PointPairAlignResult>;
   runIcp(
     refCloudId: number,
     alignedCloudId: number,
-    params?: IcpParams,
-    applyTransform?: boolean
+    params: IcpParams,
+    applyTransform: boolean,
+    refShown: EntityTransformArg,
+    alignedShown: EntityTransformArg
   ): Promise<IcpResult>;
   computeC2CDistance(
     refCloudId: number,
     comparedCloudId: number,
-    params?: C2CParams
+    params: C2CParams,
+    refShown: EntityTransformArg,
+    comparedShown: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   computeC2MDistance(
     meshId: number,
     comparedCloudId: number,
-    params?: C2MParams
+    params: C2MParams,
+    meshShown: EntityTransformArg,
+    comparedShown: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   computeM3C2Distance(
     cloud1Id: number,
     cloud2Id: number,
-    params?: M3C2Params
+    params: M3C2Params,
+    cloud1Shown: EntityTransformArg,
+    cloud2Shown: EntityTransformArg
   ): Promise<DistanceStatsResult>;
   // Phase 7
   saveCloudFile(
@@ -1437,8 +1504,16 @@ export interface CnoriBridgeApi {
     kind: 'geotiff' | 'contours' | 'cloud' | 'e57'
   ): Promise<string | null>;
   loadVectorPolylines(filePath: string, options?: VectorLoadOptions): Promise<VectorLoadResult>;
+  /** BL-121: a polyline item's geometry as a project asset (binary PLY, `vertex` + `edge`). */
+  saveLineGeometry(
+    vertices: Float32Array,
+    lineIndices: Uint32Array,
+    filePath: string
+  ): Promise<{ ok: boolean; elapsedMs: number }>;
+  loadLineGeometry(filePath: string): Promise<LineGeometry>;
   runCsf(cloudId: number, params?: CsfParams): Promise<CsfResult>;
-  rasterizeCloud(cloudId: number, params?: RasterizeParams): Promise<RasterizeResult>;
+  /** `shown`: where the scene shows the cloud (BL-125); the raster and its outputs lie there. */
+  rasterizeCloud(cloudId: number, params?: RasterizeParams, shown?: EntityTransformArg): Promise<RasterizeResult>;
   exportGeoTiff(
     rasterId: number,
     filePath: string,
@@ -1449,11 +1524,13 @@ export interface CnoriBridgeApi {
     interval: number,
     filePath: string,
     startElevation?: number
-  ): Promise<{ ok: boolean; contourCount: number; elapsedMs: number }>;
+  ): Promise<{ ok: boolean; contourCount: number; contourLevelsSkipped: number; elapsedMs: number }>;
   computeVolume2d5(
     groundCloudId: number | null,
     ceilCloudId: number,
-    params?: Volume2d5Params
+    params: Volume2d5Params,
+    groundShown: EntityTransformArg,
+    ceilShown: EntityTransformArg
   ): Promise<Volume2d5Result>;
   reconstructDelaunay2d5(
     cloudId: number,
@@ -1486,6 +1563,8 @@ export interface CnoriBridgeApi {
   openRecentFile(filePath: string): Promise<string | null>;
   /** Phase 10.3: clears main's persisted recent-files list. */
   clearRecentFiles(): Promise<void>;
+  /** BL-143: takes one file off that list (it could not be opened). */
+  forgetRecentFile(filePath: string): Promise<void>;
   /** Single-file project save: dialog + main-owned staging paths granted for native write. */
   beginProjectSave(defaultName: string, assets: ProjectAssetSpec[]): Promise<BeginProjectSaveResult | null>;
   /** Packs staged project assets + manifest JSON atomically into the chosen .cnoriproj file. */
@@ -1494,6 +1573,10 @@ export interface CnoriBridgeApi {
   abortProjectSave(token: string): Promise<void>;
   /** Native open dialog filtered to ComparaNori Project (.cnoriproj). */
   openProjectDialog(): Promise<string | null>;
+  /** 8.1: writes a recipe to a file the user picks. Returns its path, or null when cancelled. */
+  savePipelineFile(defaultName: string, content: string): Promise<string | null>;
+  /** 8.1: the text of a recipe file the user picks; `text` is null when it is too large to be one. */
+  openPipelineFile(): Promise<{ filePath: string; text: string | null } | null>;
   /** Extracts a previously granted .cnoriproj file into a private staging dir and grants reads. */
   extractProject(projectPath: string): Promise<ExtractProjectResult>;
   /** Removes staging directory created by extractProject. */
@@ -1520,6 +1603,12 @@ export interface CnoriBridgeApi {
   setTaskProgress(progress: number | 'busy' | null, attention?: boolean): Promise<void>;
   /** 11.8: shows a file this session wrote in Explorer. False if main did not write it or it is gone. */
   showInFolder(filePath: string): Promise<boolean>;
+  /** Phase 8.2: the optional AI server. The stored key is never handed to the renderer. */
+  getAssistantSettings(): Promise<AssistantSettings>;
+  setAssistantSettings(change: AssistantSettingsChange): Promise<AssistantSettings>;
+  /** Sends the messages to the user's AI server and gives its answer; rejects with a message for the user. */
+  askAssistant(messages: ChatMessage[]): Promise<string>;
+  cancelAssistant(): Promise<void>;
 
   // ---- H-02 / H-03: job binding (served by the renderer engine client) ----
   /**

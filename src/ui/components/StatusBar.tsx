@@ -13,6 +13,7 @@ import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { formatTelemetryStatus } from '@ui/components/viewport/telemetryFormat';
 import { requestViewportRemount } from '@ui/actions/workspaceActions';
 import { SegmentedControl } from '@ui/components/ui';
+import { StatusLine } from '@ui/components/StatusLine';
 
 export interface StatusBarProps {
   onResetLayout: () => void;
@@ -72,7 +73,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setHwOpen(false);
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); // this Esc is used up: a tool or the tutorial stays
+      setHwOpen(false);
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
@@ -84,7 +87,6 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
 
   const errorCount = logs.filter((l) => l.level === 'error').length;
   const warnCount = logs.filter((l) => l.level === 'warn').length;
-  const latestLog = logs.length > 0 ? logs[logs.length - 1] : null;
 
   const activeJobs = jobs.filter((j) => j.status === 'running' || j.status === 'cancelling');
   const activeJob = activeJobs[0] ?? null;
@@ -121,16 +123,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({ onResetLayout }) => {
           </span>
         </button>
 
-        {latestLog && (
-          <span
-            className={`truncate mono log-${latestLog.level}`}
-            style={{ fontSize: 'var(--text-xs)', opacity: 0.85, cursor: 'pointer' }}
-            title={latestLog.message}
-            onClick={() => setConsoleOpen(true, 'console')}
-          >
-            {latestLog.message}
-          </span>
-        )}
+        <StatusLine />
       </div>
 
       <div className="statusbar-center">

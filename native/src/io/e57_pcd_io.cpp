@@ -5,6 +5,7 @@
 #include "cnori/platform.hpp"
 #include "cnori/point_batch_reader.hpp"
 #include "batch_reader_impl.hpp"
+#include "scalar_columns.hpp"
 
 #include <fast_float/fast_float.h>
 
@@ -442,6 +443,7 @@ enum class E57FieldKind {
 
 struct E57ProtoField {
   std::string name;
+  bool extension = false;  // the element has a namespace prefix ("nor:normalX")
   E57FieldKind kind = E57FieldKind::Float64;
   int64_t minimum = 0;
   int64_t maximum = 0;
@@ -478,6 +480,7 @@ bool collect_e57_fields(const XmlNode& node, std::vector<E57ProtoField>& out, in
     }
     E57ProtoField f;
     f.name = strip_ns(c.tag);
+    f.extension = c.tag.find(':') != std::string::npos;
     if (t == "Float") {
       f.kind = c.attr("precision", "double") == "single" ? E57FieldKind::Float32 : E57FieldKind::Float64;
       const std::string mn = c.attr("minimum"), mx = c.attr("maximum");
@@ -700,6 +703,39 @@ namespace {
 
 /// H-27b1: one scan of an E57 file, set up from its XML node: metadata, the fields the reader
 /// decodes and where its compressed vector lies. Shared by `load_e57` and `E57BatchReader`.
+/// BL-118: a named field of an extension namespace: a LAS record column, or a scalar field.
+struct E57ExtraField {
+  int field = -1;  // index in E57Scan::fields
+  BuiltinScalarKind las = BuiltinScalarKind::None;
+  std::string name;  // scalar fields: unique in the scan
+};
+
+/// The point fields of the E57 standard (and of the normals extension), whatever their prefix.
+bool is_standard_e57_field(const std::string& name) noexcept {
+  static constexpr const char* kNames[] = {
+      "cartesianX", "cartesianY", "cartesianZ", "cartesianInvalidState", "sphericalRange", "sphericalAzimuth",
+      "sphericalElevation", "sphericalInvalidState", "rowIndex", "columnIndex", "returnIndex", "returnCount",
+      "intensity", "isIntensityInvalid", "colorRed", "colorGreen", "colorBlue", "isColorInvalid", "timeStamp",
+      "isTimeStampInvalid", "normalX", "normalY", "normalZ"};
+  for (const char* n : kNames) {
+    if (name == n) return true;
+  }
+  return false;
+}
+
+/// The LAS record column a field holds: the name and the type our writer uses must both match.
+const LasColumn* e57_las_column(const E57ProtoField& f) noexcept {
+  const LasColumn* c = find_las_column(f.name);
+  if (!c) return nullptr;
+  switch (c->type) {
+    case LasColumnType::U8: return f.kind == E57FieldKind::Integer && f.minimum == 0 && f.maximum == 255 ? c : nullptr;
+    case LasColumnType::U16: return f.kind == E57FieldKind::Integer && f.minimum == 0 && f.maximum == 65535 ? c : nullptr;
+    case LasColumnType::F32: return f.kind == E57FieldKind::Float32 ? c : nullptr;
+    case LasColumnType::F64: return f.kind == E57FieldKind::Float64 ? c : nullptr;
+  }
+  return nullptr;
+}
+
 struct E57Scan {
   PointCloud proto;  // metadata, no points
   PointBatchSchema schema;
@@ -712,6 +748,8 @@ struct E57Scan {
   int fcr = -1, fcg = -1, fcb = -1, fint = -1;
   int fnx = -1, fny = -1, fnz = -1;
   int fts = -1, ftsinv = -1;
+  std::vector<E57ExtraField> extra;
+  std::vector<BuiltinScalarKind> las_kinds;  // the LAS record columns among `extra`
   double rlo = 0, rhi = 255, glo = 0, ghi = 255, blo = 0, bhi = 255;
   uint64_t data_log = 0;  // logical offset of the first packet
   uint64_t sec_end = 0;   // logical end of the section, clamped to the file
@@ -836,6 +874,24 @@ E57Setup setup_e57_scan(
   sc.fts = field_index("timeStamp");
   sc.ftsinv = field_index("isTimeStampInvalid");
 
+  // BL-118: fields of an extension namespace are the scan's named scalar fields. Standard fields
+  // this loader does not use (row / column index, ...) stay out: they would double a scan's memory.
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const E57ProtoField& f = fields[i];
+    if (!f.extension || f.kind == E57FieldKind::Unsupported || is_standard_e57_field(f.name)) continue;
+    const LasColumn* las = e57_las_column(f);
+    if (las && std::find(sc.las_kinds.begin(), sc.las_kinds.end(), las->kind) == sc.las_kinds.end()) {
+      sc.extra.push_back({static_cast<int>(i), las->kind, {}});
+      sc.las_kinds.push_back(las->kind);
+    } else {
+      std::string name = f.name;  // two namespaces can use the same name
+      for (int n = 2; std::any_of(sc.extra.begin(), sc.extra.end(), [&](const E57ExtraField& x) { return x.name == name; }); ++n) {
+        name = f.name + "_" + std::to_string(n);
+      }
+      sc.extra.push_back({static_cast<int>(i), BuiltinScalarKind::None, std::move(name)});
+    }
+  }
+
   // H-13 / H-11b: a record count is only trusted as far as the section can hold it. Each record
   // takes `bits()` in every stored stream, and the streams occupy disjoint bytes, so the sum over
   // the used streams bounds it; a prototype whose used fields are all constant stores nothing and
@@ -851,6 +907,7 @@ E57Setup setup_e57_scan(
     used[static_cast<size_t>(sc.fts)] = true;
     if (sc.ftsinv >= 0) used[static_cast<size_t>(sc.ftsinv)] = true;
   }
+  for (const E57ExtraField& x : sc.extra) used[static_cast<size_t>(x.field)] = true;
   uint64_t sum_bits = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
     E57FieldDecoder d;
@@ -915,6 +972,14 @@ E57Setup setup_e57_scan(
   sc.schema.intensity = sc.fint >= 0;
   sc.schema.normals = sc.has_nrm;
   if (sc.fts >= 0) sc.schema.scalar_fields.push_back("TimeStamp");
+  for (const E57ExtraField& x : sc.extra) {
+    switch (x.las) {
+      case BuiltinScalarKind::None: sc.schema.scalar_fields.push_back(x.name); break;
+      case BuiltinScalarKind::GpsTime: sc.schema.gps_time = true; break;
+      case BuiltinScalarKind::Classification: sc.schema.classification = true; break;
+      default: sc.schema.las_info = true; break;
+    }
+  }
   return E57Setup::Ok;
 }
 
@@ -1073,6 +1138,7 @@ struct E57ScanCursor {
       dec[static_cast<size_t>(scan.fts)].used = true;
       if (scan.ftsinv >= 0) dec[static_cast<size_t>(scan.ftsinv)].used = true;
     }
+    for (const E57ExtraField& x : scan.extra) dec[static_cast<size_t>(x.field)].used = true;
     cur_log = scan.data_log;
     shift_set = !scan.auto_shift;
   }
@@ -1098,6 +1164,20 @@ struct E57ScanCursor {
     float* onz = s.has_nrm ? out.nz.data() : nullptr;
     float* ots = (s.fts >= 0 && !out.scalar_fields.empty()) ? out.scalar_fields[0].values.data() : nullptr;
     const Mat4 pm = s.proto.sensor.transform;
+    struct ExtraDst {
+      const double* src = nullptr;  // this chunk's decoded values
+      float* sf = nullptr;
+      BuiltinScalarKind las = BuiltinScalarKind::None;
+    };
+    std::vector<ExtraDst> extra(s.extra.size());
+    LasColumnOut las_out;
+    las_out.info = out.las_info.empty() ? nullptr : out.las_info.data();
+    las_out.gps = out.gps_time.empty() ? nullptr : out.gps_time.data();
+    las_out.cls = out.classification.empty() ? nullptr : out.classification.data();
+    for (size_t e = 0, f = s.fts >= 0 ? 1 : 0; e < extra.size(); ++e) {
+      extra[e].las = s.extra[e].las;
+      if (extra[e].las == BuiltinScalarKind::None) extra[e].sf = out.scalar_fields[f++].values.data();
+    }
 
     auto col = [&](int fi) -> const double* { return fi >= 0 ? scratch[static_cast<size_t>(fi)].data() : nullptr; };
     auto to8 = [](double v, double lo, double hi) noexcept -> uint8_t {
@@ -1122,6 +1202,7 @@ struct E57ScanCursor {
       const double *cr = col(s.fcr), *cg = col(s.fcg), *cb = col(s.fcb), *in = col(s.fint);
       const double *vx = col(s.fnx), *vy = col(s.fny), *vz = col(s.fnz);
       const double *ts = col(s.fts), *tsinv = col(s.ftsinv);
+      for (size_t e = 0; e < extra.size(); ++e) extra[e].src = col(s.extra[e].field);
       bool tset = ts_shift_set;
       double tsh = ts_shift;
       for (size_t i = 0; i < k; ++i) {
@@ -1174,6 +1255,10 @@ struct E57ScanCursor {
             }
             ots[n] = static_cast<float>(tv - tsh);
           }
+        }
+        for (const ExtraDst& x : extra) {
+          if (x.sf) x.sf[n] = static_cast<float>(x.src[i]);
+          else store_las_value(las_out, x.las, n, x.src[i]);
         }
         ++n;
       }
@@ -1253,6 +1338,10 @@ void prepare_e57_columns(const E57Scan& s, size_t rows, PointCloud& cloud) {
   if (s.fint >= 0) cloud.enable_intensity_uninitialized(rows);
   if (s.has_nrm) cloud.enable_normals_uninitialized(rows);
   if (s.fts >= 0) cloud.add_scalar_field("TimeStamp", rows);
+  make_las_column_out(s.las_kinds, rows, cloud);
+  for (const E57ExtraField& x : s.extra) {
+    if (x.las == BuiltinScalarKind::None) cloud.add_scalar_field(x.name, rows);
+  }
 }
 
 /// Cuts the columns to the `n` valid points, releasing the rows of invalid records when they
@@ -1279,6 +1368,9 @@ void fit_e57_columns(PointCloud& cloud, size_t n) {
   fit(cloud.nx);
   fit(cloud.ny);
   fit(cloud.nz);
+  fit(cloud.classification);
+  fit(cloud.las_info);
+  fit(cloud.gps_time);
   for (auto& sf : cloud.scalar_fields) fit(sf.values);
 }
 
@@ -1408,6 +1500,7 @@ LoadResult load_e57(
     }
     cloud.global_shift = cur.shift;
     fit_e57_columns(cloud, n);
+    cloud.las_meta.gps_time_shift = compute_gps_time_display_shift(cloud);
     if (n > 0) cloud.recompute_bounds();
     for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
 
@@ -1458,6 +1551,10 @@ bool save_e57_multi(
     bool has_intensity = false;
     bool has_normals = false;
     bool has_timestamp = false;
+    bool has_invalid_timestamp = false;        // BL-119: some values are missing (NaN)
+    std::vector<LasColumn> las_cols;           // BL-118
+    std::vector<const ScalarField*> fields;    // the other scalar fields (not TimeStamp)
+    std::vector<std::string> field_names;      // their element names
     bool local_pose = false;  // H-11: scanner-local points + pose (else world points, no pose)
     AABB3d stored_bounds;     // bounds of the coordinates as written (cartesianBounds)
   };
@@ -1478,6 +1575,24 @@ bool save_e57_multi(
     info.has_normals = c.has_normals();
     const ScalarField* sf_ts = c.find_scalar_field("TimeStamp");
     info.has_timestamp = (sf_ts != nullptr && sf_ts->values.size() == c.size());
+    if (info.has_timestamp) {
+      const float* ts = sf_ts->values.data();
+      info.has_invalid_timestamp = std::any_of(ts, ts + c.size(), [](float v) { return !std::isfinite(v); });
+    }
+    info.las_cols = las_columns_to_write(c, true);
+    info.fields = scalar_fields_to_write(c);
+    std::erase(info.fields, sf_ts);
+    {
+      ColumnNameRules rules;
+      rules.xml_name = true;
+      rules.reserved = {"cartesianx", "cartesiany", "cartesianz", "cartesianinvalidstate", "sphericalrange",
+                        "sphericalazimuth", "sphericalelevation", "sphericalinvalidstate", "rowindex", "columnindex",
+                        "returnindex", "returncount", "intensity", "isintensityinvalid", "colorred", "colorgreen",
+                        "colorblue", "iscolorinvalid", "timestamp", "istimestampinvalid", "normalx", "normaly", "normalz"};
+      std::vector<std::string> taken;
+      for (const LasColumn& lc : info.las_cols) taken.emplace_back(lc.name);
+      info.field_names = scalar_column_names(info.fields, rules, taken);
+    }
     // H-11: a rigid pose is written as the scan pose with scanner-local points (inverse pose),
     // so a re-import applies it exactly once. A non-rigid one cannot be an E57 pose.
     info.local_pose = c.sensor.has_pose && pose_is_rigid(c.sensor.transform);
@@ -1497,19 +1612,32 @@ bool save_e57_multi(
 
     const uint64_t data_phys_offset = writer.current_physical_offset();
 
-    // Bytestreams: X(f64), Y(f64), Z(f64) [, intensity(f32)] [, R(u8), G(u8), B(u8)] [, nx(f32), ny(f32), nz(f32)] [, timeStamp(f32)]
-    uint16_t bs_count = 3;
+    // Bytestreams: X(f64), Y(f64), Z(f64) [, intensity(f32)] [, R(u8), G(u8), B(u8)] [, nx(f32), ny(f32), nz(f32)] [, timeStamp(f32) [, isTimeStampInvalid(1 bit)]]
+    // [, LAS record columns] [, scalar fields (f32)]
+    const size_t extra_streams = info.las_cols.size() + info.fields.size();
+    size_t point_bytes = 24u + (info.has_intensity ? 4u : 0u) + (info.has_rgb ? 3u : 0u) + (info.has_normals ? 12u : 0u) +
+                         (info.has_timestamp ? 4u : 0u) + (info.has_invalid_timestamp ? 1u : 0u) + 4u * info.fields.size();
+    for (const LasColumn& lc : info.las_cols) point_bytes += lc.size;
+    if (extra_streams > 4000) {
+      if (err) *err = "E57 can store at most 4000 scalar fields per scan: " + path;
+      return false;
+    }
+    uint16_t bs_count = static_cast<uint16_t>(3u + extra_streams);
     if (info.has_intensity) bs_count += 1;
     if (info.has_rgb) bs_count += 3;
     if (info.has_normals) bs_count += 3;
     if (info.has_timestamp) bs_count += 1;
+    if (info.has_invalid_timestamp) bs_count += 1;
 
-    // Max chunk size keeps every DataPacket <= ~56 KB (< 65536 E57 packet limit)
-    constexpr size_t kChunkPts = 1024;
+    // A DataPacket holds at most 65536 bytes: 1024 points, fewer when there are many fields.
+    const size_t kChunkPts = std::clamp<size_t>((65000u - 6u - bs_count * 2u) / point_bytes, 1u, 1024u);
     std::vector<std::pair<uint64_t, uint64_t>> index_entries;
 
     std::vector<double> bx(kChunkPts), by(kChunkPts), bz(kChunkPts);
     std::vector<float> lnx, lny, lnz;
+    std::vector<uint8_t> las_bytes;
+    std::vector<float> ts_out;       // BL-119: the values with 0 in place of the missing ones
+    std::vector<uint8_t> ts_invalid;  // ... and their flags, 1 bit per point
     if (info.local_pose && info.has_normals) {
       lnx.resize(kChunkPts);
       lny.resize(kChunkPts);
@@ -1567,6 +1695,25 @@ bool save_e57_multi(
         bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
       }
       if (info.has_timestamp) bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
+      if (info.has_invalid_timestamp) {
+        // The flags are one bit stream through all packets: a packet carries the bytes it completes,
+        // the last one also the rest.
+        const size_t end = offset + cnt;
+        const size_t first_byte = offset / 8;
+        const size_t end_byte = end == c.size() ? (end + 7) / 8 : end / 8;
+        ts_invalid.assign(end_byte - first_byte, 0);
+        for (size_t p = first_byte * 8; p < std::min(end_byte * 8, c.size()); ++p) {
+          if (!std::isfinite(sf_ts->values[p])) ts_invalid[p / 8 - first_byte] |= static_cast<uint8_t>(1u << (p % 8));
+        }
+        ts_out.resize(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+          const float v = sf_ts->values[offset + i];
+          ts_out[i] = std::isfinite(v) ? v : 0.0f;
+        }
+        bs_lens.push_back(static_cast<uint16_t>(ts_invalid.size()));
+      }
+      for (const LasColumn& lc : info.las_cols) bs_lens.push_back(static_cast<uint16_t>(cnt * lc.size));
+      for (size_t f = 0; f < info.fields.size(); ++f) bs_lens.push_back(static_cast<uint16_t>(cnt * 4));
 
       size_t payload_bytes = 6u + bs_count * 2u;
       for (uint16_t l : bs_lens) payload_bytes += l;
@@ -1600,7 +1747,18 @@ bool save_e57_multi(
         writer.write(c.ny.data() + offset, cnt * 4);
         writer.write(c.nz.data() + offset, cnt * 4);
       }
-      if (info.has_timestamp) writer.write(sf_ts->values.data() + offset, cnt * 4);
+      if (info.has_invalid_timestamp) {
+        writer.write(ts_out.data(), cnt * 4);
+        writer.write(ts_invalid.data(), ts_invalid.size());
+      } else if (info.has_timestamp) {
+        writer.write(sf_ts->values.data() + offset, cnt * 4);
+      }
+      for (const LasColumn& lc : info.las_cols) {
+        las_bytes.resize(cnt * lc.size);
+        for (size_t i = 0; i < cnt; ++i) las_column_bytes(c, lc, offset + i, las_bytes.data() + i * lc.size);
+        writer.write(las_bytes.data(), las_bytes.size());
+      }
+      for (const ScalarField* sf : info.fields) writer.write(sf->values.data() + offset, cnt * 4);
       if (pkt_pad) writer.write_zeros(pkt_pad);
     }
 
@@ -1636,8 +1794,13 @@ bool save_e57_multi(
   std::ostringstream xml;
   xml << std::setprecision(15);
   xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+  // BL-118: E57 allows further point fields in a declared namespace of their own.
+  const bool any_named = std::any_of(scan_infos.begin(), scan_infos.end(), [](const WrittenScanInfo& i) {
+    return !i.las_cols.empty() || !i.fields.empty();
+  });
   xml << "<e57Root type=\"Structure\" xmlns=\"http://www.astm.org/COMMIT/E57/2010-e57-v1.0\" "
-         "xmlns:nor=\"http://www.libe57.org/E57_NOR_surface_normals.txt\">\n";
+         "xmlns:nor=\"http://www.libe57.org/E57_NOR_surface_normals.txt\""
+      << (any_named ? " xmlns:cnori=\"urn:comparanori:e57:scalar-fields:1\"" : "") << ">\n";
   xml << "  <formatName type=\"String\"><![CDATA[ASTM E57 3D Imaging Data File]]></formatName>\n";
   xml << "  <guid type=\"String\"><![CDATA[{CNORI-E57-ROOT-0001}]]></guid>\n";
   xml << "  <versionMajor type=\"Integer\">1</versionMajor>\n";
@@ -1697,6 +1860,19 @@ bool save_e57_multi(
       xml << "          <nor:normalZ type=\"Float\" precision=\"single\"/>\n";
     }
     if (info.has_timestamp) xml << "          <timeStamp type=\"Float\" precision=\"single\"/>\n";
+    if (info.has_invalid_timestamp) xml << "          <isTimeStampInvalid type=\"Integer\" minimum=\"0\" maximum=\"1\"/>\n";
+    for (const LasColumn& lc : info.las_cols) {
+      xml << "          <cnori:" << lc.name;
+      switch (lc.type) {
+        case LasColumnType::U8: xml << " type=\"Integer\" minimum=\"0\" maximum=\"255\"/>\n"; break;
+        case LasColumnType::U16: xml << " type=\"Integer\" minimum=\"0\" maximum=\"65535\"/>\n"; break;
+        case LasColumnType::F32: xml << " type=\"Float\" precision=\"single\"/>\n"; break;
+        case LasColumnType::F64: xml << " type=\"Float\" precision=\"double\"/>\n"; break;
+      }
+    }
+    for (const std::string& name : info.field_names) {
+      xml << "          <cnori:" << name << " type=\"Float\" precision=\"single\"/>\n";
+    }
     xml << "        </prototype>\n";
     xml << "        <codecs type=\"Vector\" allowHeterogeneousChildren=\"1\"/>\n";
     xml << "      </points>\n";
@@ -1903,7 +2079,7 @@ LoadResult load_pcd(
 
     if (lkey == "fields") {
       std::string tok;
-      while (iss >> tok) field_names.push_back(to_lower_str(tok));
+      while (iss >> tok) field_names.push_back(tok);
     } else if (lkey == "size") {
       std::string tok;
       uint64_t v = 0;
@@ -1961,7 +2137,7 @@ LoadResult load_pcd(
   for (size_t i = 0; i < field_names.size(); ++i) {
     fields[i] = {field_names[i], field_sizes[i], field_types[i], field_counts[i], stride};
     stride += static_cast<size_t>(fields[i].size) * fields[i].count;
-    const auto& fn = fields[i].name;
+    const std::string fn = to_lower_str(fields[i].name);  // scalar fields keep their own spelling
     if (fn == "x") idx_x = static_cast<int>(i);
     else if (fn == "y") idx_y = static_cast<int>(i);
     else if (fn == "z") idx_z = static_cast<int>(i);
@@ -1997,9 +2173,31 @@ LoadResult load_pcd(
   if (idx_nx >= 0 && idx_ny >= 0 && idx_nz >= 0) cloud.enable_normals_uninitialized(points_count);
   if (idx_int >= 0) cloud.enable_intensity_uninitialized(points_count);
   if (idx_cls >= 0) cloud.enable_classification_uninitialized(points_count);
+  // BL-118: LAS record fields (name and type as our writer stores them) go to their own columns.
+  std::vector<BuiltinScalarKind> extra_las;
+  std::vector<BuiltinScalarKind> las_kinds;
   for (int ef : extra_fields) {
-    cloud.add_scalar_field(fields[ef].name, points_count);
+    const PcdFieldSpec& f = fields[static_cast<size_t>(ef)];
+    const LasColumn* c = find_las_column(f.name);
+    const bool typed = c && f.count == 1 && f.size == c->size &&
+                       f.type == (c->type == LasColumnType::U8 || c->type == LasColumnType::U16 ? 'U' : 'F');
+    if (typed && std::find(las_kinds.begin(), las_kinds.end(), c->kind) == las_kinds.end()) {
+      extra_las.push_back(c->kind);
+      las_kinds.push_back(c->kind);
+    } else {
+      extra_las.push_back(BuiltinScalarKind::None);
+      cloud.add_scalar_field(f.name, points_count);
+    }
   }
+  const LasColumnOut las_out = make_las_column_out(las_kinds, points_count, cloud);
+  std::vector<float*> extra_sf;
+  for (size_t e = 0, f = 0; e < extra_fields.size(); ++e) {
+    extra_sf.push_back(extra_las[e] == BuiltinScalarKind::None ? cloud.scalar_fields[f++].values.data() : nullptr);
+  }
+  const auto store_extra = [&](size_t e, size_t i, double v) {
+    if (extra_sf[e]) extra_sf[e][i] = static_cast<float>(v);
+    else store_las_value(las_out, extra_las[e], i, v);
+  };
 
   bool shift_set = !opts.auto_global_shift;
 
@@ -2065,7 +2263,7 @@ LoadResult load_pcd(
       if (idx_int >= 0) cloud.intensity[out_i] = static_cast<float>(col_vals[idx_int]);
       if (idx_cls >= 0) cloud.classification[out_i] = static_cast<uint8_t>(col_vals[idx_cls]);
       for (size_t e = 0; e < extra_fields.size(); ++e) {
-        cloud.scalar_fields[e].values[out_i] = static_cast<float>(col_vals[extra_fields[e]]);
+        store_extra(e, out_i, col_vals[extra_fields[e]]);
       }
       ++out_i;
     }
@@ -2075,6 +2273,8 @@ LoadResult load_pcd(
       if (cloud.has_normals()) cloud.enable_normals_uninitialized(out_i);
       if (cloud.has_intensity()) cloud.enable_intensity_uninitialized(out_i);
       if (cloud.has_classification()) cloud.enable_classification_uninitialized(out_i);
+      if (!cloud.las_info.empty()) cloud.las_info.resize_uninitialized(out_i);
+      if (!cloud.gps_time.empty()) cloud.gps_time.resize_uninitialized(out_i);
       for (auto& sf : cloud.scalar_fields) sf.values.resize_uninitialized(out_i);
     }
   } else if (data_mode == "binary") {
@@ -2115,7 +2315,7 @@ LoadResult load_pcd(
       }
       for (size_t e = 0; e < extra_fields.size(); ++e) {
         const auto& ef = fields[extra_fields[e]];
-        cloud.scalar_fields[e].values[i] = static_cast<float>(read_pcd_scalar(row + ef.byte_offset, ef.size, ef.type));
+        store_extra(e, i, read_pcd_scalar(row + ef.byte_offset, ef.size, ef.type));
       }
     }
   } else if (data_mode == "binary_compressed") {
@@ -2173,7 +2373,7 @@ LoadResult load_pcd(
       }
       for (size_t e = 0; e < extra_fields.size(); ++e) {
         const int fi = extra_fields[e];
-        cloud.scalar_fields[e].values[i] = static_cast<float>(
+        store_extra(e, i,
             read_pcd_scalar(uncomp.data() + col_offsets[fi] + i * fields[fi].size, fields[fi].size, fields[fi].type));
       }
     }
@@ -2183,6 +2383,7 @@ LoadResult load_pcd(
   }
 
   for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
+  cloud.las_meta.gps_time_shift = compute_gps_time_display_shift(cloud);
   cloud.recompute_bounds();
   result.clouds.push_back(std::move(cloud));
   result.ok = true;
@@ -2214,6 +2415,15 @@ bool save_pcd(
   const bool use_double_xyz =
       needs_global_shift(cloud.global_shift[0], cloud.global_shift[1], cloud.global_shift[2]);
 
+  const std::vector<LasColumn> las_cols = las_columns_to_write(cloud, false);  // `label` is the classification
+  const std::vector<const ScalarField*> fields = scalar_fields_to_write(cloud);
+  std::vector<std::string> taken;
+  for (const LasColumn& c : las_cols) taken.emplace_back(c.name);
+  ColumnNameRules rules;
+  rules.reserved = {"x", "y", "z", "normal_x", "nx", "normal_y", "ny", "normal_z", "nz", "rgb", "rgba", "intensity",
+                    "label", "classification", "_"};
+  const std::vector<std::string> field_names = scalar_column_names(fields, rules, taken);
+
   std::ostringstream hdr;
   hdr << "# .PCD v0.7 - Point Cloud Data file format (ComparaNori)\n";
   hdr << "VERSION 0.7\n";
@@ -2222,21 +2432,28 @@ bool save_pcd(
   if (has_int) hdr << " intensity";
   if (has_nrm) hdr << " normal_x normal_y normal_z";
   if (has_cls) hdr << " label";
+  for (const LasColumn& c : las_cols) hdr << ' ' << c.name;
+  for (const std::string& name : field_names) hdr << ' ' << name;
   hdr << "\nSIZE " << (use_double_xyz ? "8 8 8" : "4 4 4");
   if (has_rgb) hdr << " 4";
   if (has_int) hdr << " 4";
   if (has_nrm) hdr << " 4 4 4";
   if (has_cls) hdr << " 4";
+  for (const LasColumn& c : las_cols) hdr << ' ' << c.size;
+  for (size_t f = 0; f < fields.size(); ++f) hdr << " 4";
   hdr << "\nTYPE F F F";
   if (has_rgb) hdr << " U";
   if (has_int) hdr << " F";
   if (has_nrm) hdr << " F F F";
   if (has_cls) hdr << " U";
+  for (const LasColumn& c : las_cols) hdr << (c.type == LasColumnType::U8 || c.type == LasColumnType::U16 ? " U" : " F");
+  for (size_t f = 0; f < fields.size(); ++f) hdr << " F";
   hdr << "\nCOUNT 1 1 1";
   if (has_rgb) hdr << " 1";
   if (has_int) hdr << " 1";
   if (has_nrm) hdr << " 1 1 1";
   if (has_cls) hdr << " 1";
+  for (size_t f = 0; f < las_cols.size() + fields.size(); ++f) hdr << " 1";
   hdr << "\nWIDTH " << cloud.size() << "\n";
   hdr << "HEIGHT 1\n";
 
@@ -2275,6 +2492,15 @@ bool save_pcd(
       if (has_int) line << ' ' << cloud.intensity[i];
       if (has_nrm) line << ' ' << cloud.nx[i] << ' ' << cloud.ny[i] << ' ' << cloud.nz[i];
       if (has_cls) line << ' ' << static_cast<uint32_t>(cloud.classification[i]);
+      char txt[32];
+      for (const LasColumn& c : las_cols) {
+        las_column_text(cloud, c, i, txt);
+        line << ' ' << txt;
+      }
+      for (const ScalarField* sf : fields) {
+        float_text(sf->values[i], txt, sizeof(txt));
+        line << ' ' << txt;
+      }
       line << '\n';
       const std::string s = line.str();
       ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
@@ -2283,7 +2509,13 @@ bool save_pcd(
     // Column-major SoA layout -> LZF compress
     std::vector<uint8_t> uncomp;
     const size_t xyz_sz = use_double_xyz ? 8 : 4;
-    const size_t stride = xyz_sz * 3 + (has_rgb ? 4 : 0) + (has_int ? 4 : 0) + (has_nrm ? 12 : 0) + (has_cls ? 4 : 0);
+    size_t stride = xyz_sz * 3 + (has_rgb ? 4 : 0) + (has_int ? 4 : 0) + (has_nrm ? 12 : 0) + (has_cls ? 4 : 0) +
+                    4 * fields.size();
+    for (const LasColumn& c : las_cols) stride += c.size;
+    if (n > UINT32_MAX / stride) {  // the format's sizes are 32-bit: a larger cloud would wrap
+      if (err) *err = "PCD binary_compressed holds at most 4 GB of points; save as binary PCD: " + path;
+      return false;
+    }
     uncomp.reserve(n * stride);
     auto append_bytes = [&](const void* src, size_t len) {
       const auto* b = static_cast<const uint8_t*>(src);
@@ -2291,7 +2523,7 @@ bool save_pcd(
     };
     // Progress (in point units of `wp`): packing [0, 0.3 n], LZF [0.3 n, 0.95 n], writing to n.
     // Packing polls every 65,536 points of each per-point loop.
-    const size_t pack_loops = (use_double_xyz ? 3u : 0u) + (has_rgb ? 1u : 0u) + (has_cls ? 1u : 0u);
+    const size_t pack_loops = (use_double_xyz ? 3u : 0u) + (has_rgb ? 1u : 0u) + (has_cls ? 1u : 0u) + las_cols.size();
     size_t loop_idx = 0;
     const auto pack_ok = [&](size_t i) {
       if ((i & 0xFFFFu) != 0) return true;
@@ -2348,7 +2580,21 @@ bool save_pcd(
         col[i] = cloud.classification[i];
       }
       append_bytes(col.data(), n * 4);
+      ++loop_idx;
     }
+    for (const LasColumn& c : las_cols) {
+      std::vector<uint8_t> col(n * c.size);
+      for (size_t i = 0; i < n; ++i) {
+        if (!pack_ok(i)) {
+          if (err) *err = kWriteCancelled;
+          return false;
+        }
+        las_column_bytes(cloud, c, i, col.data() + i * c.size);
+      }
+      append_bytes(col.data(), col.size());
+      ++loop_idx;
+    }
+    for (const ScalarField* sf : fields) append_bytes(sf->values.data(), n * 4);
 
     const double usz_d = static_cast<double>(std::max<size_t>(uncomp.size(), 1));
     const std::function<bool(size_t)> lzf_poll = [&](size_t done_bytes) {
@@ -2403,6 +2649,12 @@ bool save_pcd(
         const uint32_t cls = cloud.classification[i];
         ofs.write(reinterpret_cast<const char*>(&cls), 4);
       }
+      for (const LasColumn& c : las_cols) {
+        uint8_t v[8];
+        las_column_bytes(cloud, c, i, v);
+        ofs.write(reinterpret_cast<const char*>(v), static_cast<std::streamsize>(c.size));
+      }
+      for (const ScalarField* sf : fields) ofs.write(reinterpret_cast<const char*>(&sf->values[i]), 4);
     }
   }
 

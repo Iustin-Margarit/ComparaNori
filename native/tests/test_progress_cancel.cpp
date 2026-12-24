@@ -434,8 +434,8 @@ TEST_CASE("H-03b Phase 7 surfaces / facets / RANSAC / Delaunay: cancel reaches t
 }
 
 TEST_CASE("H-03b review: a cancel in a late stage returns cancelled, never ok", "[progress][cancel][phase7][h03b]") {
-  // Each threshold sits in a stage that used to run to `ok` without checking the token (Gemini's
-  // 2026-12-05 review). The worker's own check would mask these in vitest, so test the algorithms.
+  // Each threshold sits in a stage that used to run to `ok` without checking the token. The
+  // worker's own check would mask these in vitest, so test the algorithms.
   const auto& c = wave();  // [-1, 1]^2, spacing ~0.0045
   SECTION("rasterize: median binning, empty-cell fill, contours, DEM cloud and mesh") {
     cnori::RasterizeParams o;

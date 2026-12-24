@@ -1,4 +1,5 @@
 import type { CloudDisplaySettings, ColorDisplayMode, ScalarHistogramResult } from '@shared/ipc';
+import { currentUnit, type LengthUnit } from '@shared/units';
 
 /**
  * 10.12 P1-1: the Scalar Histogram panel works on one field at a time. Its sliders, Auto-Otsu and
@@ -31,13 +32,13 @@ export function displayedHistogramField(cloud: HistogramCloudLike): string | nul
  * 10.13 L4: the colour-ramp HUD title names the field on screen. A cloud without intensity bakes Z
  * as its scalar, so 'scalar' (and 'auto' without RGB) shows Z: the HUD said "SCALAR" over a Z range.
  */
-export function scalarHudTitle(cloud: HistogramCloudLike): string {
+export function scalarHudTitle(cloud: HistogramCloudLike, unit: LengthUnit = currentUnit()): string {
   const mode = cloud.display.colorMode;
   const field =
     mode === 'auto' && !cloud.octreeMeta?.hasRgb
       ? displayedHistogramField({ ...cloud, display: { ...cloud.display, colorMode: 'scalar' } })
       : displayedHistogramField(cloud);
-  if (field === 'Z') return 'Z (M)';
+  if (field === 'Z') return `Z (${unit.toUpperCase()})`;
   if (field === 'Intensity') return 'INTENSITY';
   if (field === 'GpsTime') return 'GPS TIME (S)';
   if (field === 'TimeStamp') return 'TIMESTAMP (S)';

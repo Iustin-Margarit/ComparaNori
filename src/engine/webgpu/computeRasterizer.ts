@@ -7,8 +7,10 @@ import type {
   RenderSettings,
 } from '@shared/ipc';
 import type { ResidentTile, TileGpuAllocator } from '@engine/scene/tileStreamer';
+import { MAX_BRUSH_STROKES, outlineViewProjection, type OutlineView } from '@engine/tools/segmentShape';
 import type { CadCamera } from '@engine/camera/cadCamera';
 import { HQS_RELATIVE_DEPTH_EPSILON, WGSL_HQS_DEPTH } from '@engine/webgpu/hqsDepth';
+import { MAX_DEPTH_REACH, nearestDrawnDepth } from '@engine/webgpu/nearestDepth';
 import { RangeAllocator, SlabDrawList, TILE_RECORD_WORDS, dispatchDims } from '@engine/webgpu/tileSlabs';
 import { meshPasses, triangleEdgeLines } from '@engine/meshLines';
 
@@ -63,8 +65,6 @@ export interface MultiCloudDrawBatch<THandle> {
   display: CloudDisplaySettings;
   scalarMin: number;
   scalarMax: number;
-  minZ: number;
-  maxZ: number;
 }
 
 export interface GpuBrushSphere {
@@ -82,6 +82,8 @@ export interface GpuToolOverlayState {
   highlightMode: 'none' | 'polygon' | 'brush';
   polyNdcX: readonly number[];
   polyNdcY: readonly number[];
+  /** BL-145: the view the outline was drawn in; its corners are in that view's coordinates. */
+  polyView: OutlineView | null;
   brushSpheres: readonly GpuBrushSphere[];
   transparentBg?: boolean;
 }
@@ -94,6 +96,7 @@ export const DEFAULT_GPU_TOOL_STATE: GpuToolOverlayState = {
   highlightMode: 'none',
   polyNdcX: [],
   polyNdcY: [],
+  polyView: null,
   brushSpheres: [],
   transparentBg: false,
 };
@@ -106,7 +109,7 @@ const DEFAULT_BG_BOTTOM: readonly [number, number, number] = [0.095, 0.105, 0.12
 /** H-16: target size of one tile slab (clamped to the device's storage binding limit). */
 const SLAB_TARGET_BYTES = 64 * 1024 * 1024;
 const MESH_UNIFORM_STRUCT_BYTES = 176;
-const TOOL_UNIFORM_BYTES = 1136; // 64 + 16 + 16 + 16 + 512 + 512
+const TOOL_UNIFORM_BYTES = 688 + MAX_BRUSH_STROKES * 16; // 64 + 16 + 16 + 16 + 512 + brushes + 64
 
 const WGSL_COMMON_UNIFORMS = /* wgsl */ `
 struct FrameUniforms {
@@ -115,7 +118,7 @@ struct FrameUniforms {
   viewport     : vec4<f32>,   // 16 B: width, height, near, far
   renderParams : vec4<f32>,   // 16 B: pointSize, edlStrength, scalarMin, scalarInvRange
   modeFlags    : vec4<u32>,   // 16 B: colorMode (0=auto,1=rgb,2=scalar,3=elev,4=uniform), colorRamp, edlEnabled, isOrtho
-  boundsZ      : vec4<f32>,   // 16 B: minZ, invRangeZ, hqsRelEpsilon (linear depth, H-17), hideOutsideScalar (0 or 1)
+  boundsZ      : vec4<f32>,   // 16 B: pad, pad, hqsRelEpsilon (linear depth, H-17), hideOutsideScalar (0 or 1)
   scalarClip   : vec4<f32>,   // 16 B: clipMin, clipMax, uniformR, uniformG
   uniformCol   : vec4<f32>,   // 16 B: uniformB, transparentBg (0 or 1), pad, pad
   bgTop        : vec4<f32>,   // 16 B: viewport sky gradient top RGB (linear 0..1), pad
@@ -128,7 +131,8 @@ struct ToolUniforms {
   toolCounts    : vec4<u32>,          // clipInvert, highlightMode (0=none,1=poly,2=brush), polyCount, brushCount
   polyMinMax    : vec4<f32>,          // minX, maxX, minY, maxY
   polyPts       : array<vec4<f32>, 32>,
-  brushes       : array<vec4<f32>, 32>,
+  brushes       : array<vec4<f32>, ${MAX_BRUSH_STROKES}>,
+  polyViewProj  : mat4x4<f32>,        // BL-145: the view the outline was drawn in
 };
 
 // Exact 20-byte packed layout matching C++ cnori::GpuPoint20
@@ -189,12 +193,8 @@ fn shadePoint(pt : GpuPoint20, u : FrameUniforms) -> vec3<f32> {
     let b = f32((pt.rgba >> 16u) & 0xFFu) * (1.0 / 255.0);
     return vec3<f32>(r, g, b);
   }
-  if (mode == 3u) {
-    let t = (pt.z - u.boundsZ.x) * u.boundsZ.y;
-    return evalColorRamp(t, ramp);
-  }
-  let t = (pt.scalar - u.renderParams.z) * u.renderParams.w;
-  return evalColorRamp(t, ramp);
+  let value = select(pt.scalar, pt.z, mode == 3u); // BL-144: Min / Max also colour heights
+  return evalColorRamp((value - u.renderParams.z) * u.renderParams.w, ramp);
 }
 ${WGSL_HQS_DEPTH}
 `;
@@ -282,13 +282,19 @@ fn getPolyVertex(idx : u32) -> vec2<f32> {
   return pack.zw;
 }
 
-fn isPointHighlighted(worldPos : vec3<f32>, ndcXY : vec2<f32>) -> bool {
+fn isPointHighlighted(worldPos : vec3<f32>) -> bool {
   let hMode = tools.toolCounts.y;
   if (hMode == 0u) { return false; }
 
   if (hMode == 1u) {
     let n = min(tools.toolCounts.z, 64u);
     if (n < 3u) { return false; }
+    // The same test as the cut itself (classify_screen_polygon_soa).
+    let clip = tools.polyViewProj * vec4<f32>(worldPos, 1.0);
+    if (clip.w <= 0.00001) { return false; }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.z < 0.0 || ndc.z > 1.0) { return false; }
+    let ndcXY = ndc.xy;
     if (ndcXY.x < tools.polyMinMax.x || ndcXY.x > tools.polyMinMax.y ||
         ndcXY.y < tools.polyMinMax.z || ndcXY.y > tools.polyMinMax.w) {
       return false;
@@ -310,7 +316,7 @@ fn isPointHighlighted(worldPos : vec3<f32>, ndcXY : vec2<f32>) -> bool {
   }
 
   if (hMode == 2u) {
-    let nb = min(tools.toolCounts.w, 32u);
+    let nb = min(tools.toolCounts.w, ${MAX_BRUSH_STROKES}u);
     var selected = false;
     for (var b = 0u; b < nb; b = b + 1u) {
       let sp = tools.brushes[b];
@@ -330,8 +336,7 @@ fn projectPoint(
   pt : GpuPoint20,
   u : FrameUniforms,
   outPx : ptr<function, vec2<i32>>,
-  outDepth : ptr<function, f32>,
-  outNdcXY : ptr<function, vec2<f32>>
+  outDepth : ptr<function, f32>
 ) -> bool {
   let clip = u.mvp * vec4<f32>(pt.x, pt.y, pt.z, 1.0);
   if (clip.w <= 0.0001) { return false; }
@@ -344,7 +349,6 @@ fn projectPoint(
   let py = i32((0.5 - ndc.y * 0.5) * u.viewport.y);
   *outPx = vec2<i32>(px, py);
   *outDepth = ndc.z;
-  *outNdcXY = ndc.xy;
   return true;
 }
 
@@ -365,8 +369,7 @@ fn depth_pass(
 
   var pix : vec2<i32>;
   var depth : f32;
-  var ndcXY : vec2<f32>;
-  if (!projectPoint(pt, u, &pix, &depth, &ndcXY)) { return; }
+  if (!projectPoint(pt, u, &pix, &depth)) { return; }
 
   let w = i32(u.viewport.x);
   let h = i32(u.viewport.y);
@@ -412,15 +415,14 @@ fn color_pass(
 
   var pix : vec2<i32>;
   var depth : f32;
-  var ndcXY : vec2<f32>;
-  if (!projectPoint(pt, u, &pix, &depth, &ndcXY)) { return; }
+  if (!projectPoint(pt, u, &pix, &depth)) { return; }
 
   let w = i32(u.viewport.x);
   let h = i32(u.viewport.y);
   let depthBits = bitcast<u32>(depth);
   let eps = u.boundsZ.z;
   var col = shadePoint(pt, u);
-  if (isPointHighlighted(worldPos, ndcXY)) {
+  if (isPointHighlighted(worldPos)) {
     col = mix(col, vec3<f32>(0.15, 0.95, 1.0), 0.72);
   }
   let rU = u32(clamp(col.x * 255.0, 0.0, 255.0));
@@ -845,7 +847,7 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.depthReadbackBuf = device.createBuffer({
-      size: 256,
+      size: (2 * MAX_DEPTH_REACH + 1) ** 2 * 4,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
 
@@ -1249,9 +1251,9 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
     this.toolF32[19] = tools.clipEnabled ? 1.0 : 0.0;
 
     const polyCount = Math.min(tools.polyNdcX.length, tools.polyNdcY.length, 64);
-    const brushCount = Math.min(tools.brushSpheres.length, 32);
+    const brushCount = Math.min(tools.brushSpheres.length, MAX_BRUSH_STROKES);
     const hMode =
-      tools.highlightMode === 'polygon' && polyCount >= 3
+      tools.highlightMode === 'polygon' && polyCount >= 3 && tools.polyView
         ? 1
         : tools.highlightMode === 'brush' && brushCount > 0
           ? 2
@@ -1289,6 +1291,10 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
       this.toolF32[156 + b * 4 + 1] = sp.cy;
       this.toolF32[156 + b * 4 + 2] = sp.cz;
       this.toolF32[156 + b * 4 + 3] = sp.radius;
+    }
+
+    if (hMode === 1 && tools.polyView) {
+      this.toolF32.set(outlineViewProjection(tools.polyView, true), 156 + MAX_BRUSH_STROKES * 4);
     }
 
     this.device.queue.writeBuffer(this.toolUniformBuffer, 0, this.toolScratch, 0, TOOL_UNIFORM_BYTES);
@@ -1330,10 +1336,8 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
     u32[fBase + 42] = settings.edlEnabled ? 1 : 0;
     u32[fBase + 43] = isOrtho ? 1 : 0;
 
-    const minZ = batch ? batch.minZ : 0;
-    const maxZ = batch ? batch.maxZ : 1;
-    f32[fBase + 44] = minZ;
-    f32[fBase + 45] = 1.0 / Math.max(maxZ - minZ, 1e-6);
+    f32[fBase + 44] = 0;
+    f32[fBase + 45] = 0;
     f32[fBase + 46] = settings.rasterizerMode === 'webgpu-hqs' ? HQS_RELATIVE_DEPTH_EPSILON : 0.0;
     f32[fBase + 47] = disp?.hideOutsideScalarRange ? 1.0 : 0.0;
 
@@ -1546,35 +1550,36 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
   }
 
   /**
-   * Reads a small 5x5 neighborhood from the GPU software depth buffer at CSS pixel (cssX, cssY)
-   * and returns the closest NDC depth [0..1] (or null if empty) to assist precision ray picking.
+   * NDC depth [0..1] of the point drawn at CSS pixel (cssX, cssY), or null where nothing is drawn.
+   * With `reachPx` the drawn pixel nearest to the pointer within that many CSS pixels counts too.
    */
-  async sampleDepthNdcAtCssPixel(cssX: number, cssY: number): Promise<number | null> {
+  async sampleDepthNdcAtCssPixel(cssX: number, cssY: number, reachPx = 0): Promise<number | null> {
     if (this.deviceLost || this.disposed || !this.depthBuf || this.fbWidth <= 0 || this.fbHeight <= 0 || this.depthReadbackBusy) {
       return null;
     }
     const dpr = this.fbWidth / Math.max(1, this.canvas.clientWidth);
     const px = Math.max(0, Math.min(this.fbWidth - 1, Math.round(cssX * dpr)));
     const py = Math.max(0, Math.min(this.fbHeight - 1, Math.round(cssY * dpr)));
-
-    // Read center pixel (4-byte aligned copy)
-    const byteOffset = (py * this.fbWidth + px) * 4;
-    if (byteOffset + 4 > this.fbWidth * this.fbHeight * 4) return null;
+    const reach = Math.min(MAX_DEPTH_REACH, Math.round(reachPx * dpr));
+    const x0 = Math.max(0, px - reach);
+    const y0 = Math.max(0, py - reach);
+    const cols = Math.min(this.fbWidth - 1, px + reach) - x0 + 1;
+    const rows = Math.min(this.fbHeight - 1, py + reach) - y0 + 1;
+    if (this.depthBuf.size < this.fbWidth * this.fbHeight * 4) return null;
 
     this.depthReadbackBusy = true;
     try {
       const encoder = this.device.createCommandEncoder();
-      encoder.copyBufferToBuffer(this.depthBuf, byteOffset, this.depthReadbackBuf, 0, 4);
+      for (let r = 0; r < rows; ++r) {
+        encoder.copyBufferToBuffer(this.depthBuf, ((y0 + r) * this.fbWidth + x0) * 4, this.depthReadbackBuf, r * cols * 4, cols * 4);
+      }
       this.device.queue.submit([encoder.finish()]);
 
-      await this.depthReadbackBuf.mapAsync(GPUMapMode.READ, 0, 4);
-      const view = new Uint32Array(this.depthReadbackBuf.getMappedRange(0, 4));
-      const bits = view[0];
+      const bytes = rows * cols * 4;
+      await this.depthReadbackBuf.mapAsync(GPUMapMode.READ, 0, bytes);
+      const near = nearestDrawnDepth(new Float32Array(this.depthReadbackBuf.getMappedRange(0, bytes)), cols, px - x0, py - y0);
       this.depthReadbackBuf.unmap();
-      if (bits === 0xFFFFFFFF) return null;
-
-      const f32 = new Float32Array(new Uint32Array([bits]).buffer)[0];
-      return Number.isFinite(f32) && f32 >= 0 && f32 <= 1 ? f32 : null;
+      return near;
     } catch {
       try { this.depthReadbackBuf.unmap(); } catch { /* ignore */ }
       return null;
@@ -1611,7 +1616,7 @@ export class WebGpuComputePointRasterizer implements TileGpuAllocator<WebGpuTile
     try {
       const scaledSettings: RenderSettings = {
         ...settings,
-        pointSize: Math.min(8, Math.max(1, Math.round(settings.pointSize * (width / Math.max(1, this.canvas.clientWidth))))),
+        pointSize: Math.min(8, Math.max(1, Math.round(settings.pointSize * (height / Math.max(1, this.canvas.clientHeight))))),
       };
       const encoder = this.device.createCommandEncoder();
       this.encodeRenderPasses(

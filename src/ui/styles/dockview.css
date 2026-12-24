@@ -182,6 +182,15 @@
   min-width: 0;
 }
 
+/* BL-098: the open panel's title is always whole; many tabs stand closer together */
+.cnori-dockview .dv-tabs-container .dv-tab.dv-active-tab {
+  flex-shrink: 0;
+}
+
+.cnori-dockview .dv-tabs-container:has(.dv-tab:nth-child(4)) .dv-tab {
+  padding: 0 7px;
+}
+
 .cnori-dockview .dv-tab .dv-default-tab .dv-default-tab-content {
   min-width: 0;
   overflow: hidden;

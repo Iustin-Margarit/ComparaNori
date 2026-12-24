@@ -5,6 +5,7 @@
 #include "cnori/platform.hpp"
 #include "cnori/point_batch_reader.hpp"
 #include "batch_reader_impl.hpp"
+#include "scalar_columns.hpp"
 
 #include <fast_float/fast_float.h>
 
@@ -109,6 +110,18 @@ inline bool parse_double_tok(const char*& p, const char* end, double& out) noexc
   return true;
 }
 
+/// BL-118: the LAS record field a property holds, if it has the name and the type our writer gives
+/// it. A float called "GpsTime" stays a scalar field.
+const LasColumn* ply_las_column(const PlyProperty& p) noexcept {
+  const LasColumn* c = find_las_column(p.name);
+  if (!c || c->kind == BuiltinScalarKind::Classification) return nullptr;
+  const PlyScalarType want = c->type == LasColumnType::U8    ? PlyScalarType::UInt8
+                             : c->type == LasColumnType::U16 ? PlyScalarType::UInt16
+                             : c->type == LasColumnType::F32 ? PlyScalarType::Float32
+                                                             : PlyScalarType::Float64;
+  return p.type == want ? c : nullptr;
+}
+
 } // namespace
 
 namespace {
@@ -128,6 +141,8 @@ struct PlySource {
   int idx_intensity = -1;
   int idx_class = -1;
   std::vector<int> extra_scalar_indices;
+  std::vector<int> las_indices;  // BL-118: LAS record fields, matched by name and type
+  std::vector<BuiltinScalarKind> las_kinds;
   bool has_rgb = false, has_normals = false, has_intensity = false, has_class = false;
   bool fast_f32_xyz = false;  // contiguous little-endian float32 xyz with zero shift: plain copies
   PointCloud proto;
@@ -244,7 +259,13 @@ bool open_ply_source(const std::string& path, const LoadOptions& opts, PlySource
     else if (n == "intensity" || n == "scalar_Intensity") s.idx_intensity = i;
     else if (n == "classification" || n == "scalar_Classification") s.idx_class = i;
     else if (n != "alpha" && n != "a") {
-      s.extra_scalar_indices.push_back(i);
+      const LasColumn* las = ply_las_column(s.props[static_cast<size_t>(i)]);
+      if (las && std::find(s.las_kinds.begin(), s.las_kinds.end(), las->kind) == s.las_kinds.end()) {
+        s.las_indices.push_back(i);
+        s.las_kinds.push_back(las->kind);
+      } else {
+        s.extra_scalar_indices.push_back(i);
+      }
     }
   }
 
@@ -322,6 +343,7 @@ struct PlyOut {
   float* nz = nullptr;
   float* intensity = nullptr;
   uint8_t* cls = nullptr;
+  LasColumnOut las;
   std::vector<float*> sf;
 };
 
@@ -348,6 +370,7 @@ PlyOut prepare_ply_columns(const PlySource& s, size_t n, PointCloud& cloud) {
   }
   if (s.has_intensity) o.intensity = cloud.intensity.data();
   if (s.has_class) o.cls = cloud.classification.data();
+  o.las = make_las_column_out(s.las_kinds, n, cloud);
   for (auto& sf : cloud.scalar_fields) o.sf.push_back(sf.values.data());
   return o;
 }
@@ -403,6 +426,10 @@ void decode_ply_binary(
           for (size_t f = 0; f < s.extra_scalar_indices.size(); ++f) {
             const PlyProperty& sp = s.prop(s.extra_scalar_indices[f]);
             o.sf[f][i] = static_cast<float>(read_ply_as_double(row + sp.byte_offset, sp.type, be));
+          }
+          for (size_t f = 0; f < s.las_indices.size(); ++f) {
+            const PlyProperty& lp = s.prop(s.las_indices[f]);
+            store_las_value(o.las, s.las_kinds[f], i, read_ply_as_double(row + lp.byte_offset, lp.type, be));
           }
         }
       },
@@ -469,6 +496,7 @@ void parse_ply_ascii(
           for (size_t f = 0; f < s.extra_scalar_indices.size(); ++f) {
             o.sf[f][i] = static_cast<float>(v(s.extra_scalar_indices[f]));
           }
+          for (size_t f = 0; f < s.las_indices.size(); ++f) store_las_value(o.las, s.las_kinds[f], i, v(s.las_indices[f]));
         }
       },
       cancel);
@@ -490,6 +518,8 @@ void shrink_ply_columns(PointCloud& cloud, size_t n) {
   }
   if (!cloud.intensity.empty()) cloud.intensity.resize_uninitialized(n);
   if (!cloud.classification.empty()) cloud.classification.resize_uninitialized(n);
+  if (!cloud.las_info.empty()) cloud.las_info.resize_uninitialized(n);
+  if (!cloud.gps_time.empty()) cloud.gps_time.resize_uninitialized(n);
   for (auto& sf : cloud.scalar_fields) sf.values.resize_uninitialized(n);
 }
 
@@ -501,6 +531,9 @@ public:
     schema_.normals = s_->has_normals;
     schema_.intensity = s_->has_intensity;
     schema_.classification = s_->has_class;
+    for (const BuiltinScalarKind k : s_->las_kinds) {
+      (k == BuiltinScalarKind::GpsTime ? schema_.gps_time : schema_.las_info) = true;
+    }
     for (int ei : s_->extra_scalar_indices) schema_.scalar_fields.push_back(s_->prop(ei).name);
     byte_cursor_ = s_->data_begin;
   }
@@ -622,6 +655,7 @@ LoadResult load_ply(
     return res;
   }
 
+  cloud.las_meta.gps_time_shift = compute_gps_time_display_shift(cloud);
   cloud.recompute_bounds();
   for (auto& sf : cloud.scalar_fields) sf.recompute_stats();
   if (progress) progress->report(1.0f, "PLY loaded", true);
@@ -638,25 +672,24 @@ namespace {
 /// space, so "x offset" was read back as a second `x` (wrong coordinates) and "Dip (deg)" lost its
 /// unit. Spaces become '_'; a name that readers take for a standard property gets "scalar_" in
 /// front, and names that became equal are numbered.
-std::vector<std::string> ply_scalar_property_names(const PointCloud& cloud) {
-  static constexpr const char* kStandard[] = {
-      "x", "y", "z", "red", "green", "blue", "r", "g", "b", "alpha", "a", "diffuse_red", "diffuse_green",
-      "diffuse_blue", "nx", "ny", "nz", "intensity", "classification", "scalar_Intensity", "scalar_Classification"};
-  std::vector<std::string> names;
-  names.reserve(cloud.scalar_fields.size());
-  for (const auto& sf : cloud.scalar_fields) {
-    std::string base = sf.name.empty() ? std::string("scalar") : sf.name;
-    for (char& ch : base) {
-      if (static_cast<unsigned char>(ch) <= ' ' || ch == 0x7f) ch = '_';
-    }
-    if (std::find(std::begin(kStandard), std::end(kStandard), base) != std::end(kStandard)) base.insert(0, "scalar_");
-    std::string name = base;
-    for (int n = 2; std::find(names.begin(), names.end(), name) != names.end(); ++n) {
-      name = base + "_" + std::to_string(n);
-    }
-    names.push_back(std::move(name));
+std::vector<std::string> ply_scalar_property_names(const std::vector<const ScalarField*>& fields,
+                                                   const std::vector<std::string>& taken) {
+  ColumnNameRules rules;
+  rules.case_sensitive_reserved = true;
+  rules.reserved = {"x", "y", "z", "red", "green", "blue", "r", "g", "b", "alpha", "a", "diffuse_red", "diffuse_green",
+                    "diffuse_blue", "nx", "ny", "nz", "intensity", "classification", "scalar_Intensity",
+                    "scalar_Classification"};
+  return scalar_column_names(fields, rules, taken);
+}
+
+const char* ply_type_name(LasColumnType t) noexcept {
+  switch (t) {
+    case LasColumnType::U8: return "uchar";
+    case LasColumnType::U16: return "ushort";
+    case LasColumnType::F32: return "float";
+    case LasColumnType::F64: break;
   }
-  return names;
+  return "double";
 }
 
 }  // namespace
@@ -702,7 +735,15 @@ bool save_ply(const PointCloud& cloud, const std::string& path, bool binary, std
   if (has_class) {
     hdr << "property uchar classification\n";
   }
-  for (const std::string& name : ply_scalar_property_names(cloud)) {
+  // BL-118: the LAS record fields, as properties named as in the program.
+  const std::vector<LasColumn> las_cols = las_columns_to_write(cloud, false);
+  std::vector<std::string> taken;
+  for (const LasColumn& c : las_cols) {
+    hdr << "property " << ply_type_name(c.type) << " " << c.name << "\n";
+    taken.emplace_back(c.name);
+  }
+  const std::vector<const ScalarField*> fields = scalar_fields_to_write(cloud);
+  for (const std::string& name : ply_scalar_property_names(fields, taken)) {
     hdr << "property float " << name << "\n";
   }
   hdr << "end_header\n";
@@ -758,8 +799,13 @@ bool save_ply(const PointCloud& cloud, const std::string& path, bool binary, std
       if (has_class) {
         buf.push_back(cloud.classification[i]);
       }
-      for (const auto& sf : cloud.scalar_fields) {
-        append_raw(&sf.values[i], 4);
+      for (const LasColumn& c : las_cols) {
+        uint8_t v[8];
+        las_column_bytes(cloud, c, i, v);
+        append_raw(v, c.size);
+      }
+      for (const ScalarField* sf : fields) {
+        append_raw(&sf->values[i], 4);
       }
       if (buf.size() >= 4 * 1024 * 1024) {
         ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
@@ -797,8 +843,14 @@ bool save_ply(const PointCloud& cloud, const std::string& path, bool binary, std
         len = std::snprintf(line_buf, sizeof(line_buf), " %u", cloud.classification[i]);
         ofs.write(line_buf, len);
       }
-      for (const auto& sf : cloud.scalar_fields) {
-        len = std::snprintf(line_buf, sizeof(line_buf), " %.6f", sf.values[i]);
+      for (const LasColumn& c : las_cols) {
+        ofs.put(' ');
+        len = las_column_text(cloud, c, i, line_buf);
+        ofs.write(line_buf, len);
+      }
+      for (const ScalarField* sf : fields) {
+        ofs.put(' ');
+        len = float_text(sf->values[i], line_buf, sizeof(line_buf));
         ofs.write(line_buf, len);
       }
       ofs.put('\n');

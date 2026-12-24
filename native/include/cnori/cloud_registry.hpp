@@ -34,6 +34,8 @@ struct CloudSummary {
   std::string name;
   std::string source_path;
   std::string crs_wkt;
+  uint32_t linear_unit_code = 0;  ///< BL-134: EPSG unit of the LAS GeoKeys (9002 = foot); 0 = not given
+  uint8_t las_not_kept = 0;       ///< LasMetadata::NotKept bits
   size_t point_count = 0;
   size_t memory_bytes = 0;
   std::array<double, 3> global_shift = {0.0, 0.0, 0.0};
@@ -149,6 +151,10 @@ public:
   uint32_t add_raster(RasterGrid&& grid);
   RasterPtr get_raster(uint32_t raster_id) const;
   bool remove_raster(uint32_t raster_id);
+
+  /// 12.1a: every id handed out from now on is above `base`. A restarted engine gets its own range,
+  /// so an id of the engine that crashed can never name an object of this one. Never goes back.
+  void set_id_base(uint32_t base);
 
 private:
   class HistoryCache;

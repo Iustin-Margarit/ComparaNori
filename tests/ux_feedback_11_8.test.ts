@@ -25,7 +25,9 @@ import { useToastStore } from '../src/ui/stores/toastStore';
 import { openFilesAction, filterOutliersSelectedAction } from '../src/ui/actions/workspaceActions';
 
 const scene = () => useSceneStore.getState();
+/** Popups, for what went wrong; `line` is the status bar's line, for what went well (12.2a). */
 const toasts = () => useToastStore.getState().toasts;
+const line = () => useToastStore.getState().line;
 const entry = (level: LogEntry['level'], message: string, note?: LogEntry['note']): LogEntry => ({
   id: 'x',
   timestamp: '',
@@ -97,16 +99,18 @@ describe('11.8 log entries become notifications', () => {
   it('a cancel is information, not an error', () => {
     scene().log('error', 'Failed to open a.las: [cancelled] LAS/LAZ load cancelled');
     expect(scene().logs.at(-1)).toMatchObject({ level: 'info', message: 'Opening a.las was cancelled' });
-    expect(toasts().at(-1)).toMatchObject({ kind: 'info', title: 'Opening a.las was cancelled' });
+    expect(line()).toMatchObject({ kind: 'info', title: 'Opening a.las was cancelled' });
+    expect(toasts()).toHaveLength(0);
     expect(describeCancel('Outlier filter failed: [cancelled] x')).toBe('Outlier filter was cancelled');
   });
 
-  it('results and warnings show; plain information and quiet entries stay in the console', () => {
+  it('warnings pop up, results go to the status bar, plain information and quiet entries stay in the console', () => {
     scene().log('info', 'GPU budget: 2377 MB');
     scene().log('ok', 'x', { quiet: true });
-    expect(toasts()).toHaveLength(0);
+    expect([toasts(), line()]).toEqual([[], null]);
     scene().log('ok', 'Cloned a -> b in 12.3 ms');
-    expect(toasts().at(-1)).toMatchObject({ kind: 'success', title: 'Cloned a → b' });
+    expect(line()).toMatchObject({ kind: 'success', title: 'Cloned a → b' });
+    expect(toasts()).toHaveLength(0);
     scene().log('warn', '"a" is hidden. Show it in the DB Tree before running operators.');
     expect(toasts().at(-1)?.kind).toBe('warn');
   });
@@ -141,11 +145,12 @@ describe('11.8 undo, redo, delete', () => {
     const id = scene().createGroup('Room', []);
     deleteWithFeedback([id]);
     expect(scene().entities[id]).toBeUndefined();
-    const t = toasts().at(-1);
+    const t = line();
     expect(t).toMatchObject({ title: 'Deleted Room', action: { label: 'Undo' } });
     t?.action?.onClick();
     expect(scene().entities[id]).toBeDefined();
-    expect(toasts().at(-1)).toMatchObject({ title: 'Undid: Delete Room', action: { label: 'Redo' } });
+    expect(line()).toMatchObject({ title: 'Undid: Delete Room', action: { label: 'Redo' } });
+    expect(toasts()).toHaveLength(0);
   });
 
   it('an old Undo button never undoes a later edit', () => {
@@ -155,14 +160,14 @@ describe('11.8 undo, redo, delete', () => {
     undoA?.onClick();
     expect(scene().entities[a]).toBeDefined();
     expect(scene().entities[b]).toBeDefined();
-    expect(toasts().at(-1)?.title).toBe('Other changes were made since');
+    expect(line()?.title).toBe('Other changes were made since');
   });
 
-  it('says when there is nothing left, in one notification', () => {
+  it('says when there is nothing left', () => {
     undoWithFeedback();
-    expect(toasts().at(-1)?.title).toBe('Nothing to undo');
+    expect(line()?.title).toBe('Nothing to undo');
     redoWithFeedback();
-    expect(toasts().map((t) => t.title)).toEqual(['Nothing to redo']);
+    expect(line()?.title).toBe('Nothing to redo');
   });
 
   it('does not claim success when the step reports a failure', () => {
@@ -172,7 +177,8 @@ describe('11.8 undo, redo, delete', () => {
       undo: () => scene().log('error', 'Undo "Edit" is not possible: gone'),
     });
     undoWithFeedback();
-    expect(toasts().some((t) => t.title.startsWith('Undid'))).toBe(false);
+    expect(line()).toBeNull();
+    expect(toasts()).toHaveLength(1);
   });
 });
 

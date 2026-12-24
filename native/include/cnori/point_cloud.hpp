@@ -118,6 +118,10 @@ struct LasMetadata {
   /// Spec257: value * 257 (the LAS convention, and the default for any other source).
   enum class RgbEncoding : uint8_t { Spec257 = 0, Raw8 = 1, Shift8 = 2 };
   RgbEncoding rgb_encoding = RgbEncoding::Spec257;
+  /// BL-105 / BL-049 / BL-051: what the source file had that this load does not hold, so that saving
+  /// a LAS / LAZ copy can say it (bits of NotKept).
+  enum NotKept : uint8_t { NirBand = 1, FineColor = 2, OtherRecords = 4 };
+  uint8_t not_kept = 0;
   /// Display/filter shift subtracted from double gps_time when projected to float32 (0 when small).
   double gps_time_shift = 0.0;
 };

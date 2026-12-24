@@ -6,6 +6,7 @@ import type {
   SliceContour,
 } from '@shared/ipc';
 import type { OrientedBoxState, Vec3 } from '@engine/tools/interactiveMath';
+import { withCorner, withStroke, type NdcPoint, type OutlineView } from '@engine/tools/segmentShape';
 import { useHistoryStore } from './historyStore';
 
 export type ActiveToolMode =
@@ -60,8 +61,12 @@ export interface ScreenshotConfig {
   showColorBar: boolean;
 }
 
+export type ToolsTab = 'measure' | 'clip' | 'segment' | 'gizmo';
+
 interface ToolState {
   activeTool: ActiveToolMode;
+  /** The tab the Tools panel shows. */
+  toolsTab: ToolsTab;
 
   // 4.1 Picking, Measuring & Persistent Annotations
   lastPickHit: (RayPickHit & { entityId: string; entityName: string }) | null;
@@ -79,7 +84,9 @@ interface ToolState {
   sliceContours: SliceContour[];
 
   // 4.3 Interactive Segmentation (Scissors / Rect / Lasso / 3D Brush)
-  segPolyNdc: Array<{ x: number; y: number }>;
+  /** The outline's corners, in the coordinates of `segView`, the view it was drawn in (BL-145). */
+  segPolyNdc: NdcPoint[];
+  segView: OutlineView | null;
   segPolyClosed: boolean;
   segPreviewHighlight: boolean;
   brushRadius: number;
@@ -100,6 +107,7 @@ interface ToolState {
 
   // Actions
   setActiveTool: (mode: ActiveToolMode) => void;
+  setToolsTab: (tab: ToolsTab) => void;
   setLastPickHit: (hit: (RayPickHit & { entityId: string; entityName: string }) | null) => void;
   addAnnotation: (ann: Omit<PersistentAnnotation, 'id'>) => string;
   removeAnnotation: (id: string) => void;
@@ -118,7 +126,7 @@ interface ToolState {
   setRepeatSliceConfig: (patch: Partial<RepeatSliceConfig>) => void;
   setSliceContours: (contours: SliceContour[]) => void;
 
-  setSegPolyNdc: (pts: Array<{ x: number; y: number }>) => void;
+  setSegPolyNdc: (pts: NdcPoint[], view: OutlineView) => void;
   appendSegPolyVertex: (ndcX: number, ndcY: number) => void;
   popSegPolyVertex: () => void;
   setSegPolyClosed: (closed: boolean) => void;
@@ -149,6 +157,7 @@ const INITIAL_CLIP_BOX: OrientedBoxState = {
 
 export const useToolStore = create<ToolState>((set, get) => ({
   activeTool: 'navigate',
+  toolsTab: 'measure',
 
   lastPickHit: null,
   annotations: [],
@@ -170,6 +179,7 @@ export const useToolStore = create<ToolState>((set, get) => ({
   sliceContours: [],
 
   segPolyNdc: [],
+  segView: null,
   segPolyClosed: false,
   segPreviewHighlight: true,
   brushRadius: 1.5,
@@ -192,6 +202,8 @@ export const useToolStore = create<ToolState>((set, get) => ({
     showColorBar: true,
   },
 
+  setToolsTab: (toolsTab) => set({ toolsTab }),
+
   setActiveTool: (activeTool) =>
     set((s) => {
       const changed = activeTool !== s.activeTool;
@@ -200,6 +212,7 @@ export const useToolStore = create<ToolState>((set, get) => ({
         // Leaving or switching away from a segmentation tool clears any in-progress polygon / brush
         // selection so stale shapes never remain stuck on screen after clicking Done / Orbit / etc.
         segPolyNdc: changed ? [] : s.segPolyNdc,
+        segView: changed ? null : s.segView,
         segPolyClosed: changed ? false : s.segPolyClosed,
         brushStrokes: changed ? [] : s.brushStrokes,
         brushCursorWorld: changed ? null : s.brushCursorWorld,
@@ -275,18 +288,19 @@ export const useToolStore = create<ToolState>((set, get) => ({
     set((s) => ({ repeatSlice: { ...s.repeatSlice, ...patch } })),
   setSliceContours: (sliceContours) => set({ sliceContours }),
 
-  setSegPolyNdc: (segPolyNdc) => set({ segPolyNdc, segPolyClosed: false }),
+  setSegPolyNdc: (segPolyNdc, segView) => set({ segPolyNdc, segView, segPolyClosed: false }),
   appendSegPolyVertex: (x, y) =>
-    set((s) => ({ segPolyNdc: [...s.segPolyNdc.slice(-63), { x, y }], segPolyClosed: false })),
+    set((s) => ({ segPolyNdc: withCorner(s.segPolyNdc, { x, y }), segPolyClosed: false })),
   popSegPolyVertex: () =>
     set((s) => ({ segPolyNdc: s.segPolyNdc.slice(0, -1), segPolyClosed: false })),
   setSegPolyClosed: (segPolyClosed) => set({ segPolyClosed }),
-  clearSegSelection: () => set({ segPolyNdc: [], segPolyClosed: false, brushStrokes: [], brushCursorWorld: null }),
+  clearSegSelection: () =>
+    set({ segPolyNdc: [], segView: null, segPolyClosed: false, brushStrokes: [], brushCursorWorld: null }),
   setSegPreviewHighlight: (segPreviewHighlight) => set({ segPreviewHighlight }),
   setBrushRadius: (brushRadius) => set({ brushRadius: Math.max(0.05, brushRadius) }),
   setBrushEraseMode: (brushEraseMode) => set({ brushEraseMode }),
   pushBrushStroke: (stroke) =>
-    set((s) => ({ brushStrokes: [...s.brushStrokes.slice(-31), stroke] })),
+    set((s) => ({ brushStrokes: withStroke(s.brushStrokes, stroke) })),
   setBrushCursorWorld: (brushCursorWorld) => set({ brushCursorWorld }),
 
   setGizmoMode: (gizmoMode) => set({ gizmoMode }),
@@ -314,6 +328,7 @@ export const useToolStore = create<ToolState>((set, get) => ({
       clipBox: { ...INITIAL_CLIP_BOX },
       sliceContours: [],
       segPolyNdc: [],
+      segView: null,
       segPolyClosed: false,
       brushStrokes: [],
       brushCursorWorld: null,

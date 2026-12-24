@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Columns2, Crop, Eye, EyeOff, RotateCcw, Sparkles } from 'lucide-react';
 import type { CloudDisplaySettings, ColorRampId } from '@shared/ipc';
-import { useSceneStore } from '@ui/stores/sceneStore';
+import { entityGlobalShift, useSceneStore } from '@ui/stores/sceneStore';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
+import { useLostItemsStore } from '@ui/stores/lostItems';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { filterEntityByScalarAction, showScalarFieldAction } from '@ui/actions/workspaceActions';
 import { EmptyState, NumberScrubber, SliderField, ToggleSwitch } from '@ui/components/ui';
@@ -71,13 +72,14 @@ export const ScalarHistogramPanel: React.FC = () => {
   const updateCloudDisplay = useSceneStore((s) => s.updateCloudDisplay);
   const log = useSceneStore((s) => s.log);
   const theme = useUiPrefsStore((s) => s.theme);
-  const accent = useUiPrefsStore((s) => s.accent);
+  const accent = useUiPrefsStore((s) => (s.accent === 'custom' ? s.customAccent : s.accent));
 
   // 10.12 P1-2: same selection-only target rule as every other operator panel (octree-only
   // `.cnori` clouds may still use the live GPU sliders; Extract / Split need native data).
+  const lostIds = useLostItemsStore((s) => s.ids);
   const target = useMemo(
     () => resolveActiveCloudTarget(entities, selectedIds, { allowOctreeOnly: true }),
-    [entities, selectedIds]
+    [entities, selectedIds, lostIds]
   );
   const selectedCloud = target.entity && target.entity.octreeMeta ? target.entity : null;
   const isHidden = target.status === 'hidden';
@@ -147,6 +149,8 @@ export const ScalarHistogramPanel: React.FC = () => {
   const rangeMin = rangeState.bounds?.min ?? 0;
   const rangeMax = rangeState.bounds?.max ?? 1;
   const span = Math.max(rangeMax - rangeMin, 1e-6);
+  // BL-147: heights read as in the file, like Min / Max in Properties; everything else here is local.
+  const off = activeField === 'Z' && selectedCloud ? (entityGlobalShift(selectedCloud)?.[2] ?? 0) : 0;
   const curMin = rangeState.range?.min ?? rangeMin;
   const curMax = rangeState.range?.max ?? rangeMax;
   const rangeKnown = rangeState.range !== null && rangeState.bounds !== null;
@@ -280,7 +284,7 @@ export const ScalarHistogramPanel: React.FC = () => {
     }
     log(
       'ok',
-      `Auto-Otsu threshold applied on ${selectedCloud.name} (${activeField} >= ${hist.otsuThreshold.toFixed(4)})`
+      `Auto-Otsu threshold applied on ${selectedCloud.name} (${activeField} >= ${(hist.otsuThreshold + off).toFixed(4)})`
     );
   };
 
@@ -365,15 +369,15 @@ export const ScalarHistogramPanel: React.FC = () => {
               <div className="kv-grid">
                 <span className="kv-key">Min / Max</span>
                 <span className="kv-val mono">
-                  {hist.min.toFixed(3)} / {hist.max.toFixed(3)}
+                  {(hist.min + off).toFixed(3)} / {(hist.max + off).toFixed(3)}
                 </span>
                 <span className="kv-key">Mean ± σ</span>
                 <span className="kv-val mono">
-                  {hist.mean.toFixed(3)} ± {hist.stdDev.toFixed(3)}
+                  {(hist.mean + off).toFixed(3)} ± {hist.stdDev.toFixed(3)}
                 </span>
                 <span className="kv-key">Otsu Split</span>
                 <span className="kv-val mono" style={{ color: 'var(--warn)' }}>
-                  {hist.otsuThreshold.toFixed(4)}
+                  {(hist.otsuThreshold + off).toFixed(4)}
                 </span>
               </div>
             )}
@@ -385,48 +389,48 @@ export const ScalarHistogramPanel: React.FC = () => {
             <div className="tool-grid-2" style={{ marginBottom: 4 }}>
               <NumberScrubber
                 label="Min"
-                value={Math.max(rangeMin, Math.min(curMin, curMax))}
-                min={rangeMin}
-                max={curMax}
+                value={Math.max(rangeMin, Math.min(curMin, curMax)) + off}
+                min={rangeMin + off}
+                max={curMax + off}
                 step={span / 250}
                 precision={3}
                 disabled={!rangeKnown}
                 title="Drag or click to type exact minimum value"
-                onChange={(v) => setRange(Math.min(v, curMax), curMax)}
+                onChange={(v) => setRange(Math.min(v - off, curMax), curMax)}
               />
               <NumberScrubber
                 label="Max"
-                value={Math.min(rangeMax, Math.max(curMax, curMin))}
-                min={curMin}
-                max={rangeMax}
+                value={Math.min(rangeMax, Math.max(curMax, curMin)) + off}
+                min={curMin + off}
+                max={rangeMax + off}
                 step={span / 250}
                 precision={3}
                 disabled={!rangeKnown}
                 title="Drag or click to type exact maximum value"
-                onChange={(v) => setRange(curMin, Math.max(v, curMin))}
+                onChange={(v) => setRange(curMin, Math.max(v - off, curMin))}
               />
             </div>
 
             <SliderField
               label="Min"
-              value={Math.max(rangeMin, Math.min(curMin, curMax))}
-              min={rangeMin}
-              max={rangeMax}
+              value={Math.max(rangeMin, Math.min(curMin, curMax)) + off}
+              min={rangeMin + off}
+              max={rangeMax + off}
               step={span / 250}
               precision={3}
               disabled={!rangeKnown}
-              onChange={(v) => setRange(Math.min(v, curMax), curMax)}
+              onChange={(v) => setRange(Math.min(v - off, curMax), curMax)}
             />
 
             <SliderField
               label="Max"
-              value={Math.min(rangeMax, Math.max(curMax, curMin))}
-              min={rangeMin}
-              max={rangeMax}
+              value={Math.min(rangeMax, Math.max(curMax, curMin)) + off}
+              min={rangeMin + off}
+              max={rangeMax + off}
               step={span / 250}
               precision={3}
               disabled={!rangeKnown}
-              onChange={(v) => setRange(curMin, Math.max(v, curMin))}
+              onChange={(v) => setRange(curMin, Math.max(v - off, curMin))}
             />
 
             <ToggleSwitch

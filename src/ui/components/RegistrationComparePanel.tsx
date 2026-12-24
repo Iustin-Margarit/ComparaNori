@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
@@ -16,14 +17,14 @@ import {
 } from 'lucide-react';
 import type {
   DistanceStatsResult,
-  IcpResult,
   MeshShadingMode,
   PointPairInput,
   RotationLockMode,
 } from '@shared/ipc';
 import { copyWithFeedback } from '@ui/feedback';
-import { formatMatrix4Text, invertAffineMat4, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
+import { formatMatrix4Text, invertAffineMat4, shownTransform, useSceneStore, type SceneEntity } from '@ui/stores/sceneStore';
 import { useJobStore } from '@ui/stores/jobStore';
+import { isLostItem, lostReason, useLostItemsStore } from '@ui/stores/lostItems';
 import {
   isAlignApplied,
   restoreAlignResult,
@@ -38,19 +39,23 @@ import {
   createDemoMeshAction,
   exportSelectedMeshAction,
   fitCameraToSelectionOrAll,
+  moveCloudAction,
   refreshCloudAfterNativeEdit,
   sampleSelectedMeshAction,
   toggleDistinctCloudColorsAction,
 } from '@ui/actions/workspaceActions';
 import { jobApi } from '../actions/jobApi';
-import { runCompareAction } from '@ui/actions/compareActions';
+import { alignmentAdvice } from '@shared/assistant/advice';
+import { runCompareAction, runIcpAction, type IcpOutcome } from '@ui/actions/compareActions';
 import { CollapsibleSection, SegmentedControl, rangeFill } from '@ui/components/ui';
 import { isPairRunnable, operatorClouds, operatorMeshes, pairBlockedReason, resolvePair, resolveSingle } from './pairPicker';
 import { RunHint } from './ui/RunHint';
 
 export const RegistrationComparePanel: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const entities = useSceneStore((s) => s.entities);
   const selectedIds = useSceneStore((s) => s.selectedIds);
+  const lostIds = useLostItemsStore((s) => s.ids);
   const updateMeshDisplay = useSceneStore((s) => s.updateMeshDisplay);
   const annotations = useToolStore((s) => s.annotations);
 
@@ -59,12 +64,12 @@ export const RegistrationComparePanel: React.FC = () => {
   const [busy, setBusy] = useState(false);
 
   // 10.12 P1-2: only visible, loaded entities are offered; defaults follow the selection.
-  const cloudEntities = useMemo(() => operatorClouds(entities), [entities]);
+  const cloudEntities = useMemo(() => operatorClouds(entities, lostIds), [entities, lostIds]);
   const labeledClouds = useMemo(
     () => cloudEntities.filter((e) => (e.cloudSummary?.hasLabels || e.labels.length > 0)),
     [cloudEntities]
   );
-  const meshEntities = useMemo(() => operatorMeshes(entities), [entities]);
+  const meshEntities = useMemo(() => operatorMeshes(entities, lostIds), [entities, lostIds]);
   const selectedMesh = useMemo(() => {
     for (const id of selectedIds) {
       const e = entities[id];
@@ -72,6 +77,7 @@ export const RegistrationComparePanel: React.FC = () => {
     }
     return null;
   }, [entities, selectedIds]);
+  const meshLost = isLostItem(selectedMesh, lostIds);
 
   // --- 6.2 Align state ---
   const [refTargetEid, setRefTargetEid] = useState<string>('');
@@ -108,7 +114,9 @@ export const RegistrationComparePanel: React.FC = () => {
   const [icpMaxIters, setIcpMaxIters] = useState(40);
   const [icpKernel, setIcpKernel] = useState<'none' | 'huber' | 'tukey'>('huber');
   const [icpScale, setIcpScale] = useState(false);
-  const [icpResult, setIcpResult] = useState<IcpResult | null>(null);
+  const [icpOutcome, setIcpOutcome] = useState<IcpOutcome | null>(null);
+  const icpResult = icpOutcome?.result ?? null;
+  const icpDoubt = icpOutcome?.fit ? alignmentAdvice(icpOutcome.fit) : null;
 
   // --- 6.4-6.6 Compare & Mesh state ---
   const [cmpMode, setCmpMode] = useState<'c2c' | 'c2m' | 'm3c2'>('c2c');
@@ -249,7 +257,7 @@ export const RegistrationComparePanel: React.FC = () => {
           .getState()
           .log(
             'info',
-            `${aliName} is already aligned onto ${refName} (RMS = ${alignResult.rms.toFixed(6)} m); the result is kept. ` +
+            `${aliName} is already aligned onto ${refName} (RMS = ${alignResult.rms.toFixed(6)} ${currentUnit()}); the result is kept. ` +
               (scanEnt
                 ? `${scanEnt.name} was already moved by it.`
                 : 'Choose a scan in "Apply To Scan" or "Apply to cloud…" to move it, or press Ctrl+Z to undo and align again.'),
@@ -277,8 +285,7 @@ export const RegistrationComparePanel: React.FC = () => {
         const ent = useSceneStore.getState().entities[id];
         if (!ent?.cloudId || !isAlignApplied(st.applied, id, ent.cloudSummary?.version)) continue;
         const mat = st.inverted[id] ? st.result.transform : inverseMat;
-        const updated = await window.cnori.applyTransformToCloud(ent.cloudId, mat, true);
-        await refreshCloudAfterNativeEdit(id, updated, undefined, `Align ${ent.name} (move back)`);
+        await moveCloudAction(ent, mat, `Align ${ent.name} (move back)`);
         names.push(ent.name);
       }
       useAlignResultStore.getState().setResult(null);
@@ -293,8 +300,9 @@ export const RegistrationComparePanel: React.FC = () => {
     }
   };
 
-  const solveTargetIdAlign = async (scanEnt: SceneEntity | undefined) => {
+  const solveTargetIdAlign = async (chosenScan: SceneEntity | undefined) => {
     const entities = useSceneStore.getState().entities;
+    const scanEnt = chosenScan && entities[chosenScan.id]; // as it is now: a move back may have run
     // 10.13: the scan to move may be either side. When it is the reference targets' scan, the
     // roles swap: the aligned targets (and their scan) stay put, and this scan moves onto them.
     const swap =
@@ -318,13 +326,16 @@ export const RegistrationComparePanel: React.FC = () => {
           translateX: txFree,
           translateY: tyFree,
           translateZ: tzFree,
-        }
+        },
+        shownTransform(refEnt),
+        shownTransform(aliEnt),
+        scanEnt ? shownTransform(scanEnt) : null
       );
       const pair = { refTargetId: refEnt.id, aliTargetId: aliEnt.id };
       useAlignResultStore.getState().setResult(res, pair);
       const applied: Record<string, number> = {};
       if (scanEnt && res.updatedScan) {
-        await refreshCloudAfterNativeEdit(scanEnt.id, res.updatedScan, undefined, `Align ${scanEnt.name} (TargetID)`, jobApi(jid, 0.7, 0.95));
+        await refreshCloudAfterNativeEdit(scanEnt.id, res.updatedScan, undefined, `Align ${scanEnt.name} (TargetID)`, jobApi(jid, 0.7, 0.95), scanEnt.transform);
         const v = versionOf(scanEnt.id);
         if (v !== undefined) {
           applied[scanEnt.id] = v;
@@ -336,8 +347,7 @@ export const RegistrationComparePanel: React.FC = () => {
       // 10.13 L3: the aligned targets move with the scan, so their IDs sit on the reference targets
       // and a second run solves the identity instead of moving the scan twice.
       if (aliEnt.id !== scanEnt?.id) {
-        const movedTargets = await window.cnori.applyTransformToCloud(aliEnt.cloudId, res.transform, true);
-        await refreshCloudAfterNativeEdit(aliEnt.id, movedTargets, undefined, `Align ${aliEnt.name} (TargetID)`, jobApi(jid, 0.95, 1));
+        await moveCloudAction(aliEnt, res.transform, `Align ${aliEnt.name} (TargetID)`, jobApi(jid, 0.95, 1));
         const v = versionOf(aliEnt.id);
         if (v !== undefined) applied[aliEnt.id] = v;
       }
@@ -345,10 +355,10 @@ export const RegistrationComparePanel: React.FC = () => {
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `TargetID Auto-Align matched ${res.pairCount} targets: RMS = ${res.rms.toFixed(6)} m (scale=${res.scale.toFixed(6)}) in ${res.elapsedMs.toFixed(2)} ms${scanEnt ? ` -> moved ${scanEnt.name} and ${aliEnt.name} onto ${refEnt.name}` : ''}`,
+        `TargetID Auto-Align matched ${res.pairCount} targets: RMS = ${res.rms.toFixed(6)} ${currentUnit()} (scale=${res.scale.toFixed(6)}) in ${res.elapsedMs.toFixed(2)} ms${scanEnt ? ` -> moved ${scanEnt.name} and ${aliEnt.name} onto ${refEnt.name}` : ''}`,
         {
           title: scanEnt ? `Aligned ${scanEnt.name} onto ${refEnt.name}` : `Matched ${res.pairCount} targets`,
-          message: `${res.pairCount} targets, RMS error ${(res.rms * 1000).toFixed(2)} mm`,
+          message: `${res.pairCount} targets, RMS error ${currentUnit() === 'm' ? `${(res.rms * 1000).toFixed(2)} mm` : `${res.rms.toFixed(4)} ${currentUnit()}`}`,
         }
       );
       fitCameraToSelectionOrAll();
@@ -376,13 +386,7 @@ export const RegistrationComparePanel: React.FC = () => {
       const inverse = inverseOverride ?? effectiveApplyInverse;
       const mat = inverse ? invertAffineMat4(alignResult.transform) : alignResult.transform;
       if (!mat) throw new Error('the alignment matrix cannot be inverted');
-      const updated = await window.cnori.applyTransformToCloud(ent.cloudId, mat, true);
-      await refreshCloudAfterNativeEdit(
-        ent.id,
-        updated,
-        undefined,
-        `Align ${ent.name} (apply ${inverse ? 'inverse ' : ''}result)`
-      );
+      await moveCloudAction(ent, mat, `Align ${ent.name} (apply ${inverse ? 'inverse ' : ''}result)`);
       const v = versionOf(eid);
       if (v !== undefined) useAlignResultStore.getState().markApplied(eid, v, inverse);
       setApplyToEid('');
@@ -390,7 +394,7 @@ export const RegistrationComparePanel: React.FC = () => {
       const onto = entities[inverse ? alignAliTargetId : alignRefTargetId]?.name;
       scene.log(
         'ok',
-        `Applied the ${inverse ? 'inverse ' : ''}alignment (RMS = ${alignResult.rms.toFixed(6)} m) to ${ent.name}${onto ? `, onto ${onto}` : ''}.`
+        `Applied the ${inverse ? 'inverse ' : ''}alignment (RMS = ${alignResult.rms.toFixed(6)} ${currentUnit()}) to ${ent.name}${onto ? `, onto ${onto}` : ''}.`
       );
     } catch (err) {
       scene.log('error', `Applying the alignment to ${ent.name} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -435,13 +439,12 @@ export const RegistrationComparePanel: React.FC = () => {
       }
       if (applyToScan && effectiveLinkedScan && entities[effectiveLinkedScan]?.cloudId) {
         const scanEnt = entities[effectiveLinkedScan];
-        const updated = await window.cnori.applyTransformToCloud(scanEnt.cloudId!, res.transform, true);
-        await refreshCloudAfterNativeEdit(scanEnt.id, updated, undefined, `Point-pair alignment ${scanEnt.name}`);
+        await moveCloudAction(scanEnt, res.transform, `Point-pair alignment ${scanEnt.name}`);
         const v = versionOf(scanEnt.id);
         if (v !== undefined) useAlignResultStore.getState().markApplied(scanEnt.id, v);
-        scene.log('ok', `Applied Point-Pair alignment (RMS=${res.rms.toFixed(6)} m) to ${scanEnt.name}`);
+        scene.log('ok', `Applied Point-Pair alignment (RMS=${res.rms.toFixed(6)} ${currentUnit()}) to ${scanEnt.name}`);
       } else {
-        scene.log('ok', `Point-Pair preview: ${res.pairCount} pairs, RMS = ${res.rms.toFixed(6)} m`);
+        scene.log('ok', `Point-Pair preview: ${res.pairCount} pairs, RMS = ${res.rms.toFixed(6)} ${currentUnit()}`);
       }
     } catch (err) {
       scene.log('error', `Point-Pair alignment failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -451,49 +454,24 @@ export const RegistrationComparePanel: React.FC = () => {
   };
 
   const handleRunIcp = async () => {
-    const refEnt = entities[effectiveIcpRef];
-    const aliEnt = entities[effectiveIcpAli];
-    if (!refEnt?.cloudId || !aliEnt?.cloudId || refEnt.id === aliEnt.id) {
-      useSceneStore.getState().log('warn', 'Choose two different clouds for Reference and Aligned.');
-      return;
-    }
-    const scene = useSceneStore.getState();
-    const jobs = useJobStore.getState();
-    const jid = jobs.startJob(`ICP (${icpMode})`, `Aligning ${aliEnt.name} -> ${refEnt.name}...`);
     setBusy(true);
     try {
-      const res = await jobApi(jid, 0, 0.8).runIcp(
-        refEnt.cloudId,
-        aliEnt.cloudId,
-        {
-          mode: icpMode,
-          maxIterations: icpMaxIters,
-          sampleLimit: icpSamples,
-          overlapRatio: icpOverlap / 100,
-          robustKernel: icpKernel,
-          adjustScale: icpScale,
-          rotationLock: rotLock,
-          translateX: txFree,
-          translateY: tyFree,
-          translateZ: tzFree,
-        },
-        true
-      );
-      if (res.cloud) {
-        await refreshCloudAfterNativeEdit(aliEnt.id, res.cloud, undefined, `ICP (${icpMode}) ${aliEnt.name}`, jobApi(jid, 0.8, 1));
+      const outcome = await runIcpAction(effectiveIcpRef, effectiveIcpAli, {
+        mode: icpMode,
+        maxIterations: icpMaxIters,
+        sampleLimit: icpSamples,
+        overlapRatio: icpOverlap / 100,
+        robustKernel: icpKernel,
+        adjustScale: icpScale,
+        rotationLock: rotLock,
+        translateX: txFree,
+        translateY: tyFree,
+        translateZ: tzFree,
+      });
+      if (outcome) {
+        setIcpOutcome(outcome);
+        fitCameraToSelectionOrAll();
       }
-      setIcpResult(res); // after the move is in the scene: a cancelled run reports nothing
-      jobs.finishJob(jid, res.elapsedMs);
-      scene.log(
-        'ok',
-        `ICP (${icpMode}) converged in ${res.iterations} iters: final RMS = ${res.finalRms.toFixed(6)} m (${res.matchedCount.toLocaleString()} pts, ${res.elapsedMs.toFixed(1)} ms)`,
-        { title: `Aligned ${aliEnt.name} onto ${refEnt.name}`, message: `RMS error ${(res.finalRms * 1000).toFixed(2)} mm after ${res.iterations} steps` }
-      );
-      fitCameraToSelectionOrAll();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      jobs.failJob(jid, msg);
-      scene.log('error', `ICP failed: ${msg}`);
     } finally {
       setBusy(false);
     }
@@ -728,7 +706,7 @@ export const RegistrationComparePanel: React.FC = () => {
           {alignResult && alignResult.ok && (
             <div className="inspector-section">
               <div className="section-title">
-                Alignment Report • RMS: {alignResult.rms.toFixed(5)} m ({alignResult.pairCount} pairs)
+                Alignment Report • RMS: {alignResult.rms.toFixed(5)} {unit} ({alignResult.pairCount} pairs)
               </div>
               <div style={{ maxHeight: 135, overflowY: 'auto', fontSize: 'var(--text-xs)', fontFamily: 'Consolas, monospace' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -971,8 +949,9 @@ export const RegistrationComparePanel: React.FC = () => {
           {icpResult && icpResult.rmsHistory.length > 0 && (
             <div className="inspector-section">
               <div className="section-title">
-                ICP Convergence • Final RMS: {icpResult.finalRms.toFixed(6)} m ({icpResult.iterations} iters)
+                ICP Convergence • Final RMS: {icpResult.finalRms.toFixed(6)} {unit} ({icpResult.iterations} iters)
               </div>
+              {icpDoubt && <p className="icp-doubt">{icpDoubt.text}</p>}
               <IcpConvergenceChart history={icpResult.rmsHistory} />
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 4 }}>
                 Matched: {icpResult.matchedCount.toLocaleString()} pts · Time: {icpResult.elapsedMs.toFixed(1)} ms
@@ -1017,8 +996,8 @@ export const RegistrationComparePanel: React.FC = () => {
                   Verts: {selectedMesh.meshSummary.vertexCount.toLocaleString()} • Tris:{' '}
                   {selectedMesh.meshSummary.triangleCount.toLocaleString()}
                   <br />
-                  Area: {selectedMesh.meshSummary.surfaceArea.toFixed(3)} m² • Vol:{' '}
-                  {selectedMesh.meshSummary.signedVolume.toFixed(3)} m³
+                  Area: {selectedMesh.meshSummary.surfaceArea.toFixed(3)} {unit}² • Vol:{' '}
+                  {selectedMesh.meshSummary.signedVolume.toFixed(3)} {unit}³
                 </div>
                 <label className="prop-row">
                   <span>Shading</span>
@@ -1060,6 +1039,7 @@ export const RegistrationComparePanel: React.FC = () => {
                   <button
                     className="mini-btn"
                     style={{ flex: 1 }}
+                    disabled={meshLost}
                     onClick={() => void sampleSelectedMeshAction(selectedMesh.id, meshSampleCount)}
                   >
                     <Sparkles size={11} />
@@ -1067,12 +1047,14 @@ export const RegistrationComparePanel: React.FC = () => {
                   </button>
                   <button
                     className="mini-btn"
+                    disabled={meshLost}
                     onClick={() => void exportSelectedMeshAction(selectedMesh.id)}
                   >
                     <Download size={11} />
                     <span>Save</span>
                   </button>
                 </div>
+                <RunHint reason={meshLost ? lostReason(selectedMesh.name) : ''} />
               </div>
             )}
           </div>
@@ -1229,11 +1211,11 @@ export const RegistrationComparePanel: React.FC = () => {
               <div className="stat-box" style={{ fontSize: 'var(--text-xs)' }}>
                 Valid: {distStats.validCount.toLocaleString()} pts ({distStats.elapsedMs.toFixed(1)} ms)
                 <br />
-                Min: {distStats.minVal.toFixed(5)} m | Max: {distStats.maxVal.toFixed(5)} m
+                Min: {distStats.minVal.toFixed(5)} {unit} | Max: {distStats.maxVal.toFixed(5)} {unit}
                 <br />
-                Mean: {distStats.mean.toFixed(5)} m | StdDev: {distStats.stdDev.toFixed(5)} m
+                Mean: {distStats.mean.toFixed(5)} {unit} | StdDev: {distStats.stdDev.toFixed(5)} {unit}
                 <br />
-                RMS: {distStats.rms.toFixed(5)} m
+                RMS: {distStats.rms.toFixed(5)} {unit}
               </div>
             </div>
           )}

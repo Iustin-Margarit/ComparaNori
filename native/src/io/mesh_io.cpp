@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -784,7 +785,7 @@ bool base64_decode(std::string_view in, std::vector<uint8_t>& out) {
 }
 
 bool load_gltf_glb_mesh(const std::string& path, bool auto_shift, TriangleMesh& mesh, std::string& err,
-                        ParsePoll& poll) {
+                        ParsePoll& poll, size_t& skipped_parts) {
   MappedFile mf;
   if (!mf.open(path, &err)) return false;
 
@@ -977,12 +978,16 @@ bool load_gltf_glb_mesh(const std::string& path, bool auto_shift, TriangleMesh& 
   // file is rejected without allocating, and a valid one is reserved once. Each mesh is counted
   // once; a primitive the main pass rejects counts its accessors' declared sizes (never fewer).
   std::vector<std::pair<uint64_t, uint64_t>> per_mesh(j_meshes.size(), {0, 0});  // (vertices, indices)
+  std::vector<size_t> not_triangles(j_meshes.size(), 0);  // BL-037: parts of each mesh that are skipped
   for (size_t m = 0; m < j_meshes.size(); ++m) {
     const json::Value* prims = j_meshes[m].get("primitives");
     if (!prims || !prims->is_array()) continue;
     for (const json::Value& prim : prims->arr) {
       uint64_t mode = 4;
-      if (!json::as_index_or(prim.get("mode"), 4, mode) || mode != 4) continue;
+      if (!json::as_index_or(prim.get("mode"), 4, mode) || mode != 4) {
+        ++not_triangles[m];
+        continue;
+      }
       const json::Value* attrs = prim.get("attributes");
       uint64_t pos_idx = 0, idx_idx = 0;
       GltfAccessor pos, ia;
@@ -997,6 +1002,7 @@ bool load_gltf_glb_mesh(const std::string& path, bool auto_shift, TriangleMesh& 
   }
   uint64_t total_vertices = 0, total_indices = 0;
   for (const auto& inst : instances) {
+    skipped_parts += std::exchange(not_triangles[inst.first], 0);  // a part used many times counts once
     total_vertices += per_mesh[inst.first].first;
     total_indices += per_mesh[inst.first].second;
     if (total_vertices > kMaxGltfVertices) {
@@ -1104,6 +1110,10 @@ bool load_gltf_glb_mesh(const std::string& path, bool auto_shift, TriangleMesh& 
     }
   }
 
+  if (!saw_position && skipped_parts > 0) {
+    err = "This glTF file has only points, lines, triangle strips or fans; plain triangles are needed";
+    return false;
+  }
   if (!saw_position) {
     err = "glTF/GLB missing POSITION accessor";
     return false;
@@ -1130,6 +1140,11 @@ std::optional<uint32_t> glb_container_length(uint64_t json_bytes, uint64_t bin_b
   const uint64_t total = 12u + 8u + ((json_bytes + pad4) & ~pad4) + 8u + ((bin_bytes + pad4) & ~pad4);
   if (total > std::numeric_limits<uint32_t>::max()) return std::nullopt;
   return static_cast<uint32_t>(total);
+}
+
+std::optional<uint32_t> binary_stl_triangle_count(uint64_t triangles) {
+  if (triangles > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+  return static_cast<uint32_t>(triangles);
 }
 }  // namespace detail
 
@@ -1374,7 +1389,7 @@ MeshLoadResult load_triangle_mesh(const std::string& path, bool auto_global_shif
   if (ext == ".obj") ok = load_obj_mesh(path, auto_global_shift, res.mesh, res.error, poll);
   else if (ext == ".stl") ok = load_stl_mesh(path, auto_global_shift, res.mesh, res.error, poll);
   else if (ext == ".ply") ok = load_ply_mesh(path, auto_global_shift, res.mesh, res.error, poll);
-  else if (ext == ".glb" || ext == ".gltf") ok = load_gltf_glb_mesh(path, auto_global_shift, res.mesh, res.error, poll);
+  else if (ext == ".glb" || ext == ".gltf") ok = load_gltf_glb_mesh(path, auto_global_shift, res.mesh, res.error, poll, res.skipped_parts);
   else res.error = "Unsupported mesh extension: " + ext;
 
   if (poll.cancelled || (cancel && cancel->is_cancelled())) {
@@ -1485,10 +1500,14 @@ bool save_triangle_mesh(const TriangleMesh& mesh, const std::string& path, bool 
 
   if (ext == ".stl") {
     if (binary) {
+      const auto tri_u32 = detail::binary_stl_triangle_count(nt);
+      if (!tri_u32) {
+        if (err) *err = "Binary STL is limited to 4,294,967,295 triangles by its format; save this mesh as PLY";
+        return false;
+      }
       char hdr[80] = "ComparaNori Binary STL Mesh";
       ofs.write(hdr, 80);
-      const uint32_t tri_u32 = static_cast<uint32_t>(nt);
-      ofs.write(reinterpret_cast<const char*>(&tri_u32), 4);
+      ofs.write(reinterpret_cast<const char*>(&*tri_u32), 4);
       const uint16_t attr = 0;
       for (size_t t = 0; t < nt; ++t) {
         if (!wp.keep_going(nv + t)) {

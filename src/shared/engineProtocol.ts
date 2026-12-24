@@ -22,16 +22,23 @@ export const SHELL_METHODS = [
   'saveGisDialog',
   'saveTextFile',
   'savePngFile',
+  'beginFilmExport',
+  'writeFilm',
+  'commitFilm',
+  'abortFilm',
   'getPathsForDroppedFiles',
   'onEngineEvent',
   'setWindowTheme',
   'getRecentFiles',
   'openRecentFile',
   'clearRecentFiles',
+  'forgetRecentFile',
   'beginProjectSave',
   'commitProjectSave',
   'abortProjectSave',
   'openProjectDialog',
+  'savePipelineFile',
+  'openPipelineFile',
   'extractProject',
   'cleanupProjectSession',
   'chooseBatchExportPaths',
@@ -42,6 +49,10 @@ export const SHELL_METHODS = [
   'onLaunchFiles',
   'setTaskProgress',
   'showInFolder',
+  'getAssistantSettings',
+  'setAssistantSettings',
+  'askAssistant',
+  'cancelAssistant',
   'isSmokeTest',
   'reportSmokeResult',
 ] as const;
@@ -104,6 +115,7 @@ export const ENGINE_METHODS = [
   'setCacheBudget',
   'getCacheStats',
   'applyTransformToMesh',
+  'moveMesh',
   'getMeshBuffers',
   'samplePointsOnMesh',
   'alignPointPairs',
@@ -115,6 +127,8 @@ export const ENGINE_METHODS = [
   'saveCloudFile',
   'saveE57Multi',
   'loadVectorPolylines',
+  'saveLineGeometry',
+  'loadLineGeometry',
   'runCsf',
   'rasterizeCloud',
   'exportGeoTiff',
@@ -148,6 +162,8 @@ export const ENGINE_PATH_ARGS: Partial<Record<EngineMethod, { index: number; mod
   loadMesh: { index: 0, mode: 'read' },
   probePly: { index: 0, mode: 'read' },
   loadVectorPolylines: { index: 0, mode: 'read' },
+  loadLineGeometry: { index: 0, mode: 'read' },
+  saveLineGeometry: { index: 2, mode: 'write' },
   saveCnoriCache: { index: 1, mode: 'write' },
   saveMesh: { index: 1, mode: 'write' },
   saveCloudFile: { index: 1, mode: 'write' },
@@ -207,12 +223,16 @@ export type EngineReply =
 export type HostControlRequest =
   | { kind: 'grant'; reqId: number; path: string; mode: PathMode }
   | { kind: 'revoke-all'; reqId: number }
-  | { kind: 'attach-renderer' };
+  | { kind: 'attach-renderer' }
+  /** 12.1b: the app is closing: cancel every call that writes a file. */
+  | { kind: 'stop-writing' };
 
 /** Native host → main. */
 export type HostControlReply =
   | { kind: 'ready'; systemInfo: NativeSystemInfo; addonPath: string; pid: number }
   | { kind: 'ack'; reqId: number }
+  /** 12.1b: how many calls are writing a file now; sent on every change. */
+  | { kind: 'writing'; active: number }
   | { kind: 'fatal'; error: string };
 
 /** Channel names between main and preload. */

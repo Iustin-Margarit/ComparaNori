@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/check-rules.mjs — mechanical guard for ComparaNori hard rules (AGENTS.md §2a).
+// scripts/check-rules.mjs — mechanical guard for ComparaNori's hard rules.
 //
 // Ratchet semantics:
 //   - Each rule has a `baseline` = number of KNOWN violations at the time the rule was added,
@@ -208,7 +208,7 @@ if (isMain) {
   const { ok, report } = runRules({ verbose: process.argv.includes('--verbose') });
   console.log(report);
   if (!ok) {
-    console.error('\ncheck-rules: FAILED (see AGENTS.md §2a and PLAN.md Phase 7.5)');
+    console.error('\ncheck-rules: FAILED');
     process.exit(1);
   }
   console.log('\ncheck-rules: OK');

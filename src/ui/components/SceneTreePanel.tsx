@@ -25,7 +25,9 @@ import {
   Trash2,
   CornerLeftUp,
   X,
+  Workflow,
 } from 'lucide-react';
+import { openDescribeAction } from '@ui/actions/assistantActions';
 import { CACHE_EXT } from '@shared/appIdentity';
 import {
   canMoveEntities,
@@ -35,6 +37,8 @@ import {
   useSceneStore,
   type SceneEntity,
 } from '@ui/stores/sceneStore';
+import { isLostItem, useLostItemsStore } from '@ui/stores/lostItems';
+import { planReopen, reopenLabel, reopenLostAction } from '@ui/actions/lostItemActions';
 import { deleteWithFeedback } from '@ui/feedback';
 import { selectWorkbench } from '@ui/dockApi';
 import {
@@ -94,6 +98,8 @@ export const SceneTreePanel: React.FC = () => {
   const childOrder = useSceneStore((s) => s.childOrder);
   const selectedIds = useSceneStore((s) => s.selectedIds);
   const searchQuery = useSceneStore((s) => s.searchQuery);
+  const projectPath = useSceneStore((s) => s.currentProjectPath);
+  const lostIds = useLostItemsStore((s) => s.ids);
 
   const setSearchQuery = useSceneStore((s) => s.setSearchQuery);
   const selectEntity = useSceneStore((s) => s.selectEntity);
@@ -332,7 +338,23 @@ export const SceneTreePanel: React.FC = () => {
     const selectedClouds = targetSelection.filter((id) => entities[id]?.kind === 'pointcloud');
     const anyNested = targetSelection.some((id) => entities[id]?.parentId !== null);
 
+    // 12.1a: the one thing that helps a lost item comes first.
+    const lostSelection = targetSelection.filter((id) => isLostItem(entities[id], lostIds));
+    const reopen = lostSelection.length > 0 ? planReopen(entities, projectPath, lostSelection) : null;
+
     const items: ContextMenuEntry[] = [
+      ...(reopen
+        ? [
+            {
+              kind: 'item' as const,
+              id: 'reopen',
+              tone: 'file' as const,
+              label: reopenLabel(reopen),
+              icon: <FolderOpen size={15} />,
+              onSelect: () => void reopenLostAction(lostSelection),
+            },
+          ]
+        : []),
       {
         kind: 'item',
         id: 'focus',
@@ -435,6 +457,17 @@ export const SceneTreePanel: React.FC = () => {
     items.push({ kind: 'separator', id: 'sep1' });
 
     if (ent.kind === 'pointcloud') {
+      items.push({
+        kind: 'item',
+        id: 'describe',
+        tone: 'process',
+        label: 'Describe what to do…',
+        icon: <Workflow size={15} />,
+        onSelect: () => {
+          if (!selectedIds.includes(ent.id)) selectEntity(ent.id, false);
+          openDescribeAction();
+        },
+      });
       items.push({
         kind: 'item',
         id: 'duplicate',
@@ -551,7 +584,8 @@ export const SceneTreePanel: React.FC = () => {
     const isSelected = selectedIds.includes(ent.id);
     const effectivelyVisible = isEntityEffectivelyVisible(entities, ent.id);
     // BL-078: deferred .cnori verifying state (viewable via octreeMeta, cloudId still pending).
-    const isVerifying = ent.kind === 'pointcloud' && ent.octreeMeta !== null && ent.cloudId === null;
+    const isLost = isLostItem(ent, lostIds);
+    const isVerifying = !isLost && ent.kind === 'pointcloud' && ent.octreeMeta !== null && ent.cloudId === null;
     const badge = formatCountBadge(ent, entities, childOrder);
     const isDragging = draggingIds.includes(ent.id);
     const dropClass =
@@ -621,6 +655,15 @@ export const SceneTreePanel: React.FC = () => {
             </span>
           )}
 
+          {isLost && (
+            <span
+              className="tree-badge verifying"
+              title="The processing engine crashed and this item's points went with it. Right-click it to reopen its file."
+            >
+              Lost
+            </span>
+          )}
+
           {isVerifying && (
             <span
               className="tree-badge verifying"
@@ -666,6 +709,7 @@ export const SceneTreePanel: React.FC = () => {
     <div
       className="panel-body"
       data-pinned-panel="true"
+      data-guide="tree"
       tabIndex={-1}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {

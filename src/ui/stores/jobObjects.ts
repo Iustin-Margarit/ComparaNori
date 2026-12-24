@@ -51,6 +51,7 @@ export const CREATED_BY = {
   extractConnectedComponents: (r) => objects([r.labeledCloud, ...r.splitClouds]),
   regionGrowSmoothSurfaces: (r) => objects([r.labeledCloud, ...r.splitClouds]),
   loadMesh: (r) => objects([], [r.mesh]),
+  moveMesh: (r) => objects([], [r]),
   createDemoMesh: (r) => objects([], [r]),
   samplePointsOnMesh: (r) => objects([r.cloud]),
   runCsf: (r) => objects([r.groundCloud, r.offGroundCloud], [r.clothMesh]),

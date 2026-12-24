@@ -1,5 +1,7 @@
+import { currentUnit, shortLength, shortNumber } from '@shared/units';
 import type { ViewportEngine } from '@engine/viewportEngine';
-import { PROJECT_EXT, cloudSaveFileName, defaultCloudExportExt, scalarFieldsNotSaved } from '@shared/appIdentity';
+import type { ColorBarMeta } from '@engine/snapshotOverlays';
+import { PROJECT_EXT, cloudSaveFileName, defaultCloudExportExt, normalsSaved, scalarFieldsNotSaved } from '@shared/appIdentity';
 import type { StandardView } from '@engine/camera/cadCamera';
 import type {
   Aabb3,
@@ -25,26 +27,32 @@ import {
   screenToWorldRay,
   type Vec3,
 } from '@engine/tools/interactiveMath';
+import { outlineViewOf, outlineViewProjection } from '@engine/tools/segmentShape';
 import { useJobStore } from '@ui/stores/jobStore';
-import { runInUndoGroup } from '@ui/stores/historyStore';
+import { runInUndoGroup, useHistoryStore } from '@ui/stores/historyStore';
 import { mountRebuiltOctree, releaseNativeNow } from '@ui/stores/nativeResources';
 import {
   collectSaveableEntityIds,
   displayTransformOf,
+  entityGlobalShift,
   expandGroupSelection,
   hasUnbakedTransform,
   isEntityEffectivelyVisible,
   preferredSceneShift,
+  shownTransform,
   useSceneStore,
   type SceneEntity,
 } from '@ui/stores/sceneStore';
 import { batchExportSelectionAction, entitySourceName, openProjectFromPathAction } from './projectActions';
 import { resolveActiveCloudTarget } from '@ui/stores/activeTarget';
-import { commitCloudEdit } from './cloudEdits';
+import { commitCloudEdit, transformAfterBake } from './cloudEdits';
+import { refuseLostItems } from './lostItemActions';
 import { classifyFile, shouldIngest } from './fileRouting';
 import { detailsAction, explainError, openSummary, savedNote, undoStepAction, type OpenResult } from '@ui/feedback';
 import type { LogNote } from '@ui/stores/toastStore';
 import { useToolStore } from '@ui/stores/toolStore';
+import { colorBarRange, rampField } from '@ui/components/colorRange';
+import { scalarHudTitle } from '@ui/components/histogramBinding';
 import { jobApi, type EngineApi } from './jobApi';
 
 // Shared controller reference to the active 3D ViewportEngine instance
@@ -161,6 +169,17 @@ async function finishDeferredCnoriOpen(jid: string, eid: string, res: CnoriOpenR
   );
 }
 
+/**
+ * BL-143: a file that could not be opened is not offered again under Recent Files. Only the file's
+ * own fault counts: not Cancel, a stopped engine, a full disk, too little memory or a file another
+ * program has open. Its path is taken out first, since a folder can be called anything.
+ */
+export async function forgetIfBroken(filePath: string, jobId: string, reason: string): Promise<void> {
+  const cancelled = useJobStore.getState().jobs.find((j) => j.id === jobId)?.status === 'cancelled';
+  if (cancelled || explainError(reason.replaceAll(filePath, '')).notTheFile) return;
+  await window.cnori.forgetRecentFile?.(filePath).catch(() => {});
+}
+
 export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
   const paths = explicitPaths ?? (await window.cnori.openFileDialog());
   if (paths.length === 0) return;
@@ -265,9 +284,15 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
         jobs.finishJob(jid, res.elapsedMs);
         scene.log(
           'ok',
-          `Loaded mesh ${res.mesh.name}: ${res.mesh.vertexCount.toLocaleString()} verts, ${res.mesh.triangleCount.toLocaleString()} tris (Area=${res.mesh.surfaceArea.toFixed(2)} m²) in ${res.elapsedMs.toFixed(1)} ms`,
-          openedNote(fname, `${res.mesh.triangleCount.toLocaleString()} triangles`, quiet)
+          `Loaded mesh ${res.mesh.name}: ${res.mesh.vertexCount.toLocaleString()} verts, ${res.mesh.triangleCount.toLocaleString()} tris (Area=${res.mesh.surfaceArea.toFixed(2)} ${currentUnit()}²) in ${res.elapsedMs.toFixed(1)} ms`,
+          openedNote(fname, `${res.mesh.triangleCount.toLocaleString()} triangle${res.mesh.triangleCount === 1 ? '' : 's'}`, quiet)
         );
+        if (res.skippedParts > 0) {
+          scene.log(
+            'warn',
+            `${fname}: ${res.skippedParts.toLocaleString()} ${res.skippedParts === 1 ? 'part was' : 'parts were'} left out. Only plain triangles are read, not points, lines, triangle strips or fans.`
+          );
+        }
       } else if (kind === 'vector') {
         // H-34: shown in 3D as a polyline entity, in the scene's shift when the data is near it
         // (BL-074: the scene origin, so its display offset is zero and its float32 values small).
@@ -413,6 +438,7 @@ export async function openFilesAction(explicitPaths?: string[]): Promise<void> {
       jobs.failJob(jid, msg);
       const cancelled = useJobStore.getState().jobs.find((j) => j.id === jid)?.status === 'cancelled';
       record(cancelled ? 'cancelled' : 'failed', cancelled ? undefined : explainError(msg).text);
+      await forgetIfBroken(filePath, jid, msg);
       scene.log('error', `Failed to open ${fname}: ${msg}`, {
         ...(quiet ? { quiet } : {}),
         action: { label: 'Try Again', onClick: () => void openFilesAction([filePath]) },
@@ -492,6 +518,16 @@ export async function generateSyntheticAction(pointCount: number): Promise<void>
   }
 }
 
+/** BL-081: binary STL stores absolute float32 positions; a coarser step than this (1 mm) is worth a warning. */
+const STL_WARN_STEP = 0.001;
+
+/** The distance between neighbouring float32 values at the largest coordinate of `b`. */
+export function float32Step(b: Aabb3): number {
+  if (!b.valid) return 0;
+  const largest = Math.max(...[b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ].map(Math.abs));
+  return largest > 0 && Number.isFinite(largest) ? 2 ** (Math.floor(Math.log2(largest)) - 23) : 0;
+}
+
 /**
  * Says what the files just written do not hold: a scene transform (BL-086: exports write the
  * engine's data, which a gizmo move does not change) and scalar fields the format has no place for
@@ -507,8 +543,19 @@ export function warnExportLosses(exported: ReadonlyArray<{ ent: SceneEntity; fil
     const ext = /\.([a-z0-9]+)$/i.exec(filePath)?.[1] ?? '';
     const lost = scalarFieldsNotSaved(ext, ent.cloudSummary?.scalarFieldNames ?? []);
     if (lost.length > 0) {
-      const hint = ext.toLowerCase() === 'ply' ? 'LAS / LAZ keeps them.' : 'PLY keeps computed fields.';
-      log('warn', `${ent.name}: .${ext} does not store ${lost.join(', ')}. ${hint}`);
+      log('warn', `${ent.name}: .${ext} does not store ${lost.join(', ')}. LAS, LAZ, E57, PLY, PCD and XYZ keep them.`);
+    }
+    if (ent.cloudSummary?.hasNormals && !normalsSaved(ext)) {
+      log('warn', `${ent.name}: .${ext} does not store normals. PLY, E57 and PCD keep them.`);
+    }
+    const notKept = /^la[sz]$/i.test(ext) ? (ent.cloudSummary?.lasNotKept ?? []) : [];
+    if (notKept.length > 0) {
+      const names = { nir: 'near-infrared values', fineColor: 'finer (16-bit) colors', records: 'extra information records' };
+      log('warn', `${ent.name}: the original file also has ${notKept.map((k) => names[k]).join(', ')}. This copy does not, so keep the original.`);
+    }
+    const step = ext.toLowerCase() === 'stl' && ent.meshSummary ? float32Step(ent.meshSummary.globalBounds) : 0;
+    if (step > STL_WARN_STEP) {
+      log('warn', `${ent.name}: STL rounds these coordinates to steps of up to ${currentUnit() === 'm' ? `${Number((step * 1000).toPrecision(2)).toLocaleString()} mm` : shortLength(step, 2)}. PLY, GLB and OBJ keep the detail.`);
     }
   }
 }
@@ -537,6 +584,7 @@ export async function saveSelectedAction(entityId?: string): Promise<void> {
     await batchExportSelectionAction(saveableIds);
     return;
   }
+  if (refuseLostItems(saveableIds)) return;
   const sel = scene.entities[saveableIds[0]];
   if (!sel) return;
   if (sel.kind === 'mesh') {
@@ -574,6 +622,7 @@ export async function saveSelectedCnoriAction(entityId?: string): Promise<void> 
     scene.log('warn', 'Select a point cloud first to save a .cnori cache.');
     return;
   }
+  if (refuseLostItems([sel.id])) return;
 
   const outPath = await window.cnori.saveCnoriDialog(sel.name);
   if (!outPath) return;
@@ -642,7 +691,7 @@ export async function mergeSelectedCloudsAction(): Promise<void> {
   const jid = jobs.startJob(`Merge ${clouds.length} clouds`, 'Merging points...');
   try {
     const ids = clouds.map((c) => c.cloudId!);
-    const merged = await jobApi(jid, 0, 0.7).mergeClouds(ids, `Merged (${clouds.length} clouds)`);
+    const merged = await jobApi(jid, 0, 0.7).mergeClouds(ids, `Merged (${clouds.length} clouds)`, clouds.map(shownTransform));
     jobs.updateJob(jid, { stage: 'Building Morton Octree...' });
     const oct = await jobApi(jid, 0.7, 1).buildOctree(merged.id);
     scene.addPointCloudEntity({
@@ -685,8 +734,9 @@ export async function filterEntityByScalarAction(
   }
 
   const jobs = useJobStore.getState();
+  const off = fieldName === 'Z' ? (entityGlobalShift(ent)?.[2] ?? 0) : 0;
   const jid = jobs.startJob(
-    `${splitOutside ? 'Split' : 'Extract'} ${ent.name} [${minVal.toFixed(3)}, ${maxVal.toFixed(3)}]`,
+    `${splitOutside ? 'Split' : 'Extract'} ${ent.name} [${(minVal + off).toFixed(3)}, ${(maxVal + off).toFixed(3)}]`,
     'Filtering points...'
   );
   try {
@@ -854,7 +904,7 @@ export async function computeElevationProfileAction(): Promise<void> {
     tool.setElevationProfile(prof);
     scene.log(
       'ok',
-      `Sampled 2D Elevation Profile: ${prof.totalSamples.toLocaleString()} pts along ${prof.totalLength.toFixed(2)} m in ${prof.elapsedMs.toFixed(2)} ms`,
+      `Sampled 2D Elevation Profile: ${prof.totalSamples.toLocaleString()} pts along ${prof.totalLength.toFixed(2)} ${currentUnit()} in ${prof.elapsedMs.toFixed(2)} ms`,
       { quiet: true } // the chart shows it, and every new vertex samples again
     );
   } catch (err) {
@@ -1129,7 +1179,8 @@ export async function executeSegmentationAction(mode: SegmentModeStr): Promise<v
     } else {
       const { width, height } = engine.getCanvasCssSize();
       const depthZ01 = engine.isDepthZeroToOne();
-      const vp = Array.from(engine.camera.getViewProjectionMatrix(width / height, depthZ01));
+      // BL-145: from where the outline was drawn, not from where the view is now.
+      const vp = Array.from(outlineViewProjection(tool.segView ?? outlineViewOf(engine.camera, width, height), depthZ01));
       res = await jobApi(jid, 0, 0.7).segmentCloudPolygon(sel.cloudId, {
         vpColMajor: vp,
         modelMatrix: displayTransformOf(sel, scene.sceneOrigin),
@@ -1180,31 +1231,31 @@ export async function executeSegmentationAction(mode: SegmentModeStr): Promise<v
   }
 }
 
+/**
+ * The colour bar of the selected cloud, as next to the 3D view: null when no selected cloud on
+ * screen is coloured by a ramp (a cloud in its own colours has no scale to show).
+ */
+export function shownColorBar(): ColorBarMeta | null {
+  const { entities, selectedIds } = useSceneStore.getState();
+  const e = selectedIds
+    .map((id) => entities[id])
+    .find((x) => x?.kind === 'pointcloud' && x.octreeMeta && isEntityEffectivelyVisible(entities, x.id));
+  if (!e?.octreeMeta) return null;
+  if (rampField(e.display.colorMode, e.octreeMeta) === null) return null;
+  const range = colorBarRange(e);
+  return {
+    ramp: e.display.colorRamp,
+    minVal: range.min,
+    maxVal: range.max,
+    title: scalarHudTitle(e),
+  };
+}
+
 export async function captureAndSaveScreenshotAction(): Promise<void> {
   const engine = activeEngine;
   const scene = useSceneStore.getState();
   const cfg = useToolStore.getState().screenshotConfig;
   if (!engine) return;
-
-  const selectedCloud = scene.selectedIds
-    .map((id) => scene.entities[id])
-    .find((e) => e?.kind === 'pointcloud' && e.octreeMeta);
-
-  const colorBarMeta =
-    selectedCloud && selectedCloud.octreeMeta
-      ? {
-          ramp: selectedCloud.display.colorRamp,
-          minVal:
-            selectedCloud.display.colorMode === 'elevation'
-              ? selectedCloud.octreeMeta.localBounds.minZ
-              : selectedCloud.display.scalarDisplayMin,
-          maxVal:
-            selectedCloud.display.colorMode === 'elevation'
-              ? selectedCloud.octreeMeta.localBounds.maxZ
-              : selectedCloud.display.scalarDisplayMax,
-          title: selectedCloud.display.colorMode === 'elevation' ? 'Z (m)' : 'Scalar',
-        }
-      : null;
 
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`Render ${cfg.scale}x PNG Snapshot`, 'Rasterizing high-res frame...');
@@ -1215,7 +1266,7 @@ export async function captureAndSaveScreenshotAction(): Promise<void> {
       showScaleBar: cfg.showScaleBar,
       showTriad: cfg.showTriad,
       showColorBar: cfg.showColorBar,
-      colorBarMeta,
+      colorBarMeta: shownColorBar(),
     });
     const savedPath = await window.cnori.savePngFile(
       `comparanori_${snap.width}x${snap.height}.png`,
@@ -1267,7 +1318,7 @@ export async function analyzeCloudDnaAction(): Promise<CloudDnaReport | null> {
     jobs.finishJob(jid, dna.elapsedMs);
     scene.log(
       'ok',
-      `Cloud DNA (${sel.name}): p50=${(dna.spacingP50 * 1000).toFixed(1)}mm, density=${dna.surfaceDensity.toFixed(0)} pts/m², rough=${(dna.medianRoughness * 1000).toFixed(1)}mm (${dna.elapsedMs.toFixed(1)} ms)`,
+      `Cloud DNA (${sel.name}): p50=${shortLength(dna.spacingP50)}, density=${shortNumber(dna.surfaceDensity)} pts/${currentUnit()}², rough=${shortLength(dna.medianRoughness)} (${dna.elapsedMs.toFixed(1)} ms)`,
       { title: `Cloud DNA of ${sel.name} is ready` }
     );
     return dna;
@@ -1413,10 +1464,10 @@ export async function computeGeomFeaturesSelectedAction(
   const sel = getActiveInMemoryCloud('compute its features');
   if (!sel || sel.cloudId === null) return;
   const jobs = useJobStore.getState();
-  const jid = jobs.startJob(`Geometric Features (r=${radius}m)`, 'Measuring local shape...');
+  const jid = jobs.startJob(`Geometric Features (r=${radius}${currentUnit()})`, 'Measuring local shape...');
   try {
     const res = await jobApi(jid, 0, 0.8).computeGeometricFeatures(sel.cloudId, radius, featureMask);
-    await commitFieldEdit(jid, sel, `Geometric features (r=${radius} m) ${sel.name}`, res.cloud, res.createdFields);
+    await commitFieldEdit(jid, sel, `Geometric features (r=${radius} ${currentUnit()}) ${sel.name}`, res.cloud, res.createdFields);
     jobs.finishJob(jid, res.elapsedMs);
     // 11.0 review U-01: show the first new feature, as CloudCompare does.
     if (res.createdFields[0]) await showScalarFieldAction(sel.id, res.createdFields[0]);
@@ -1639,13 +1690,15 @@ async function commitFieldEdit(
  * Mounts a native edit's result (rebuilding the octree) and records it as an undoable step (H-28).
  * `label` names the step in the history; it defaults to "Edit <cloud name>". Pass the job's `api`
  * (BL-085) so the rebuild reports progress and can be cancelled; a cancel undoes the edit.
+ * An edit that moved the points from where the entity was shown passes `bakedTransform` (BL-086).
  */
 export async function refreshCloudAfterNativeEdit(
   entityId: string,
   updatedSummary: CloudSummary,
   activateScalarField?: string,
   label?: string,
-  api?: Pick<EngineApi, 'buildOctree'>
+  api?: Pick<EngineApi, 'buildOctree'>,
+  bakedTransform?: readonly number[]
 ): Promise<void> {
   const scene = useSceneStore.getState();
   const ent = scene.entities[entityId];
@@ -1660,7 +1713,7 @@ export async function refreshCloudAfterNativeEdit(
     updatedSummary.hasLabels ? window.cnori.getCloudLabels(ent.cloudId) : Promise.resolve(undefined),
   ]);
   const stepLabel = label ?? `Edit ${ent.name}`;
-  if (!commitCloudEdit(entityId, stepLabel, { cloudSummary: updatedSummary, octreeMeta: meta, labels })) return; // deleted meanwhile
+  if (!commitCloudEdit(entityId, stepLabel, { cloudSummary: updatedSummary, octreeMeta: meta, labels, bakedTransform })) return; // deleted meanwhile
   if (activateScalarField) {
     scene.updateCloudDisplay(
       entityId,
@@ -1673,6 +1726,44 @@ export async function refreshCloudAfterNativeEdit(
       false
     );
   }
+}
+
+/**
+ * BL-086: moves a cloud's points by the absolute matrix `mat`, starting from where the scene shows
+ * the cloud (a gizmo move included), as one undoable step.
+ */
+export async function moveCloudAction(ent: SceneEntity, mat: number[], label: string, api?: EngineApi): Promise<void> {
+  if (ent.cloudId === null) return;
+  const updated = await window.cnori.applyTransformToCloud(ent.cloudId, mat, true, shownTransform(ent));
+  await refreshCloudAfterNativeEdit(ent.id, updated, undefined, label, api, ent.transform);
+}
+
+/**
+ * BL-124: the same for a mesh. The engine returns a new mesh and the old one stays alive for undo
+ * (`retains`), so undo is exact and the move is one step together with the transform it baked.
+ */
+export async function moveMeshAction(ent: SceneEntity, mat: number[], label: string): Promise<void> {
+  if (ent.meshId == null || !ent.meshSummary) return;
+  const before = { mesh: ent.meshSummary, transform: [...ent.transform] };
+  const moved = await window.cnori.moveMesh(ent.meshId, mat, shownTransform(ent));
+  const now = useSceneStore.getState().entities[ent.id];
+  if (now?.meshId !== before.mesh.id) {
+    releaseNativeNow('meshes', moved.id);
+    if (now) throw new Error(`${ent.name} was changed while it was being moved. Try again.`);
+    return;
+  }
+  const after = {
+    mesh: moved,
+    transform: transformAfterBake(now.transform, before.transform, before.mesh.globalShift, moved.globalShift),
+  };
+  before.transform = [...now.transform];
+  const show = (s: typeof before) => useSceneStore.getState().updateMeshSummary(ent.id, s.mesh, s.transform);
+  useHistoryStore.getState().executeCommand({
+    label,
+    execute: () => show(after),
+    undo: () => show(before),
+    retains: () => [before, after].map((s) => ({ id: ent.id, cloudId: null, octreeMeta: null, meshId: s.mesh.id })),
+  });
 }
 
 /** The scalar fields a cloud can show: its named fields, plus Intensity when it has it, and Z. */
@@ -1761,7 +1852,7 @@ export async function createDemoMeshAction(kind: 'icosphere' | 'plane'): Promise
     const eid = scene.addMeshEntity({ name: mesh.name, meshSummary: mesh, recordUndo: true });
     scene.log(
       'ok',
-      `Created ${mesh.name}: ${mesh.vertexCount.toLocaleString()} verts, ${mesh.triangleCount.toLocaleString()} tris (Area=${mesh.surfaceArea.toFixed(2)} m², Vol=${mesh.signedVolume.toFixed(2)} m³)`,
+      `Created ${mesh.name}: ${mesh.vertexCount.toLocaleString()} verts, ${mesh.triangleCount.toLocaleString()} tris (Area=${mesh.surfaceArea.toFixed(2)} ${currentUnit()}², Vol=${mesh.signedVolume.toFixed(2)} ${currentUnit()}³)`,
       openedNote(mesh.name, `${mesh.triangleCount.toLocaleString()} triangles`, false, 'Created')
     );
     setTimeout(() => {
@@ -1810,6 +1901,7 @@ export async function exportSelectedMeshAction(meshEntityId: string): Promise<vo
   const scene = useSceneStore.getState();
   const ent = scene.entities[meshEntityId];
   if (!ent || ent.kind !== 'mesh' || ent.meshId == null) return;
+  if (refuseLostItems([ent.id])) return;
   const outPath = await window.cnori.saveMeshDialog(`${ent.name.replace(/\.(obj|stl|ply|glb|gltf)$/i, '')}.obj`);
   if (!outPath) return;
   const jobs = useJobStore.getState();

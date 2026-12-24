@@ -8,6 +8,11 @@ export const APP_NAME = 'ComparaNori';
 export const CACHE_EXT = 'cnori';
 /** Extension of a single-file multi-entity ComparaNori project, without the dot. */
 export const PROJECT_EXT = 'cnoriproj';
+/** Folders a project is packed from and unpacked into, in the system's temporary folder. */
+export const PROJECT_SAVE_DIR = 'cnori-proj-save-';
+export const PROJECT_OPEN_DIR = 'cnori-proj-open-';
+/** True for a file unpacked from a project: it is gone once the project is open. */
+export const isProjectWorkingFile = (filePath: string): boolean => filePath.split(/[\\/]/).some((part) => part.startsWith(PROJECT_OPEN_DIR));
 /** Point-cloud export formats, most widely used first (the save dialog lists them in this order). */
 export const CLOUD_EXPORT_FORMATS: ReadonlyArray<{ name: string; extensions: string[] }> = [
   { name: 'LAS / LAZ: airborne & mobile LiDAR standard (.las, .laz)', extensions: ['las', 'laz'] },
@@ -30,25 +35,18 @@ export function defaultCloudExportExt(sourcePath: string): string {
   return 'laz';
 }
 
-/** Fields read from the LAS point record itself (native `BuiltinScalarKind`), as LAS / LAZ keeps them. */
-const LAS_RECORD_FIELDS = [
-  'GpsTime',
-  'Classification',
-  'ReturnNumber',
-  'NumberOfReturns',
-  'ScanAngle',
-  'PointSourceID',
-  'UserData',
-];
+/** Formats whose writer stores every scalar field: computed ones and those of the LAS point record. */
+const FIELD_KEEPING_EXTS = ['las', 'laz', 'ply', 'e57', 'pcd', 'xyz'];
 
-/** Which of a cloud's scalar `fields` our writer of `.ext` leaves out (BL-118: only PLY stores named fields). */
+/** Which of a cloud's scalar `fields` our writer of `.ext` leaves out (BL-118: all of them in a format not listed). */
 export function scalarFieldsNotSaved(ext: string, fields: readonly string[]): string[] {
   const e = ext.toLowerCase();
-  if (e === 'las' || e === 'laz') return fields.filter((f) => !LAS_RECORD_FIELDS.includes(f));
-  if (e === 'ply') return fields.filter((f) => f !== 'Classification' && LAS_RECORD_FIELDS.includes(f));
-  if (e === 'e57') return fields.filter((f) => f !== 'TimeStamp');
-  if (e === 'pcd') return fields.filter((f) => f !== 'Classification');
-  return [...fields];
+  return FIELD_KEEPING_EXTS.includes(e) ? [] : [...fields];
+}
+
+/** BL-126: formats whose writer stores normals. */
+export function normalsSaved(ext: string): boolean {
+  return ['ply', 'e57', 'pcd'].includes(ext.toLowerCase());
 }
 
 /**

@@ -1,0 +1,161 @@
+/* Phase 8.7: Video panel. The views hang on one line, with the seconds between them on it. */
+
+.film-views {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.film-card {
+  display: flex;
+  gap: 9px;
+  padding: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+}
+
+.film-card.is-current {
+  border-color: var(--accent);
+}
+
+.film-picture {
+  position: relative;
+  flex: 0 0 128px;
+  height: 72px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-app);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.film-picture:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.film-picture img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.film-number {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: var(--r-sm);
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+}
+
+.film-actions {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+}
+
+.film-small-actions {
+  display: flex;
+  gap: 5px;
+}
+
+.film-small-actions .mini-btn {
+  flex: 1 1 0;
+  padding: 0;
+}
+
+.film-gap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: 18px;
+  padding: 5px 0 5px 12px;
+  border-left: 1px solid var(--border-strong);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.film-gap .num-input {
+  width: 68px;
+  text-align: right;
+}
+
+.film-panel .num-input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.film-add {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.film-preview {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.film-preview .mini-btn {
+  flex: 0 0 70px;
+}
+
+.film-preview input[type='range'] {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.film-time {
+  flex: 0 0 46px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  text-align: right;
+  color: var(--text-secondary);
+}
+
+.film-panel .pipe-note {
+  margin: 0;
+}
+
+.film-panel .ctrl-row > span {
+  color: var(--text-secondary);
+}
+
+.film-estimate {
+  margin-top: 0;
+}
+
+/* Over the 3D view while a video is made: it shows how far the camera is, and takes no clicks. */
+.vp-film-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 14px;
+  cursor: progress;
+}
+
+.vp-film-cover .vp-hud {
+  position: static;
+  padding: 7px 12px;
+  border-radius: var(--r-sm);
+  font-size: var(--text-sm);
+}

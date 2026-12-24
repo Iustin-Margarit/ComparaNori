@@ -3,7 +3,7 @@ param(
   [int]$RamBudgetMb = 0,
   [Parameter(Mandatory = $true)][string]$Out
 )
-# Phase 9.2 stress runner (see PLAN.md, 9.2): launches the smoke stress run and polls memory from outside every 500 ms.
+# Phase 9.2 stress runner: launches the smoke stress run and polls memory from outside every 500 ms.
 # Usage: powershell -File scripts/stress-run.ps1 -File <abs .las> -Out <prefix> [-RamBudgetMb 2048]
 # Make a test file with: cnori_bench --las-gen <millions> <path>. "available_mb" is WMI FreePhysicalMemory.
 # Only Electron processes started after the launch are counted (never the user's own app).

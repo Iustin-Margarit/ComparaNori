@@ -14,7 +14,8 @@ describe('Native C++20 Node-API addon (Phase 0 + Phase 1 + Phase 2 + Phase 3)', 
     expect(info.logicalCores).toBeGreaterThanOrEqual(1);
     expect(info.totalRamBytes).toBeGreaterThan(0);
     expect(info.isa.sse2).toBe(true);
-    expect(info.addonVersion).toBe('0.9.4');
+    // Help > About shows it: it must follow a new release.
+    expect(info.addonVersion).toBe(JSON.parse(fs.readFileSync('package.json', 'utf8')).version);
     if (process.platform === 'win32') {
       expect(info.crtStatic).toBe(true);
     }

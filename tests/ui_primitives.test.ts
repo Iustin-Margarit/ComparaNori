@@ -4,8 +4,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { computeScrubValue } from '../src/ui/components/ui/NumberScrubber';
 import { clampMenuPosition } from '../src/ui/components/ui/ContextMenu';
 import {
+  ACTION_LINE_DURATION_MS,
   DEFAULT_TOAST_DURATION_MS,
   ERROR_TOAST_DURATION_MS,
+  LINE_DURATION_MS,
   MAX_VISIBLE_TOASTS,
   useToastStore,
 } from '../src/ui/stores/toastStore';
@@ -59,31 +61,43 @@ describe('Phase 10.2 — Tactile UI Primitives', () => {
       useToastStore.getState().clearToasts();
     });
 
-    it('caps visible toasts at MAX_VISIBLE_TOASTS by evicting oldest', () => {
+    it('caps visible popups at MAX_VISIBLE_TOASTS by evicting the oldest', () => {
       const store = useToastStore.getState();
       const ids: string[] = [];
-      for (let i = 1; i <= 6; ++i) {
-        ids.push(store.pushToast({ kind: 'info', title: `Toast ${i}` }));
+      for (let i = 1; i <= 6; i++) {
+        ids.push(store.pushToast({ kind: 'warn', title: `Toast ${i}` }));
       }
       const list = useToastStore.getState().toasts;
       expect(list).toHaveLength(MAX_VISIBLE_TOASTS);
-      expect(list.map((t) => t.title)).toEqual(['Toast 3', 'Toast 4', 'Toast 5', 'Toast 6']);
+      expect(list.map((t) => t.title)).toEqual(['Toast 5', 'Toast 6']);
 
-      store.dismissToast(ids[3]);
-      expect(useToastStore.getState().toasts.map((t) => t.title)).toEqual([
-        'Toast 3',
-        'Toast 5',
-        'Toast 6',
-      ]);
+      store.dismissToast(ids[4]);
+      expect(useToastStore.getState().toasts.map((t) => t.title)).toEqual(['Toast 6']);
     });
 
-    it('uses longer duration for error toasts than non-error toasts', () => {
+    it('12.2a: only warnings and errors pop up; what went well is one line, replaced by the next', () => {
       const store = useToastStore.getState();
+      const get = () => useToastStore.getState();
+      store.pushToast({ kind: 'warn', title: 'Look out', key: 'k' });
       store.pushToast({ kind: 'success', title: 'Saved' });
+      const id = store.pushToast({ kind: 'info', title: 'Undid', action: { label: 'Redo', onClick: () => {} } });
+      expect(get().toasts.map((t) => t.title)).toEqual(['Look out']);
+      expect(get().line).toMatchObject({ title: 'Undid', durationMs: ACTION_LINE_DURATION_MS });
+      store.dismissToast(id);
+      expect(get().line).toBeNull();
+      store.pushToast({ kind: 'success', title: 'Fixed', key: 'k' }); // the news replaces the warning it answers
+      expect(get().toasts).toEqual([]);
+      expect(get().line).toMatchObject({ title: 'Fixed', durationMs: LINE_DURATION_MS });
+    });
+
+    it('uses longer duration for errors than for warnings', () => {
+      const store = useToastStore.getState();
+      store.pushToast({ kind: 'warn', title: 'Hidden' });
       store.pushToast({ kind: 'error', title: 'Failed' });
       const list = useToastStore.getState().toasts;
       expect(list[0].durationMs).toBe(DEFAULT_TOAST_DURATION_MS);
       expect(list[1].durationMs).toBe(ERROR_TOAST_DURATION_MS);
+      expect(ERROR_TOAST_DURATION_MS).toBeGreaterThan(DEFAULT_TOAST_DURATION_MS);
     });
   });
 });

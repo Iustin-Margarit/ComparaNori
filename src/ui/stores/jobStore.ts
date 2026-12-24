@@ -22,6 +22,8 @@ export interface BackgroundJob {
   kind?: 'open';
   /** 11.8: place in a multi-file open, and how to skip the files still waiting. */
   batch?: { index: number; total: number; cancelRest: () => void };
+  /** 8.1: the pipeline step this job is at. */
+  step?: { index: number; total: number };
 }
 
 export type JobOptions = Pick<BackgroundJob, 'kind' | 'batch'>;
@@ -30,7 +32,7 @@ interface JobState {
   jobs: BackgroundJob[];
   startJob: (label: string, stage?: string, cancelFn?: () => void, opts?: JobOptions) => string;
   /** Stage label and/or real progress. Supplying `progress` clears the indeterminate state. */
-  updateJob: (id: string, patch: Partial<Pick<BackgroundJob, 'stage' | 'progress'>>) => void;
+  updateJob: (id: string, patch: Partial<Pick<BackgroundJob, 'stage' | 'progress' | 'step'>>) => void;
   /** Applies a native engine job event (wired once in App via window.cnori.onJobEvent). */
   applyJobEvent: (id: string, ev: JobEvent) => void;
   finishJob: (id: string, elapsedMs?: number) => void;
@@ -82,6 +84,7 @@ export const useJobStore = create<JobState>((set, get) => {
           ? j
           : {
               ...j,
+              ...(patch.step !== undefined ? { step: patch.step } : {}),
               ...(patch.stage !== undefined && j.status === 'running' ? { stage: patch.stage } : {}),
               ...(patch.progress !== undefined
                 ? { progress: Math.min(1, Math.max(0, patch.progress)), indeterminate: false }

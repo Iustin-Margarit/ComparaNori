@@ -170,9 +170,9 @@ describe('Phase 10.1 — uiPrefsStore & multi-theme engine', () => {
       expect(colors.symbolColor).toMatch(hexRe);
     }
 
-    const fakeRoot = { dataset: {} as Record<string, string> } as unknown as HTMLElement;
+    const fakeRoot = { dataset: {}, style: { removeProperty: () => {} } } as unknown as HTMLElement;
     const overlay = applyUiPrefsToDom(
-      { theme: 'studio-light' as ThemeId, accent: 'indigo', density: 'compact' },
+      { theme: 'studio-light' as ThemeId, accent: 'indigo', customAccent: '#a855f7', density: 'compact' },
       fakeRoot
     );
     expect(fakeRoot.dataset.theme).toBe('studio-light');

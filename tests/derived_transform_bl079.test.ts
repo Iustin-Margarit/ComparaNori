@@ -138,6 +138,7 @@ describe('BL-079: derived entities keep the source transform', () => {
         minHeight: 0,
         maxHeight: 1,
         contourCount: 0,
+        contourLevelsSkipped: 0,
         rasterCloud: fresh(),
         rasterMesh: mesh(nextId++),
         elapsedMs: 1,
@@ -212,17 +213,17 @@ describe('BL-079: derived entities keep the source transform', () => {
     expectAllMoved(4);
   });
 
-  it('GeoRecon outputs: rasterize cloud+mesh, 3D facets cloud+mesh, virtual broom, connected surfaces', async () => {
-    await rasterizeCloudAction(srcId, {
-      gridStep: 0.5,
-      projectionAxis: 2,
-      heightStat: 'mean',
-      emptyFill: 'linear',
-      generateCloud: true,
-      generateMesh: true,
-      generateHillshade: true,
-      contourInterval: 0,
-    });
+  it('BL-125: a raster is made where the scene shows the cloud, so its cloud and mesh are not moved again', async () => {
+    const rasterize = vi.fn(engine.rasterizeCloud);
+    engine.rasterizeCloud = rasterize;
+    const params = { gridStep: 0.5, generateCloud: true, generateMesh: true, contourInterval: 0 } as never;
+    await rasterizeCloudAction(srcId, params);
+    expect(rasterize).toHaveBeenCalledWith(1, params, MOVED);
+    expect(outputs()).toHaveLength(2);
+    for (const e of outputs()) expect(e.transform).toEqual([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  });
+
+  it('GeoRecon outputs: 3D facets cloud+mesh, virtual broom, connected surfaces', async () => {
     await extractFacetsAction(srcId, { maxDistance: 0.05, maxAngleDeg: 20, minPoints: 10, generateMesh: true });
     await runVirtualBroomAction(srcId, { broomWidth: 5, stepLength: 2, aboveThickness: 0.15, belowThickness: 0.15 });
     await labelConnectedSurfacesAction(srcId, {
@@ -232,8 +233,8 @@ describe('BL-079: derived entities keep the source transform', () => {
       autoColor: true,
       splitClouds: false,
     });
-    expect(outputs().filter((e) => e.kind === 'mesh')).toHaveLength(2);
-    expectAllMoved(7);
+    expect(outputs().filter((e) => e.kind === 'mesh')).toHaveLength(1);
+    expectAllMoved(5);
   });
 
   it('points sampled on a moved mesh', async () => {

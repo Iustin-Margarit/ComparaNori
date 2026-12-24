@@ -1,3 +1,4 @@
+import { MAX_BRUSH_STROKES, outlineViewProjection } from '@engine/tools/segmentShape';
 import type {
   ColorDisplayMode,
   ColorRampId,
@@ -52,8 +53,6 @@ uniform int u_colorMode;
 uniform int u_colorRamp;
 uniform float u_scalarMin;
 uniform float u_scalarInv;
-uniform float u_minZ;
-uniform float u_zInv;
 uniform int u_hideOutside;
 uniform float u_clipMin;
 uniform float u_clipMax;
@@ -67,8 +66,10 @@ uniform vec3 u_clipHalf;
 uniform int u_highlightMode; // 0=none, 1=poly, 2=brush
 uniform int u_polyCount;
 uniform vec2 u_polyPts[64];
+uniform mat4 u_polyVp; // BL-145: the view the outline was drawn in
 uniform int u_brushCount;
-uniform vec4 u_brushes[32];
+// A buffer of its own: plain uniforms are sent again for every tile that is drawn.
+layout(std140) uniform Brushes { vec4 u_brushes[${MAX_BRUSH_STROKES}]; };
 
 out vec3 v_color;
 
@@ -134,14 +135,14 @@ void main() {
     col = u_uniformColor;
   } else if (u_colorMode == 1 || (u_colorMode == 0 && hasRgb)) {
     col = a_rgba.rgb;
-  } else if (u_colorMode == 3) {
-    col = evalRamp((a_pos.z - u_minZ) * u_zInv, u_colorRamp);
   } else {
-    col = evalRamp((a_scalar - u_scalarMin) * u_scalarInv, u_colorRamp);
+    float val = (u_colorMode == 3) ? a_pos.z : a_scalar; // BL-144: Min / Max also colour heights
+    col = evalRamp((val - u_scalarMin) * u_scalarInv, u_colorRamp);
   }
 
-  if (u_highlightMode == 1 && u_polyCount >= 3 && clip.w > 0.0001) {
-    vec2 ndc = clip.xy / clip.w;
+  if (u_highlightMode == 1 && u_polyCount >= 3) {
+    vec4 pc = u_polyVp * vec4(worldPos, 1.0);
+    vec3 ndc = pc.xyz / max(pc.w, 0.00001);
     bool inside = false;
     int prev = u_polyCount - 1;
     for (int i = 0; i < 64; ++i) {
@@ -154,10 +155,11 @@ void main() {
       }
       prev = i;
     }
-    if (inside) col = mix(col, vec3(0.15, 0.95, 1.0), 0.72);
+    // The same limits as the cut itself (classify_screen_polygon_soa).
+    if (inside && pc.w > 0.00001 && abs(ndc.z) <= 1.0) col = mix(col, vec3(0.15, 0.95, 1.0), 0.72);
   } else if (u_highlightMode == 2 && u_brushCount > 0) {
     bool sel = false;
-    for (int b = 0; b < 32; ++b) {
+    for (int b = 0; b < ${MAX_BRUSH_STROKES}; ++b) {
       if (b >= u_brushCount) break;
       vec4 sp = u_brushes[b];
       vec3 d = worldPos - sp.xyz;
@@ -393,6 +395,9 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
   private fbW = 0;
   private fbH = 0;
 
+  /** The dabs of the 3D brush (uniform block `Brushes`, binding 0). */
+  private readonly brushUbo: WebGLBuffer;
+
   private constructor(canvas: HTMLCanvasElement, gl: WebGL2RenderingContext) {
     this.canvas = canvas;
     this.gl = gl;
@@ -400,6 +405,10 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
     this.meshProg = this.linkProgram(GLSL_MESH_VS, GLSL_MESH_FS);
     this.edlProg = this.linkProgram(GLSL_EDL_VS, GLSL_EDL_FS);
     this.emptyVao = gl.createVertexArray()!;
+    this.brushUbo = gl.createBuffer()!;
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.brushUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, MAX_BRUSH_STROKES * 16, gl.DYNAMIC_DRAW);
+    gl.uniformBlockBinding(this.pointProg, gl.getUniformBlockIndex(this.pointProg, 'Brushes'), 0);
 
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     const vendor = dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL)) : 'WebGL2';
@@ -619,9 +628,9 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
       );
 
       const polyCount = Math.min(tools.polyNdcX.length, tools.polyNdcY.length, 64);
-      const brushCount = Math.min(tools.brushSpheres.length, 32);
+      const brushCount = Math.min(tools.brushSpheres.length, MAX_BRUSH_STROKES);
       const hMode =
-        tools.highlightMode === 'polygon' && polyCount >= 3
+        tools.highlightMode === 'polygon' && polyCount >= 3 && tools.polyView
           ? 1
           : tools.highlightMode === 'brush' && brushCount > 0
             ? 2
@@ -636,6 +645,9 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
         }
         gl.uniform2fv(gl.getUniformLocation(this.pointProg, 'u_polyPts'), flat);
       }
+      if (hMode === 1 && tools.polyView) {
+        gl.uniformMatrix4fv(gl.getUniformLocation(this.pointProg, 'u_polyVp'), false, outlineViewProjection(tools.polyView, false));
+      }
       gl.uniform1i(gl.getUniformLocation(this.pointProg, 'u_brushCount'), brushCount);
       if (brushCount > 0) {
         const flat = new Float32Array(brushCount * 4);
@@ -646,7 +658,8 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
           flat[b * 4 + 2] = sp.cz;
           flat[b * 4 + 3] = sp.radius;
         }
-        gl.uniform4fv(gl.getUniformLocation(this.pointProg, 'u_brushes'), flat);
+        gl.bindBuffer(gl.UNIFORM_BUFFER, this.brushUbo);
+        gl.bufferSubData(gl.UNIFORM_BUFFER, 0, flat);
       }
 
       for (const batch of batches) {
@@ -663,8 +676,6 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
         gl.uniform1i(gl.getUniformLocation(this.pointProg, 'u_colorRamp'), rampToInt(disp.colorRamp));
         gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_scalarMin'), scMin);
         gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_scalarInv'), 1.0 / Math.max(scMax - scMin, 1e-6));
-        gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_minZ'), batch.minZ);
-        gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_zInv'), 1.0 / Math.max(batch.maxZ - batch.minZ, 1e-6));
         gl.uniform1i(gl.getUniformLocation(this.pointProg, 'u_hideOutside'), disp.hideOutsideScalarRange ? 1 : 0);
         gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_clipMin'), scMin);
         gl.uniform1f(gl.getUniformLocation(this.pointProg, 'u_clipMax'), scMax);
@@ -792,7 +803,7 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
 
     const scaledSettings: RenderSettings = {
       ...settings,
-      pointSize: Math.min(8, Math.max(1, Math.round(settings.pointSize * (width / Math.max(1, this.canvas.clientWidth))))),
+      pointSize: Math.min(8, Math.max(1, Math.round(settings.pointSize * (height / Math.max(1, this.canvas.clientHeight))))),
     };
     this.renderToTarget(outFbo, camera, batches, meshBatches, scaledSettings, tools, width, height, transparentBg);
 
@@ -825,12 +836,34 @@ export class WebGl2PointRenderer implements TileGpuAllocator<WebGl2TileHandle> {
   }
   private readonly finishPixel = new Uint8Array(4);
 
+  /** Resolves when the frames sent so far are drawn; asks every few ms and never blocks. */
+  frameDone(): Promise<void> {
+    const gl = this.gl;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!sync) return Promise.resolve();
+    gl.flush();
+    return new Promise((resolve) => {
+      const ask = (): void => {
+        // Anything but "not yet" ends it: a lost context or a bad fence answers null.
+        if (this.disposed || gl.isContextLost() || gl.getSyncParameter(sync, gl.SYNC_STATUS) !== gl.UNSIGNALED) {
+          gl.deleteSync(sync);
+          resolve();
+        } else setTimeout(ask, 2);
+      };
+      setTimeout(ask, 0);
+    });
+  }
+
+  private disposed = false;
+
   dispose(): void {
+    this.disposed = true;
     const gl = this.gl;
     if (this.fbo) gl.deleteFramebuffer(this.fbo);
     if (this.colorTex) gl.deleteTexture(this.colorTex);
     if (this.depthTex) gl.deleteTexture(this.depthTex);
     gl.deleteVertexArray(this.emptyVao);
+    gl.deleteBuffer(this.brushUbo);
     gl.deleteProgram(this.pointProg);
     gl.deleteProgram(this.meshProg);
     gl.deleteProgram(this.edlProg);

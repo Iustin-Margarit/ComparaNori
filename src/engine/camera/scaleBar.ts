@@ -3,8 +3,10 @@
  * The bar length is a "nice" 1/2/5 x 10^n world length close to `targetPx` on screen, and its
  * label switches to cm and mm so sub-centimetre bars no longer read "0 cm".
  */
+import { currentUnit, type LengthUnit } from '@shared/units';
+
 export interface ScaleBarSpec {
-  /** Bar length in world units (metres). */
+  /** Bar length in world units. */
   meters: number;
   /** Bar length in pixels at the given scale. */
   px: number;
@@ -16,9 +18,10 @@ function trimNumber(v: number): string {
   return String(Math.round(v * 1000) / 1000);
 }
 
-/** Formats a length in metres with m / cm / mm units. */
-export function formatScaleLength(meters: number): string {
-  if (!Number.isFinite(meters) || meters <= 0) return '0 m';
+/** Formats a scene length: metres with m / cm / mm, another unit (12.1c: feet) with decimals. */
+export function formatScaleLength(meters: number, unit: LengthUnit = currentUnit()): string {
+  if (!Number.isFinite(meters) || meters <= 0) return `0 ${unit}`;
+  if (unit !== 'm') return `${Number(meters.toPrecision(3))} ${unit}`;
   if (meters >= 1) return `${trimNumber(meters)} m`;
   if (meters >= 0.01) return `${trimNumber(meters * 100)} cm`;
   return `${trimNumber(meters * 1000)} mm`;

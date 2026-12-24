@@ -4,14 +4,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadNativeAddon } from '../src/native-host/loadAddon';
 
-describe('Phase 7 Native Addon v0.9.4 (E57/PCD/DXF/SHP, CSF, DEM/GeoTIFF, Volume, Delaunay, Poisson, RANSAC, Facets, Broom, Surfaces)', () => {
+describe('Phase 7 Native Addon (E57/PCD/DXF/SHP, CSF, DEM/GeoTIFF, Volume, Delaunay, Poisson, RANSAC, Facets, Broom, Surfaces)', () => {
   const native = loadNativeAddon();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cnori-p7-ts-'));
-
-  it('reports addonVersion 0.9.4', () => {
-    const info = native.getSystemInfo();
-    expect(info.addonVersion).toBe('0.9.4');
-  });
 
   it('round-trips multi-scan E57 and PCD via N-API', async () => {
     const g1 = await native.generateSyntheticCloudAsync({ pointCount: 2000, seed: 1, includeRgb: true, includeIntensity: true }).promise;

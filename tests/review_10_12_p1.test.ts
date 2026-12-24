@@ -177,7 +177,7 @@ describe('10.12 P1-2: hidden clouds are never compared, filtered or offered', ()
     const b = addCloud(2);
     const g = useSceneStore.getState().createGroup('G', [b]);
     useSceneStore.getState().toggleVisibility(g); // hide b through its parent
-    expect(operatorClouds(useSceneStore.getState().entities).map((e) => e.id)).toEqual([a]);
+    expect(operatorClouds(useSceneStore.getState().entities, new Set()).map((e) => e.id)).toEqual([a]);
   });
 
   it('defaults follow the selection and never guess from scene order', () => {

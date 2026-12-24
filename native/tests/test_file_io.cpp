@@ -473,7 +473,7 @@ TEST_CASE("Shapefile: a locked sidecar refuses the save before any file of the s
     CHECK_FALSE(has_temp_leftover(dir));
   }
   // A read-only sidecar (attrib +R): opening it for DELETE may succeed, but the replacing rename
-  // fails — the probe must catch it too (Gemini review of d6e0a33).
+  // fails — the probe must catch it too.
   for (const char* ro_ext : {".dbf", ".prj"}) {
     INFO("read-only " << ro_ext);
     const std::wstring wide = cnori::utf8_path(dir.file(kNonAscii + ro_ext)).wstring();

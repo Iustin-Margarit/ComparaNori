@@ -16,8 +16,12 @@ import {
   useSceneStore,
 } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
+import { useFlythroughStore } from '@ui/stores/flythroughStore';
+import { colorBarRange, rampField } from '@ui/components/colorRange';
 import { scalarHudTitle } from '@ui/components/histogramBinding';
 import { isViewportBgLight, useUiPrefsStore } from '@ui/stores/uiPrefsStore';
+import { cancelDrag, drawsWithLeftButton } from '@ui/viewportDrag';
+import { MAX_BRUSH_STROKES } from '@engine/tools/segmentShape';
 import { ViewportOverlay } from '@ui/components/ViewportOverlay';
 import { ViewStrip } from '@ui/components/viewport/ViewStrip';
 import { ActiveToolBar } from '@ui/components/viewport/ActiveToolBar';
@@ -57,6 +61,7 @@ export const ViewportPanel: React.FC = () => {
   // BL-074: every layer is drawn in the scene frame (absolute − sceneOrigin).
   const sceneOrigin = useSceneStore((s) => s.sceneOrigin);
   const selectedIds = useSceneStore((s) => s.selectedIds);
+  const unit = useSceneStore((s) => s.lengthUnit);
   const renderSettings = useSceneStore((s) => s.renderSettings);
   const preferredBackend = useSceneStore((s) => s.preferredBackend);
   const stats = useSceneStore((s) => s.stats);
@@ -65,6 +70,7 @@ export const ViewportPanel: React.FC = () => {
   const clipBoxEnabled = useToolStore((s) => s.clipBoxEnabled);
   const clipBox = useToolStore((s) => s.clipBox);
   const segPolyNdc = useToolStore((s) => s.segPolyNdc);
+  const segView = useToolStore((s) => s.segView);
   const segPreviewHighlight = useToolStore((s) => s.segPreviewHighlight);
   const brushStrokes = useToolStore((s) => s.brushStrokes);
   const brushCursorWorld = useToolStore((s) => s.brushCursorWorld);
@@ -81,6 +87,7 @@ export const ViewportPanel: React.FC = () => {
   const controlsHintDismissed = useUiPrefsStore((s) => s.controlsHintDismissed);
   const dismissControlsHint = useUiPrefsStore((s) => s.dismissControlsHint);
 
+  const filming = useFlythroughStore((s) => s.jobId !== null);
   const [canvasKey, setCanvasKey] = useState(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -181,6 +188,59 @@ export const ViewportPanel: React.FC = () => {
   const settingsRef = useRef(renderSettings);
   settingsRef.current = renderSettings;
 
+  const toolOverlay: GpuToolOverlayState = useMemo(() => {
+    const clipParams = computeClipBoxParams(clipBox);
+    const spheres: GpuBrushSphere[] = brushStrokes.map((st) => ({
+      cx: st.center[0],
+      cy: st.center[1],
+      cz: st.center[2],
+      radius: st.erase ? -st.radius : st.radius,
+    }));
+    if (activeTool === 'segment-brush' && brushCursorWorld && spheres.length < MAX_BRUSH_STROKES) {
+      spheres.push({
+        cx: brushCursorWorld[0],
+        cy: brushCursorWorld[1],
+        cz: brushCursorWorld[2],
+        radius: brushEraseMode ? -brushRadius : brushRadius,
+      });
+    }
+    const highlightMode: GpuToolOverlayState['highlightMode'] = !segPreviewHighlight
+      ? 'none'
+      : activeTool === 'segment-brush' && spheres.length > 0
+        ? 'brush'
+        : (activeTool === 'segment-polygon' ||
+              activeTool === 'segment-rect' ||
+              activeTool === 'segment-lasso') &&
+            segPolyNdc.length >= 3
+          ? 'polygon'
+          : 'none';
+
+    return {
+      clipEnabled: clipBoxEnabled,
+      clipInvert: clipParams.invert,
+      clipInvMatrixRowMajor: clipParams.invMatrix,
+      clipHalfExtents: clipParams.halfExtents,
+      highlightMode,
+      polyNdcX: segPolyNdc.map((p) => p.x),
+      polyNdcY: segPolyNdc.map((p) => p.y),
+      polyView: segView,
+      brushSpheres: spheres,
+    };
+  }, [
+    clipBoxEnabled,
+    clipBox,
+    activeTool,
+    segPolyNdc,
+    segView,
+    segPreviewHighlight,
+    brushStrokes,
+    brushCursorWorld,
+    brushRadius,
+    brushEraseMode,
+  ]);
+  const toolOverlayRef = useRef(toolOverlay);
+  toolOverlayRef.current = toolOverlay;
+
   // Mount/remount GPU ViewportEngine when backend preference changes
   useEffect(() => {
     let cancelled = false;
@@ -252,6 +312,8 @@ export const ViewportPanel: React.FC = () => {
             : 'webgl2',
       });
 
+      engine.updateToolOverlay(toolOverlayRef.current);
+
       engineRef.current = engine;
       // 11.0 review U-02: a rendered frame publishes its counts (at most 4 per second, the same
       // rate as the HUD timer), so the HUD never lags the picture.
@@ -266,6 +328,7 @@ export const ViewportPanel: React.FC = () => {
         useSceneStore.getState().setStats({ ...st });
       };
       engine.setFlyKeysEnabled(useToolStore.getState().activeTool !== 'gizmo');
+      engine.setLeftDragDisabled(drawsWithLeftButton());
       registerViewportEngine(engine, () => setCanvasKey((k) => k + 1));
       // 9.3b: the cold-start SLA ends when the first frame is on screen (not awaited).
       engine.renderFrameNow();
@@ -317,6 +380,7 @@ export const ViewportPanel: React.FC = () => {
       cancelled = true;
       offCacheBudget?.();
       window.clearInterval(hudTimer);
+      cancelDrag(); // the next engine starts with a new view and does not know the dragged item
       registerViewportEngine(null);
       engineRef.current?.dispose();
       engineRef.current = null;
@@ -345,78 +409,18 @@ export const ViewportPanel: React.FC = () => {
     engineRef.current?.setFlyKeysEnabled(activeTool !== 'gizmo');
   }, [activeTool]);
 
-  // Sync Phase 4 GPU Clipping Box & Selection Preview Highlights at 0 ms CPU overhead
+  // Phase 4: the clipping box and the highlight of the selection are drawn by the GPU.
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const clipParams = computeClipBoxParams(clipBox);
-    const spheres: GpuBrushSphere[] = brushStrokes.map((st) => ({
-      cx: st.center[0],
-      cy: st.center[1],
-      cz: st.center[2],
-      radius: st.erase ? -st.radius : st.radius,
-    }));
-    if (activeTool === 'segment-brush' && brushCursorWorld && spheres.length < 32) {
-      spheres.push({
-        cx: brushCursorWorld[0],
-        cy: brushCursorWorld[1],
-        cz: brushCursorWorld[2],
-        radius: brushEraseMode ? -brushRadius : brushRadius,
-      });
-    }
-    const highlightMode: GpuToolOverlayState['highlightMode'] = !segPreviewHighlight
-      ? 'none'
-      : activeTool === 'segment-brush' && spheres.length > 0
-        ? 'brush'
-        : (activeTool === 'segment-polygon' ||
-              activeTool === 'segment-rect' ||
-              activeTool === 'segment-lasso') &&
-            segPolyNdc.length >= 3
-          ? 'polygon'
-          : 'none';
-
-    engine.updateToolOverlay({
-      clipEnabled: clipBoxEnabled,
-      clipInvert: clipParams.invert,
-      clipInvMatrixRowMajor: clipParams.invMatrix,
-      clipHalfExtents: clipParams.halfExtents,
-      highlightMode,
-      polyNdcX: segPolyNdc.map((p) => p.x),
-      polyNdcY: segPolyNdc.map((p) => p.y),
-      brushSpheres: spheres,
-    });
-  }, [
-    clipBoxEnabled,
-    clipBox,
-    activeTool,
-    segPolyNdc,
-    segPreviewHighlight,
-    brushStrokes,
-    brushCursorWorld,
-    brushRadius,
-    brushEraseMode,
-  ]);
+    engineRef.current?.updateToolOverlay(toolOverlay);
+  }, [toolOverlay]);
 
   // Determine if selected cloud uses a scalar/elevation ramp so we show the live GPU color bar
   // 10.12 P3: the colour ramp HUD describes what is on screen, so not for a hidden cloud.
   const selectedCloud = selectedIds
     .map((id) => entities[id])
     .find((e) => e?.kind === 'pointcloud' && e.octreeMeta && isEntityEffectivelyVisible(entities, e.id));
-  const showColorBar =
-    selectedCloud &&
-    selectedCloud.octreeMeta &&
-    (selectedCloud.display.colorMode === 'scalar' ||
-      selectedCloud.display.colorMode === 'elevation' ||
-      (selectedCloud.display.colorMode === 'auto' && !selectedCloud.octreeMeta.hasRgb));
-
-  const barMin =
-    selectedCloud?.display.colorMode === 'elevation'
-      ? selectedCloud.octreeMeta?.localBounds.minZ ?? 0
-      : selectedCloud?.display.scalarDisplayMin ?? 0;
-  const barMax =
-    selectedCloud?.display.colorMode === 'elevation'
-      ? selectedCloud.octreeMeta?.localBounds.maxZ ?? 1
-      : selectedCloud?.display.scalarDisplayMax ?? 1;
+  const showColorBar = selectedCloud !== undefined && rampField(selectedCloud.display.colorMode, selectedCloud.octreeMeta) !== null;
+  const bar = selectedCloud ? colorBarRange(selectedCloud) : null;
 
   const entityCount = Object.keys(entities).length;
   const showWelcome =
@@ -429,6 +433,8 @@ export const ViewportPanel: React.FC = () => {
         <ActiveToolBar />
         <div
           className="viewport-container"
+          data-guide="view"
+          data-tool={activeTool}
           data-vp-tone={vpLight ? 'light' : 'dark'}
           ref={containerRef}
         >
@@ -442,12 +448,18 @@ export const ViewportPanel: React.FC = () => {
           />
           <ViewportOverlay />
 
-          {showColorLegend && showColorBar && selectedCloud && (
+          {filming && (
+            <div className="vp-film-cover">
+              <div className="vp-hud">Making the video. You can use the 3D view again when it is done.</div>
+            </div>
+          )}
+
+          {showColorLegend && showColorBar && selectedCloud && bar && (
             <ScalarRampHud
-              title={scalarHudTitle(selectedCloud)}
+              title={scalarHudTitle(selectedCloud, unit)}
               ramp={selectedCloud.display.colorRamp}
-              minVal={barMin}
-              maxVal={barMax}
+              minVal={bar.min}
+              maxVal={bar.max}
               onClose={() => setShowColorLegend(false)}
             />
           )}

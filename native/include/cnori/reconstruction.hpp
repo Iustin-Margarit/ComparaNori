@@ -133,6 +133,7 @@ struct FacetsParams {
   size_t min_points = 50;       // Min points per facet
   float max_edge_length = 2.0f; // Max spatial cell size for initial KD subdivision
   bool generate_mesh = true;
+  std::string unit = "m";       ///< BL-134: length unit named in the CSV header; nothing is converted
 };
 
 struct FacetInfo {

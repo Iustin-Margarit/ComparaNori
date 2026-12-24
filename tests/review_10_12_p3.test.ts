@@ -102,7 +102,7 @@ describe('10.12 P3: toolbar highlight follows the visible dock tab', () => {
       },
     };
     refreshDockVisibility(dock);
-    expect(useDockVisibilityStore.getState().visible).toEqual({ workbench: false, tools: false, scalarHistogram: true });
+    expect(useDockVisibilityStore.getState().visible).toEqual({ workbench: false, tools: false, scalarHistogram: true, pipeline: false, video: false });
     vis.workbench = true;
     vis.scalarHistogram = false;
     refreshDockVisibility(dock);

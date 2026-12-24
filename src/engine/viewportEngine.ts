@@ -15,9 +15,11 @@ import type {
 import { CadCamera, type StandardView } from '@engine/camera/cadCamera';
 import { OctreeTileStreamer } from '@engine/scene/tileStreamer';
 import { SharedVramBudget } from '@engine/scene/vramBudget';
+import { FramePacer } from '@engine/framePacer';
+import { startIdleLoop, wakeLoops } from '@engine/idleLoop';
 import { FrameScheduler } from '@engine/frameScheduler';
 import { yieldToEventLoop } from '@engine/yieldToEventLoop';
-import { niceScaleBar } from '@engine/camera/scaleBar';
+import { drawAxisTriad, drawColorBar, drawScaleBar, type ColorBarMeta } from '@engine/snapshotOverlays';
 import { FlyKeyState } from '@engine/camera/flyKeys';
 import {
   DEFAULT_GPU_TOOL_STATE,
@@ -94,12 +96,29 @@ export interface HighResSnapshotOptions {
   showScaleBar: boolean;
   showTriad: boolean;
   showColorBar: boolean;
-  colorBarMeta?: {
-    ramp: 'bgyr' | 'viridis' | 'turbo' | 'grayscale';
-    minVal: number;
-    maxVal: number;
-    title: string;
-  } | null;
+  colorBarMeta?: ColorBarMeta | null;
+}
+
+/** BL-097: on a thin cloud the pointer is often between two points; zooming takes the nearest one this close. */
+const ZOOM_REACH_PX = 8;
+/** The view counts as moving until it has been still for this long. */
+const MOTION_END_MS = 150;
+/** A graphics card slows down after about two seconds without work (measured on an RTX 3050). */
+const GPU_ASLEEP_MS = 1500;
+/** How long the current picture is drawn again to bring it back to full speed. */
+const GPU_WAKE_MS = 150;
+
+/** Phase 8.7: one frame of a flythrough video. */
+export interface FilmFrameOptions {
+  camera: CadCamera;
+  width: number;
+  height: number;
+  /** Longest wait for the detail this frame needs (ms). */
+  settleMs: number;
+  /** Checked while waiting: true ends the wait. */
+  stopped?: () => boolean;
+  showTriad?: boolean;
+  colorBar?: ColorBarMeta | null;
 }
 
 /**
@@ -126,9 +145,20 @@ export class ViewportEngine {
   /** H-19: render on demand. */
   private readonly scheduler = new FrameScheduler();
   private readonly frameSig = new Float64Array(19);
+  private readonly pacer = new FramePacer();
+  private lastMotionTs = -Infinity;
+  /** Share of the point budget the picture on screen was drawn with. */
+  private shownDetail = 1;
+  /** When the GPU last got a frame, and until when it is being woken up. */
+  private lastFrameAt = -Infinity;
+  private wakeUntil = -Infinity;
   private leftDragDisabled = false;
+  /** The item that is being dragged and its place on screen, which the store does not know yet. */
+  private dragged: { entityId: string; transform: number[] } | null = null;
+  private filming = false;
+  private filmCanvas: HTMLCanvasElement | null = null;
 
-  private rafId = 0;
+  private stopLoop: () => void = () => {};
   private disposed = false;
   private lastFrameTs = performance.now();
   private fpsAccumFrames = 0;
@@ -198,13 +228,14 @@ export class ViewportEngine {
     if (this.webgpu) {
       this.webgpu.onDeviceLost = (reason) => {
         if (this.disposed) return;
-        cancelAnimationFrame(this.rafId);
+        this.stopLoop();
         this.onDeviceLost?.(reason);
       };
     }
 
     this.attachInputListeners();
-    this.rafId = requestAnimationFrame(this.loop);
+    this.stopLoop = startIdleLoop((now) => this.pacedTick(now));
+    this.scheduler.onInvalidate = wakeLoops;
   }
 
   static async create(
@@ -237,7 +268,8 @@ export class ViewportEngine {
     this.scheduler.invalidate();
     const onTiles = () => this.scheduler.invalidate();
 
-    for (const l of nextLayers) {
+    for (const next of nextLayers) {
+      const l = this.asShown(next);
       keepIds.add(l.entityId);
       const existing = this.layers.get(l.entityId);
       if (existing && existing.layer.octreeMeta.octreeId === l.octreeMeta.octreeId) {
@@ -272,7 +304,8 @@ export class ViewportEngine {
   syncMeshLayers(nextLayers: readonly SceneMeshLayer[], fetchMesh: FetchMeshBuffersFn): void {
     const keepIds = new Set<string>();
     this.scheduler.invalidate();
-    for (const l of nextLayers) {
+    for (const next of nextLayers) {
+      const l = this.asShown(next);
       keepIds.add(l.entityId);
       const existing = this.meshLayers.get(l.entityId);
       if (
@@ -326,11 +359,42 @@ export class ViewportEngine {
     }
   }
 
+  /**
+   * Shows an item at another place (its display matrix) while it is being dragged. The scene store
+   * learns the new place when the drag ends: a store change per mouse move redraws every panel.
+   * Until `dropLayer`, the `sync…Layers` calls that other changes cause leave the item there.
+   */
+  moveLayer(entityId: string, transform: number[]): void {
+    this.dragged = { entityId, transform };
+    this.placeLayer(entityId, transform);
+  }
+
+  /** The drag is over: the item is at `transform` (null: it is gone) and follows the store again. */
+  dropLayer(entityId: string, transform: number[] | null): void {
+    this.dragged = null;
+    if (transform) this.placeLayer(entityId, transform);
+  }
+
+  private asShown<L extends { entityId: string; transform: number[] }>(l: L): L {
+    return this.dragged?.entityId === l.entityId ? { ...l, transform: this.dragged.transform } : l;
+  }
+
+  private placeLayer(entityId: string, transform: number[]): void {
+    const cloud = this.layers.get(entityId);
+    if (cloud) cloud.layer = { ...cloud.layer, transform };
+    const mesh = this.meshLayers.get(entityId);
+    if (mesh) mesh.layer = { ...mesh.layer, transform };
+    const lines = this.lineLayers.get(entityId);
+    if (lines) lines.layer = { ...lines.layer, transform };
+    this.scheduler.invalidate();
+  }
+
   /** H-34: reconciles polyline layers; geometry is uploaded once per new geometry object. */
   syncLineLayers(nextLayers: readonly SceneLineLayer[]): void {
     const keepIds = new Set<string>();
     this.scheduler.invalidate();
-    for (const l of nextLayers) {
+    for (const next of nextLayers) {
+      const l = this.asShown(next);
       keepIds.add(l.entityId);
       const existing = this.lineLayers.get(l.entityId);
       if (existing && existing.layer.geometry === l.geometry) {
@@ -398,6 +462,11 @@ export class ViewportEngine {
     return out;
   }
 
+  /** Points one of `clouds` visible clouds may draw in a frame. */
+  private pointBudgetFor(clouds: number, detail = 1): number {
+    return Math.max(200_000, Math.floor((this.settings.pointBudget * detail) / Math.max(clouds, 1)));
+  }
+
   updateSettings(next: Partial<RenderSettings>): void {
     this.settings = { ...this.settings, ...next };
     this.scheduler.invalidate();
@@ -440,9 +509,9 @@ export class ViewportEngine {
    * Uses GPU depth buffer readback (when available on WebGPU) to compute the exact ray distance t
    * under the cursor for foreground-disambiguated octree ray-cone picking.
    */
-  async sampleDepthHintT(cssX: number, cssY: number): Promise<number | null> {
+  async sampleDepthHintT(cssX: number, cssY: number, reachPx = 0): Promise<number | null> {
     if (!this.webgpu) return null;
-    const ndcZ = await this.webgpu.sampleDepthNdcAtCssPixel(cssX, cssY);
+    const ndcZ = await this.webgpu.sampleDepthNdcAtCssPixel(cssX, cssY, reachPx);
     if (ndcZ === null) return null;
     const { near, far } = this.camera.getClipPlanes();
     if (this.camera.projection === 'orthographic') {
@@ -461,6 +530,139 @@ export class ViewportEngine {
     return linZ * Math.sqrt(1 + vx * vx + vy * vy);
   }
 
+  /** Draws the visible scene as `camera` sees it, with the tiles that are loaded now. */
+  private async renderSceneRgba(
+    camera: CadCamera,
+    width: number,
+    height: number,
+    transparentBg: boolean
+  ): Promise<Uint8ClampedArray> {
+    const activeStates: InternalLayerState[] = [];
+    for (const st of this.layers.values()) {
+      if (st.layer.visible) activeStates.push(st);
+    }
+    const perCloudPointBudget = this.pointBudgetFor(activeStates.length);
+
+    if (this.webgpu) {
+      const batches: MultiCloudDrawBatch<WebGpuTileHandle>[] = [];
+      for (const st of activeStates) {
+        if (!st.streamerGpu) continue;
+        const trav = st.streamerGpu.selectVisibleTiles(
+          camera, width, height, true, perCloudPointBudget, 0, st.layer.transform
+        );
+        const meta = st.layer.octreeMeta;
+        batches.push({
+          tiles: trav.visibleTiles,
+          modelMatrixRowMajor: st.layer.transform,
+          display: st.layer.display,
+          scalarMin: meta.scalarMin,
+          scalarMax: meta.scalarMax,
+        });
+      }
+      const meshBatches = this.meshBatchesFor((m) => m.handleGpu);
+      return this.webgpu.renderHighResRgba(
+        camera, batches, this.settings, this.toolOverlay, width, height, transparentBg, meshBatches
+      );
+    }
+    if (this.webgl2) {
+      const batches: MultiCloudDrawBatch<WebGl2TileHandle>[] = [];
+      for (const st of activeStates) {
+        if (!st.streamerGl) continue;
+        const trav = st.streamerGl.selectVisibleTiles(
+          camera, width, height, false, perCloudPointBudget, 0, st.layer.transform
+        );
+        const meta = st.layer.octreeMeta;
+        batches.push({
+          tiles: trav.visibleTiles,
+          modelMatrixRowMajor: st.layer.transform,
+          display: st.layer.display,
+          scalarMin: meta.scalarMin,
+          scalarMax: meta.scalarMax,
+        });
+      }
+      const meshBatches = this.meshBatchesFor((m) => m.handleGl);
+      return this.webgl2.renderHighResRgba(
+        camera, batches, this.settings, this.toolOverlay, width, height, transparentBg, meshBatches
+      );
+    }
+    throw new Error('No active GPU renderer available for snapshot export');
+  }
+
+  /**
+   * Phase 8.7: while a video is being made, the on-screen view is drawn only on request
+   * (`renderFrameNow`), so it does not compete with the video for tiles and GPU memory.
+   */
+  setFilming(on: boolean): void {
+    this.filming = on;
+    if (!on) this.scheduler.invalidate();
+  }
+
+  /**
+   * Phase 8.7: one frame of a video (or a small preview picture) as `camera` sees it. Unlike a
+   * snapshot, it first loads the detail this frame needs, for at most `settleMs`.
+   * `complete` is false when some of that detail is missing (time or GPU memory ran out).
+   * The canvas is reused by the next call with the same size.
+   */
+  async renderFilmFrame(opts: FilmFrameOptions): Promise<{ canvas: HTMLCanvasElement; complete: boolean }> {
+    const { camera, width, height } = opts;
+    const complete = await this.loadTilesFor(camera, width, height, opts.settleMs, opts.stopped);
+    if (this.disposed) throw new Error('The 3D view was restarted');
+    const rgba = await this.renderSceneRgba(camera, width, height, false);
+    this.scheduler.invalidate(); // the GPU depth buffer now belongs to this frame, not to the screen
+
+    if (!this.filmCanvas || this.filmCanvas.width !== width || this.filmCanvas.height !== height) {
+      this.filmCanvas = document.createElement('canvas');
+      this.filmCanvas.width = width;
+      this.filmCanvas.height = height;
+    }
+    const ctx = this.filmCanvas.getContext('2d', { alpha: false, willReadFrequently: true });
+    if (!ctx) throw new Error('Failed to create 2D composition canvas');
+    ctx.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, width, height), 0, 0);
+    const s = height / 720;
+    if (opts.showTriad) drawAxisTriad(ctx, camera, width, height, s);
+    if (opts.colorBar) drawColorBar(ctx, opts.colorBar, width, height, s);
+    return { canvas: this.filmCanvas, complete };
+  }
+
+  /** Loads the tiles `camera` needs at this size; false when some are still missing at the end. */
+  private async loadTilesFor(
+    camera: CadCamera,
+    width: number,
+    height: number,
+    maxMs: number,
+    stopped?: () => boolean
+  ): Promise<boolean> {
+    const until = performance.now() + maxMs;
+    let idleRounds = 0;
+    for (;;) {
+      if (this.disposed || stopped?.()) return false;
+      this.vramBudget.beginFrame();
+      const visible = [...this.layers.values()].filter((st) => st.layer.visible);
+      const budget = this.pointBudgetFor(visible.length);
+      let missing = 0;
+      const loading: Promise<void>[] = [];
+      for (const st of visible) {
+        const streamer: OctreeTileStreamer<unknown> | null = st.streamerGpu ?? st.streamerGl;
+        if (!streamer) continue;
+        const trav = streamer.selectVisibleTiles(camera, width, height, this.isDepthZeroToOne(), budget, 24, st.layer.transform);
+        const wanted = trav.missingNodeIds.filter((id) => (st.layer.octreeMeta.nodes[id]?.pointCount ?? 0) > 0);
+        missing += wanted.length;
+        if (wanted.length > 0) streamer.requestTiles(wanted);
+        if (streamer.inflightBatchCount > 0) loading.push(streamer.nextBatchDone());
+      }
+      if (missing === 0 && loading.length === 0) return true;
+      const left = until - performance.now();
+      if (left <= 0) return false;
+      const before = this.tilesUploadedTotal();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([...loading, new Promise<void>((r) => (timer = setTimeout(r, Math.min(left, 1000))))]);
+      clearTimeout(timer);
+      // Tiles that arrive but find no room (or cannot be read) would be asked for again forever.
+      idleRounds = this.tilesUploadedTotal() > before || loading.length === 0 ? 0 : idleRounds + 1;
+      if (missing > 0 && idleRounds >= 6) return false;
+    }
+  }
+
   /**
    * Renders a crisp 1x/2x/4x offscreen snapshot (with optional transparent background) and composites
    * optional Scale Bar, Compass/Axis Triad, and Scalar Color Bar onto PNG bytes.
@@ -477,63 +679,7 @@ export class ViewportEngine {
     const width = Math.max(1, Math.round(baseW * scaleClamped));
     const height = Math.max(1, Math.round(baseH * scaleClamped));
 
-    const activeStates: InternalLayerState[] = [];
-    for (const st of this.layers.values()) {
-      if (st.layer.visible) activeStates.push(st);
-    }
-    const perCloudPointBudget = Math.max(
-      200_000,
-      Math.floor(this.settings.pointBudget / Math.max(activeStates.length, 1))
-    );
-
-    let rgba: Uint8ClampedArray;
-    if (this.webgpu) {
-      const batches: MultiCloudDrawBatch<WebGpuTileHandle>[] = [];
-      for (const st of activeStates) {
-        if (!st.streamerGpu) continue;
-        const trav = st.streamerGpu.selectVisibleTiles(
-          this.camera, width, height, true, perCloudPointBudget, 0, st.layer.transform
-        );
-        const meta = st.layer.octreeMeta;
-        batches.push({
-          tiles: trav.visibleTiles,
-          modelMatrixRowMajor: st.layer.transform,
-          display: st.layer.display,
-          scalarMin: meta.scalarMin,
-          scalarMax: meta.scalarMax,
-          minZ: meta.localBounds.minZ,
-          maxZ: meta.localBounds.maxZ,
-        });
-      }
-      const meshBatches = this.meshBatchesFor((m) => m.handleGpu);
-      rgba = await this.webgpu.renderHighResRgba(
-        this.camera, batches, this.settings, this.toolOverlay, width, height, opts.transparentBg, meshBatches
-      );
-    } else if (this.webgl2) {
-      const batches: MultiCloudDrawBatch<WebGl2TileHandle>[] = [];
-      for (const st of activeStates) {
-        if (!st.streamerGl) continue;
-        const trav = st.streamerGl.selectVisibleTiles(
-          this.camera, width, height, false, perCloudPointBudget, 0, st.layer.transform
-        );
-        const meta = st.layer.octreeMeta;
-        batches.push({
-          tiles: trav.visibleTiles,
-          modelMatrixRowMajor: st.layer.transform,
-          display: st.layer.display,
-          scalarMin: meta.scalarMin,
-          scalarMax: meta.scalarMax,
-          minZ: meta.localBounds.minZ,
-          maxZ: meta.localBounds.maxZ,
-        });
-      }
-      const meshBatches = this.meshBatchesFor((m) => m.handleGl);
-      rgba = this.webgl2.renderHighResRgba(
-        this.camera, batches, this.settings, this.toolOverlay, width, height, opts.transparentBg, meshBatches
-      );
-    } else {
-      throw new Error('No active GPU renderer available for snapshot export');
-    }
+    const rgba = await this.renderSceneRgba(this.camera, width, height, opts.transparentBg);
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = width;
@@ -546,120 +692,11 @@ export class ViewportEngine {
 
     const s = width / Math.max(1, baseW);
 
-    // Optional Scale Bar (bottom-left)
     // 10.12 P2-7: exact in orthographic only, so perspective snapshots leave it out.
-    const snapWorldPerPx = opts.showScaleBar ? this.camera.worldPerPixel(height) : null;
-    const snapBar = snapWorldPerPx !== null ? niceScaleBar(snapWorldPerPx, 140 * s) : null;
-    if (snapBar) {
-      const barPx = snapBar.px;
-      const x0 = 24 * s;
-      const y0 = height - 28 * s;
-      ctx.save();
-      ctx.fillStyle = 'rgba(11, 17, 27, 0.78)';
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.lineWidth = Math.max(1, s);
-      ctx.fillRect(x0 - 10 * s, y0 - 24 * s, barPx + 20 * s, 34 * s);
-      ctx.strokeRect(x0 - 10 * s, y0 - 24 * s, barPx + 20 * s, 34 * s);
-      ctx.strokeStyle = '#e2e8f0';
-      ctx.lineWidth = 2.5 * s;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0 - 6 * s);
-      ctx.lineTo(x0, y0);
-      ctx.lineTo(x0 + barPx, y0);
-      ctx.lineTo(x0 + barPx, y0 - 6 * s);
-      ctx.stroke();
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = `600 ${Math.round(12 * s)}px Consolas, monospace`;
-      ctx.textAlign = 'center';
-      ctx.fillText(snapBar.label, x0 + barPx * 0.5, y0 - 8 * s);
-      ctx.restore();
-    }
-
-    // Optional 3D Compass / Axis Triad (bottom-right)
-    if (opts.showTriad) {
-      const { right, up } = this.camera.getBasis();
-      const cx = width - 58 * s;
-      const cy = height - 58 * s;
-      const arm = 32 * s;
-      const axes: Array<{ label: string; vec: [number, number, number]; color: string }> = [
-        { label: 'X', vec: [1, 0, 0], color: '#f87171' },
-        { label: 'Y', vec: [0, 1, 0], color: '#4ade80' },
-        { label: 'Z', vec: [0, 0, 1], color: '#38bdf8' },
-      ];
-      ctx.save();
-      ctx.fillStyle = 'rgba(11, 17, 27, 0.72)';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 42 * s, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-      ctx.lineWidth = Math.max(1, s);
-      ctx.stroke();
-
-      ctx.font = `700 ${Math.round(11 * s)}px Consolas, monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      for (const a of axes) {
-        const sx = a.vec[0] * right[0] + a.vec[1] * right[1] + a.vec[2] * right[2];
-        const sy = -(a.vec[0] * up[0] + a.vec[1] * up[1] + a.vec[2] * up[2]);
-        ctx.strokeStyle = a.color;
-        ctx.lineWidth = 2.2 * s;
-        ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(cx + sx * arm, cy + sy * arm);
-        ctx.stroke();
-        ctx.fillStyle = a.color;
-        ctx.fillText(a.label, cx + sx * (arm + 10 * s), cy + sy * (arm + 10 * s));
-      }
-      ctx.restore();
-    }
-
-    // Optional Scalar Color Bar (right side)
-    if (opts.showColorBar && opts.colorBarMeta) {
-      const cb = opts.colorBarMeta;
-      const bx = width - 58 * s;
-      const by = Math.round(height * 0.22);
-      const bw = 18 * s;
-      const bh = 160 * s;
-      ctx.save();
-      ctx.fillStyle = 'rgba(11, 17, 27, 0.78)';
-      ctx.fillRect(bx - 16 * s, by - 24 * s, 64 * s, bh + 54 * s);
-      const grad = ctx.createLinearGradient(0, by + bh, 0, by);
-      if (cb.ramp === 'viridis') {
-        grad.addColorStop(0, '#440154');
-        grad.addColorStop(0.25, '#3b528b');
-        grad.addColorStop(0.5, '#21918c');
-        grad.addColorStop(0.75, '#5ec962');
-        grad.addColorStop(1, '#fde725');
-      } else if (cb.ramp === 'turbo') {
-        grad.addColorStop(0, '#30123b');
-        grad.addColorStop(0.25, '#28bbec');
-        grad.addColorStop(0.5, '#a2fc3c');
-        grad.addColorStop(0.75, '#fb8022');
-        grad.addColorStop(1, '#7a0403');
-      } else if (cb.ramp === 'grayscale') {
-        grad.addColorStop(0, '#000000');
-        grad.addColorStop(1, '#ffffff');
-      } else {
-        grad.addColorStop(0, '#0000ff');
-        grad.addColorStop(0.25, '#00ffff');
-        grad.addColorStop(0.5, '#00ff00');
-        grad.addColorStop(0.75, '#ffff00');
-        grad.addColorStop(1, '#ff0000');
-      }
-      ctx.fillStyle = grad;
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.strokeStyle = 'rgba(255,255,255,0.4)';
-      ctx.lineWidth = Math.max(1, s);
-      ctx.strokeRect(bx, by, bw, bh);
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = `600 ${Math.round(11 * s)}px Consolas, monospace`;
-      ctx.textAlign = 'center';
-      ctx.fillText(cb.maxVal.toFixed(2), bx + bw * 0.5, by - 8 * s);
-      ctx.fillText(cb.minVal.toFixed(2), bx + bw * 0.5, by + bh + 14 * s);
-      ctx.fillStyle = '#94a3b8';
-      ctx.fillText(cb.title, bx + bw * 0.5, by + bh + 26 * s);
-      ctx.restore();
-    }
+    const worldPerPx = opts.showScaleBar ? this.camera.worldPerPixel(height) : null;
+    if (worldPerPx !== null) drawScaleBar(ctx, worldPerPx, height, s);
+    if (opts.showTriad) drawAxisTriad(ctx, this.camera, width, height, s);
+    if (opts.showColorBar && opts.colorBarMeta) drawColorBar(ctx, opts.colorBarMeta, width, height, s);
 
     const blob = await new Promise<Blob | null>((resolve) => outCanvas.toBlob(resolve, 'image/png'));
     if (!blob) throw new Error('Failed to encode PNG snapshot');
@@ -675,11 +712,13 @@ export class ViewportEngine {
 
   setStandardView(view: StandardView): void {
     this.camera.setStandardView(view);
+    this.requestRender();
   }
 
   fitToBounds(bounds: Aabb3): void {
     if (bounds.valid) {
       this.camera.fitToBounds(bounds);
+      this.requestRender();
     }
   }
 
@@ -754,12 +793,14 @@ export class ViewportEngine {
 
     if (union.valid) {
       this.camera.fitToBounds(union);
+      this.requestRender();
     }
   }
 
   toggleProjection(): 'perspective' | 'orthographic' {
     this.camera.projection =
       this.camera.projection === 'perspective' ? 'orthographic' : 'perspective';
+    this.requestRender();
     return this.camera.projection;
   }
 
@@ -814,8 +855,23 @@ export class ViewportEngine {
     }
   };
 
+  /**
+   * The pointer moves over a resting view: a drag or a zoom is likely next, so wake the GPU now
+   * instead of during the first frames of the movement.
+   */
+  private readonly onPointerNear = () => {
+    const now = performance.now();
+    if (this.layers.size + this.meshLayers.size === 0 || now - this.lastFrameAt < GPU_ASLEEP_MS) return;
+    this.wakeUntil = now + GPU_WAKE_MS;
+  };
+
   private readonly onMouseMove = (e: MouseEvent) => {
     if (this.dragMode === 'none') return;
+    if (e.buttons === 0) {
+      // Released where the window could not see it (another window came to the front).
+      this.dragMode = 'none';
+      return;
+    }
     const dx = e.clientX - this.lastMouseX;
     const dy = e.clientY - this.lastMouseY;
     this.lastMouseX = e.clientX;
@@ -856,7 +912,7 @@ export class ViewportEngine {
     this.zoomDepthInFlight = true;
     this.zoomDepthSampledAt = now;
     const before = this.camera.getBasis();
-    void this.sampleDepthHintT(cssX, cssY)
+    void this.sampleDepthHintT(cssX, cssY, ZOOM_REACH_PX)
       .then((t) => {
         if (t === null || this.dragMode !== 'none' || this.camera.projection !== 'perspective') return;
         const after = this.camera.getBasis();
@@ -905,6 +961,7 @@ export class ViewportEngine {
   }
 
   private attachInputListeners(): void {
+    this.canvas.addEventListener('mousemove', this.onPointerNear, { passive: true });
     this.canvas.addEventListener('mousedown', this.onMouseDown);
     window.addEventListener('mousemove', this.onMouseMove);
     window.addEventListener('mouseup', this.onMouseUp);
@@ -917,6 +974,7 @@ export class ViewportEngine {
   }
 
   private detachInputListeners(): void {
+    this.canvas.removeEventListener('mousemove', this.onPointerNear);
     this.canvas.removeEventListener('mousedown', this.onMouseDown);
     window.removeEventListener('mousemove', this.onMouseMove);
     window.removeEventListener('mouseup', this.onMouseUp);
@@ -928,19 +986,36 @@ export class ViewportEngine {
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
   }
 
-  private readonly loop = (now: number) => {
-    if (this.disposed) return;
-    this.scheduledTick(now);
-    this.rafId = requestAnimationFrame(this.loop);
-  };
-
   /** One animation tick as the rAF loop runs it (tests / smoke drive it in a hidden window). */
   pumpScheduledFrame(): boolean {
     return this.disposed ? false : this.scheduledTick(performance.now());
   }
 
+  /**
+   * The tick on screen: `scheduledTick`, but never more frames than the GPU can take, and with fewer
+   * points while the view moves if the GPU is behind (see FramePacer). Once the view rests, a
+   * picture that was drawn with fewer points is drawn again in full. Returns whether there was
+   * something to do.
+   */
+  private pacedTick(now: number): boolean {
+    if (this.disposed) return false;
+    if (this.pacer.busy(now)) return true;
+    if (now < this.wakeUntil && now - this.lastMotionTs > MOTION_END_MS && !this.filming) {
+      // Not a new picture: the counters and the IDLE display stay as they are.
+      this.scheduler.invalidate();
+      if (this.scheduledTick(now, true)) this.scheduler.renderedFrames -= 1;
+      return true;
+    }
+    if (this.shownDetail < 1 && now - this.lastMotionTs > MOTION_END_MS) this.scheduler.invalidate();
+    return this.scheduledTick(now, true);
+  }
+
   /** Renders only if the view changed or something invalidated it (H-19); returns whether it did. */
-  private scheduledTick(now: number): boolean {
+  private scheduledTick(now: number, paced = false): boolean {
+    if (this.filming) {
+      this.lastFrameTs = now;
+      return false;
+    }
     // H-19: the camera and viewport size form the frame signature; anything else invalidates.
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
@@ -950,14 +1025,24 @@ export class ViewportEngine {
     this.frameSig[17] = h;
     this.frameSig[18] = window.devicePixelRatio || 1;
     if (this.scheduler.shouldRender(this.frameSig, this.flyKeys.active)) {
-      this.tickFrame(now);
+      if (this.scheduler.viewChanged || this.flyKeys.active) this.lastMotionTs = now;
+      const moving = now - this.lastMotionTs <= MOTION_END_MS;
+      this.tickFrame(now, paced && moving ? this.pacer.detail : 1);
+      if (paced) this.pacer.submitted(performance.now(), this.frameDone());
       return true;
     }
     this.lastFrameTs = now;
     return false;
   }
 
-  private tickFrame(now: number): void {
+  /** Resolves when the GPU has finished the frames sent so far, without blocking anything. */
+  private frameDone(): Promise<void> {
+    return this.webgpu?.waitIdle() ?? this.webgl2?.frameDone() ?? Promise.resolve();
+  }
+
+  private tickFrame(now: number, detail = 1): void {
+    this.shownDetail = detail;
+    this.lastFrameAt = now;
     const dtSec = Math.min(Math.max((now - this.lastFrameTs) / 1000, 0.0001), 0.1);
     this.lastFrameTs = now;
 
@@ -993,10 +1078,7 @@ export class ViewportEngine {
     }
     visibleClouds = activeStates.length;
 
-    const perCloudPointBudget = Math.max(
-      200_000,
-      Math.floor(this.settings.pointBudget / Math.max(activeStates.length, 1))
-    );
+    const perCloudPointBudget = this.pointBudgetFor(activeStates.length, detail);
 
     if (this.webgpu) {
       const batches: MultiCloudDrawBatch<WebGpuTileHandle>[] = [];
@@ -1023,8 +1105,6 @@ export class ViewportEngine {
           display: st.layer.display,
           scalarMin: meta.scalarMin,
           scalarMax: meta.scalarMax,
-          minZ: meta.localBounds.minZ,
-          maxZ: meta.localBounds.maxZ,
         });
       }
       const meshBatches = this.meshBatchesFor((m) => m.handleGpu);
@@ -1054,8 +1134,6 @@ export class ViewportEngine {
           display: st.layer.display,
           scalarMin: meta.scalarMin,
           scalarMax: meta.scalarMax,
-          minZ: meta.localBounds.minZ,
-          maxZ: meta.localBounds.maxZ,
         });
       }
       const meshBatches = this.meshBatchesFor((m) => m.handleGl);
@@ -1091,7 +1169,7 @@ export class ViewportEngine {
 
   dispose(): void {
     this.disposed = true;
-    cancelAnimationFrame(this.rafId);
+    this.stopLoop();
     this.detachInputListeners();
     for (const st of this.layers.values()) {
       st.streamerGpu?.dispose();

@@ -1,5 +1,6 @@
 /* ComparaNori Tactical FUI Multi-Theme & Accent System (6 Curated Themes × 6 Accents)
- * Pure bundled CSS driven by html[data-theme] and html[data-accent] (H-23 CSP safe). */
+ * Pure bundled CSS driven by html[data-theme] and html[data-accent] (H-23 CSP safe).
+ * A colour of one's own (data-accent='custom') gets the same variables from src/ui/accent.ts. */
 
 /* 1. Tactical Carbon (Default Dark — Matte Stealth Graphite) */
 :root[data-theme='obsidian'] {
@@ -424,13 +425,13 @@
 
 :root[data-theme='studio-light'][data-accent='sky'],
 :root[data-theme='paper'][data-accent='sky'] {
-  --accent: #0284c7;
-  --accent-hover: #0369a1;
-  --accent-soft: rgba(2, 132, 199, 0.12);
-  --accent-border: rgba(2, 132, 199, 0.40);
+  --accent: #0369a1;
+  --accent-hover: #075985;
+  --accent-soft: rgba(3, 105, 161, 0.12);
+  --accent-border: rgba(3, 105, 161, 0.40);
   --accent-fg: #ffffff;
-  --accent-glow: rgba(2, 132, 199, 0.16);
-  --reticle-tick: rgba(2, 132, 199, 0.52);
+  --accent-glow: rgba(3, 105, 161, 0.16);
+  --reticle-tick: rgba(3, 105, 161, 0.52);
 }
 
 :root[data-theme='studio-light'][data-accent='emerald'],

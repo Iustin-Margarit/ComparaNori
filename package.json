@@ -1,6 +1,6 @@
 {
   "name": "comparanori",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "High-performance desktop 3D point cloud and mesh processing suite (Electron + WebGPU + C++20/SIMD)",
   "main": "dist/main/index.js",
   "author": "Iustin Margarit",

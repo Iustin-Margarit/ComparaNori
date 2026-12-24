@@ -42,10 +42,10 @@ import { useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore, type ActiveToolMode } from '@ui/stores/toolStore';
 import { SegmentedControl, rangeFill } from '@ui/components/ui';
 
-type ToolsTab = 'measure' | 'clip' | 'segment' | 'gizmo';
-
 export const ToolsPanel: React.FC = () => {
-  const [tab, setTab] = useState<ToolsTab>('measure');
+  const unit = useSceneStore((s) => s.lengthUnit);
+  const tab = useToolStore((s) => s.toolsTab);
+  const setTab = useToolStore((s) => s.setToolsTab);
   const [labelDraft, setLabelDraft] = useState('');
 
   const activeTool = useToolStore((s) => s.activeTool);
@@ -193,9 +193,9 @@ export const ToolsPanel: React.FC = () => {
           <text x={pL - 4} y={pT + ph} fill="var(--chart-axis)" fontSize="8.5" textAnchor="end" fontFamily="var(--font-mono)">
             {minZ.toFixed(1)}
           </text>
-          <text x={pL} y={H - 5} fill="var(--chart-axis)" fontSize="8.5" fontFamily="var(--font-mono)">0m</text>
+          <text x={pL} y={H - 5} fill="var(--chart-axis)" fontSize="8.5" fontFamily="var(--font-mono)">0{unit}</text>
           <text x={pL + pw} y={H - 5} fill="var(--chart-axis)" fontSize="8.5" textAnchor="end" fontFamily="var(--font-mono)">
-            {elevationProfile.totalLength.toFixed(1)}m
+            {elevationProfile.totalLength.toFixed(1)}{unit}
           </text>
         </svg>
       </div>
@@ -292,9 +292,9 @@ export const ToolsPanel: React.FC = () => {
               <div className="insp-subtitle">2-Point 3D Distance</div>
               <div className="kv-grid">
                 <span className="kv-key">3D Distance</span>
-                <span className="kv-val mono">{m2.dist3d.toFixed(4)} m</span>
+                <span className="kv-val mono">{m2.dist3d.toFixed(4)} {unit}</span>
                 <span className="kv-key">Horizontal</span>
-                <span className="kv-val mono">{m2.distHoriz.toFixed(4)} m</span>
+                <span className="kv-val mono">{m2.distHoriz.toFixed(4)} {unit}</span>
                 <span className="kv-key">dX / dY / dZ</span>
                 <span className="kv-val mono">
                   {m2.dx.toFixed(3)}, {m2.dy.toFixed(3)}, {m2.dz.toFixed(3)}
@@ -314,9 +314,9 @@ export const ToolsPanel: React.FC = () => {
                 <span className="kv-key">Angle ∠B</span>
                 <span className="kv-val mono">{m3.angleDeg.toFixed(3)}°</span>
                 <span className="kv-key">3D Area</span>
-                <span className="kv-val mono">{m3.area.toFixed(4)} m²</span>
+                <span className="kv-val mono">{m3.area.toFixed(4)} {unit}²</span>
                 <span className="kv-key">Perimeter</span>
-                <span className="kv-val mono">{m3.perimeter.toFixed(4)} m</span>
+                <span className="kv-val mono">{m3.perimeter.toFixed(4)} {unit}</span>
               </div>
             </>
           )}
@@ -338,7 +338,7 @@ export const ToolsPanel: React.FC = () => {
                 </button>
               </div>
               <div className="ctrl-row">
-                <label>Corridor ({corridorWidth.toFixed(2)} m)</label>
+                <label>Corridor ({corridorWidth.toFixed(2)} {unit})</label>
                 <input
                   type="range"
                   style={rangeFill(corridorWidth, 0.1, 10)}
@@ -352,10 +352,10 @@ export const ToolsPanel: React.FC = () => {
               {mPoly && (
                 <div className="kv-grid">
                   <span className="kv-key">3D Length</span>
-                  <span className="kv-val mono">{mPoly.totalLength3d.toFixed(3)} m</span>
+                  <span className="kv-val mono">{mPoly.totalLength3d.toFixed(3)} {unit}</span>
                   <span className="kv-key">Area (2D/3D)</span>
                   <span className="kv-val mono">
-                    {mPoly.polygonArea2d.toFixed(2)} / {mPoly.polygonArea3d.toFixed(2)} m²
+                    {mPoly.polygonArea2d.toFixed(2)} / {mPoly.polygonArea3d.toFixed(2)} {unit}²
                   </span>
                 </div>
               )}
@@ -535,7 +535,7 @@ export const ToolsPanel: React.FC = () => {
           </div>
           <div className="trs-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
             <label>
-              Step (m)
+              Step ({unit})
               <input
                 type="number"
                 step={0.1}
@@ -545,7 +545,7 @@ export const ToolsPanel: React.FC = () => {
               />
             </label>
             <label>
-              Thickness (m)
+              Thickness ({unit})
               <input
                 type="number"
                 step={0.05}
@@ -605,7 +605,7 @@ export const ToolsPanel: React.FC = () => {
           {activeTool === 'segment-brush' ? (
             <>
               <div className="ctrl-row">
-                <label>Brush Radius ({brushRadius.toFixed(2)} m)</label>
+                <label>Brush Radius ({brushRadius.toFixed(2)} {unit})</label>
                 <input
                   type="range"
                   style={rangeFill(brushRadius, 0.1, 15)}
@@ -731,7 +731,7 @@ export const ToolsPanel: React.FC = () => {
 
           <div className="trs-grid">
             <label>
-              Move (m)
+              Move ({unit})
               <input
                 type="number"
                 step={0.05}

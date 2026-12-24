@@ -458,7 +458,7 @@ TEST_CASE("Phase 6 C2C, Signed C2M (Watertight Pseudonormals) & M3C2 Metrology A
 }
 
 // -----------------------------------------------------------------------------
-// H-01 review (Gemini, f9fc9de): a granted .gltf must not be able to read files outside its own
+// H-01 review: a granted .gltf must not be able to read files outside its own
 // folder through buffers[].uri, and index accessors must be bounds-checked.
 // -----------------------------------------------------------------------------
 namespace {
@@ -554,7 +554,7 @@ TEST_CASE("glTF sidecar resolver fails closed and handles UTF-8 folders", "[io][
     }
   }
   SECTION("an empty glTF folder never falls back to the working directory") {
-    // Gemini's scenario: the folder resolves to an empty path; the prefix check must not then
+    // The folder resolves to an empty path; the prefix check must not then
     // accept a sidecar resolved against the CWD.
     REQUIRE_FALSE(cnori::detail::resolve_gltf_sidecar("", "tri.bin", out, err));
   }

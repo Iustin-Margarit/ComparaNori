@@ -29,6 +29,8 @@ export interface EngineServerOptions {
    * engine writes only names it makes up itself there; without it `ingestCloudToCache` fails.
    */
   cacheDir?: string;
+  /** 12.1b: called with the number of calls writing a file, whenever it changes. */
+  onWriting?: (active: number) => void;
 }
 
 /** Prefix of every cache file this process writes; main's startup sweep reads the pid back. */
@@ -77,8 +79,9 @@ function createHandlers(native: NativeAddonModule, opts: EngineServerOptions): H
     filterCloudByScalar: (cloudId, fieldName, minVal, maxVal, splitOutside) =>
       native.filterCloudByScalarAsync(cloudId, fieldName, minVal, maxVal, splitOutside),
     cloneCloud: (cloudId, newName) => native.cloneCloud(cloudId, newName),
-    mergeClouds: (cloudIds, mergedName) => native.mergeClouds(cloudIds, mergedName),
-    applyTransformToCloud: (cloudId, mat, applyToGlobal) => native.applyTransformToCloud(cloudId, mat, applyToGlobal),
+    mergeClouds: (cloudIds, mergedName, shown) => native.mergeClouds(cloudIds, mergedName, shown),
+    applyTransformToCloud: (cloudId, mat, applyToGlobal, shown) =>
+      native.applyTransformToCloud(cloudId, mat, applyToGlobal, shown),
     pickPointOctree: (octreeId, cloudId, params) => native.pickPointOctree(octreeId, cloudId, params),
     sampleElevationProfile: (octreeId, polyline, corridorWidth, numBins, modelMatrix, worldOrigin) =>
       native.sampleElevationProfile(octreeId, polyline, corridorWidth, numBins, modelMatrix, worldOrigin),
@@ -105,24 +108,32 @@ function createHandlers(native: NativeAddonModule, opts: EngineServerOptions): H
     setCacheBudget: (bytes) => native.setCacheBudget(bytes),
     getCacheStats: () => native.getCacheStats(),
     applyTransformToMesh: (meshId, mat, applyToGlobal) => native.applyTransformToMesh(meshId, mat, applyToGlobal),
+    moveMesh: (meshId, mat, shown) => native.moveMesh(meshId, mat, shown),
     getMeshBuffers: (meshId, scalarIndex) => native.getMeshBuffers(meshId, scalarIndex),
     samplePointsOnMesh: (meshId, sampleCount, seed) => native.samplePointsOnMeshAsync(meshId, sampleCount, seed),
     alignPointPairs: (pairs, constraints) => native.alignPointPairs(pairs, constraints),
-    alignByTargetLabels: (refId, aliId, linkedId, constraints) =>
-      native.alignByTargetLabelsAsync(refId, aliId, linkedId, constraints),
-    runIcp: (refId, aliId, params, applyTransform) => native.runIcpAsync(refId, aliId, params, applyTransform),
-    computeC2CDistance: (refId, cmpId, params) => native.computeC2CDistanceAsync(refId, cmpId, params),
-    computeC2MDistance: (meshId, cmpId, params) => native.computeC2MDistanceAsync(meshId, cmpId, params),
-    computeM3C2Distance: (c1, c2, params) => native.computeM3C2DistanceAsync(c1, c2, params),
+    alignByTargetLabels: (refId, aliId, linkedId, constraints, refShown, aliShown, scanShown) =>
+      native.alignByTargetLabelsAsync(refId, aliId, linkedId, constraints, refShown, aliShown, scanShown),
+    runIcp: (refId, aliId, params, applyTransform, refShown, aliShown) =>
+      native.runIcpAsync(refId, aliId, params, applyTransform, refShown, aliShown),
+    computeC2CDistance: (refId, cmpId, params, refShown, cmpShown) =>
+      native.computeC2CDistanceAsync(refId, cmpId, params, refShown, cmpShown),
+    computeC2MDistance: (meshId, cmpId, params, meshShown, cmpShown) =>
+      native.computeC2MDistanceAsync(meshId, cmpId, params, meshShown, cmpShown),
+    computeM3C2Distance: (c1, c2, params, shown1, shown2) =>
+      native.computeM3C2DistanceAsync(c1, c2, params, shown1, shown2),
     saveCloudFile: (cloudId, filePath, binary = true) => native.saveCloudAsync(cloudId, filePath, { binary }),
     saveE57Multi: (cloudIds, filePath) => native.saveE57MultiAsync(cloudIds, filePath),
     loadVectorPolylines: (filePath, options) => native.loadVectorPolylinesAsync(filePath, options ?? {}),
+    saveLineGeometry: (vertices, lineIndices, filePath) => native.saveLineGeometryAsync(vertices, lineIndices, filePath),
+    loadLineGeometry: (filePath) => native.loadLineGeometryAsync(filePath),
     runCsf: (cloudId, params) => native.runCsfAsync(cloudId, params),
-    rasterizeCloud: (cloudId, params) => native.rasterizeCloudAsync(cloudId, params),
+    rasterizeCloud: (cloudId, params, shown) => native.rasterizeCloudAsync(cloudId, params, shown),
     exportGeoTiff: (rasterId, filePath, hillshadeRgb = false) => native.exportGeoTiffAsync(rasterId, filePath, hillshadeRgb),
     exportContours: (rasterId, interval, filePath, startElevation) =>
       native.exportContoursAsync(rasterId, interval, filePath, startElevation),
-    computeVolume2d5: (groundId, ceilId, params) => native.computeVolume2d5Async(groundId, ceilId, params),
+    computeVolume2d5: (groundId, ceilId, params, groundShown, ceilShown) =>
+      native.computeVolume2d5Async(groundId, ceilId, params, groundShown, ceilShown),
     reconstructDelaunay2d5: (cloudId, params) => native.reconstructDelaunayAsync(cloudId, params),
     reconstructScreenedPoisson: (cloudId, params) => native.reconstructPoissonAsync(cloudId, params),
     detectRansacPrimitives: (cloudId, params) => native.detectRansacPrimitivesAsync(cloudId, params),
@@ -162,7 +173,21 @@ interface ServerState {
   liveJobs: Map<string, Set<number>>;
   cancelledUiJobs: Set<string>;
   evictionTimers: Map<string, ReturnType<typeof setTimeout>>;
+  /** 12.1b: calls writing a file now. */
+  writes: Set<ActiveWrite>;
+  /** Set once the app is closing: no new file is started. */
+  stopped: boolean;
+  onWriting: (active: number) => void;
 }
+
+interface ActiveWrite {
+  uiJobId?: string;
+  /** 0 when the call has no cancellation token. */
+  nativeJobId: number;
+}
+
+const writesFile = (method: EngineMethod): boolean =>
+  Object.hasOwn(ENGINE_PATH_ARGS, method) && ENGINE_PATH_ARGS[method]?.mode === 'write';
 
 function trackJob(liveJobs: ServerState['liveJobs'], uiJobId: string, nativeJobId: number): void {
   let set = liveJobs.get(uiJobId);
@@ -205,6 +230,7 @@ async function handleCall(
   // Native progress is queued through a ThreadSafeFunction and can be dispatched after the worker
   // resolved; once the result is posted, late progress events are dropped.
   let settled = false;
+  let write: ActiveWrite | null = null;
   try {
     // Own-property check: a forged method such as 'toString' must not reach Object.prototype.
     if (typeof method !== 'string' || !Object.hasOwn(handlers, method)) {
@@ -214,6 +240,11 @@ async function handleCall(
     assertPathGranted(state.grants, method, args);
     if (uiJobId !== undefined && state.cancelledUiJobs.has(uiJobId)) {
       throw new Error(`${CANCELLED_ERROR_PREFIX}${method} skipped: job was cancelled`);
+    }
+    if (writesFile(method)) {
+      if (state.stopped) throw new Error(`${CANCELLED_ERROR_PREFIX}${method} skipped: the app is closing`);
+      state.writes.add((write = { uiJobId, nativeJobId: 0 }));
+      state.onWriting(state.writes.size);
     }
 
     let pending: unknown;
@@ -235,6 +266,7 @@ async function handleCall(
       pending = handler(...args);
     }
 
+    if (write) write.nativeJobId = nativeJobId;
     const value = await pending;
     settled = true;
     post(port, { kind: 'result', rpcId, ok: true, value });
@@ -246,6 +278,10 @@ async function handleCall(
     }
     post(port, { kind: 'result', rpcId, ok: false, error: msg });
   } finally {
+    if (write) {
+      state.writes.delete(write);
+      state.onWriting(state.writes.size);
+    }
     if (uiJobId !== undefined && nativeJobId !== 0) untrackJob(state.liveJobs, uiJobId, nativeJobId);
     if (uiJobId !== undefined && !state.liveJobs.has(uiJobId)) scheduleCancelledEviction(state, uiJobId);
   }
@@ -286,6 +322,8 @@ export interface EngineServer {
   handle(sink: ReplySink, req: EngineRequest): Promise<void>;
   grant(path: string, mode: PathMode): void;
   revokeAll(): void;
+  /** 12.1b: cancels every call that writes a file (it removes its partial file) and starts no new one. */
+  stopWriting(): void;
   /** In-flight bookkeeping (tests). */
   stats(): { liveUiJobs: number; grants: number; cancelledUiJobs: number };
 }
@@ -296,6 +334,9 @@ export function createEngineServer(native: NativeAddonModule, opts: EngineServer
     liveJobs: new Map(),
     cancelledUiJobs: new Set(),
     evictionTimers: new Map(),
+    writes: new Set(),
+    stopped: false,
+    onWriting: opts.onWriting ?? (() => {}),
   };
   const handlers = createHandlers(native, opts);
   return {
@@ -311,6 +352,13 @@ export function createEngineServer(native: NativeAddonModule, opts: EngineServer
     },
     revokeAll() {
       state.grants.clear();
+    },
+    stopWriting() {
+      state.stopped = true;
+      for (const w of state.writes) {
+        if (w.uiJobId !== undefined) state.cancelledUiJobs.add(w.uiJobId);
+        if (w.nativeJobId !== 0) native.cancelJob(w.nativeJobId);
+      }
     },
     stats() {
       return { liveUiJobs: state.liveJobs.size, grants: state.grants.size, cancelledUiJobs: state.cancelledUiJobs.size };

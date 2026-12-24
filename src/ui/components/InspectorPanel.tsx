@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
@@ -29,6 +30,8 @@ import {
   entityGlobalShift,
   useSceneStore,
 } from '@ui/stores/sceneStore';
+import { isLostItem, useLostItemsStore } from '@ui/stores/lostItems';
+import { planReopen, reopenLabel, reopenLostAction } from '@ui/actions/lostItemActions';
 import { copyWithFeedback } from '@ui/feedback';
 import { carriedScalarField, displayedHistogramField } from '@ui/components/histogramBinding';
 import {
@@ -42,7 +45,8 @@ import {
   showableScalarFields,
 } from '@ui/actions/workspaceActions';
 import { APP_NAME, CACHE_EXT } from '@shared/appIdentity';
-import { focusDockPanel, selectWorkbench } from '@ui/dockApi';
+import { focusDockPanel, openToolsTab, selectWorkbench } from '@ui/dockApi';
+import { colorModePatch } from '@ui/components/colorRange';
 import {
   CollapsibleSection,
   ColorRampPicker,
@@ -95,7 +99,10 @@ function fmtShift(v: number): string {
 }
 
 export const InspectorPanel: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const entities = useSceneStore((s) => s.entities);
+  const projectPath = useSceneStore((s) => s.currentProjectPath);
+  const lostIds = useLostItemsStore((s) => s.ids);
   const selectedIds = useSceneStore((s) => s.selectedIds);
   const renderSettings = useSceneStore((s) => s.renderSettings);
   const preferredBackend = useSceneStore((s) => s.preferredBackend);
@@ -149,7 +156,10 @@ export const InspectorPanel: React.FC = () => {
   const rampInUse = shownField !== null || autoShowsField;
   const rampField = shownField ?? (autoShowsField && selectedEntity ? carriedScalarField(selectedEntity.octreeMeta) : null);
   const rampOffset = rampField === 'Z' && selectedEntity ? (entityGlobalShift(selectedEntity)?.[2] ?? 0) : 0;
+  const isLost = isLostItem(selectedEntity, lostIds);
+  const lostReopen = isLost && selectedEntity ? planReopen(entities, projectPath, [selectedEntity.id]) : null;
   const isVerifying =
+    !isLost &&
     selectedEntity?.kind === 'pointcloud' &&
     selectedEntity.octreeMeta !== null &&
     selectedEntity.cloudId === null;
@@ -305,9 +315,9 @@ export const InspectorPanel: React.FC = () => {
 
         {txMode === 'trs' ? (
           <div className="trs-grid">
-            <NumberScrubber label="X" unit="m" value={tx} step={0.1} precision={2} onChange={setTx} />
-            <NumberScrubber label="Y" unit="m" value={ty} step={0.1} precision={2} onChange={setTy} />
-            <NumberScrubber label="Z" unit="m" value={tz} step={0.1} precision={2} onChange={setTz} />
+            <NumberScrubber label="X" unit={unit} value={tx} step={0.1} precision={2} onChange={setTx} />
+            <NumberScrubber label="Y" unit={unit} value={ty} step={0.1} precision={2} onChange={setTy} />
+            <NumberScrubber label="Z" unit={unit} value={tz} step={0.1} precision={2} onChange={setTz} />
             <NumberScrubber label="Rx" unit="°" value={rx} step={1} precision={1} onChange={setRx} />
             <NumberScrubber label="Ry" unit="°" value={ry} step={1} precision={1} onChange={setRy} />
             <NumberScrubber label="Rz" unit="°" value={rz} step={1} precision={1} onChange={setRz} />
@@ -373,7 +383,7 @@ export const InspectorPanel: React.FC = () => {
           type="button"
           className="ui-btn sm"
           title="Open Interactive Tools (Annotations, CSV Export, Repeat Slice)"
-          onClick={() => focusDockPanel('tools')}
+          onClick={() => openToolsTab('measure')}
         >
           <Wrench size={12} />
           <span>Tools</span>
@@ -531,6 +541,20 @@ export const InspectorPanel: React.FC = () => {
         </div>
       </div>
 
+      {isLost && (
+        <div className="insp-verifying-banner insp-lost-banner">
+          <span>
+            The processing engine crashed and this item&apos;s points went with it. You can look at it, but not edit, measure or save it.
+            {lostReopen ? '' : ' No file holds it: delete it or make it again.'}
+          </span>
+          {lostReopen && (
+            <button type="button" className="ui-btn sm" onClick={() => void reopenLostAction([selectedEntity.id])}>
+              {reopenLabel(lostReopen)}
+            </button>
+          )}
+        </div>
+      )}
+
       {isVerifying && (
         <div className="insp-verifying-banner">
           <Loader2 size={14} className="spin" style={{ flexShrink: 0, marginTop: 1 }} />
@@ -562,7 +586,7 @@ export const InspectorPanel: React.FC = () => {
             <table className="extent-table">
               <thead>
                 <tr>
-                  <th aria-label="Axis">m</th>
+                  <th aria-label="Axis">{currentUnit()}</th>
                   <th>Min</th>
                   <th>Max</th>
                   <th>Size</th>
@@ -579,7 +603,7 @@ export const InspectorPanel: React.FC = () => {
                       <td className={`axis-${axis.toLowerCase()}`}>{axis}</td>
                       <td>{(lo + sh).toFixed(2)}</td>
                       <td>{(hi + sh).toFixed(2)}</td>
-                      <td title={`${(hi - lo).toFixed(3)} m`}>{(hi - lo).toFixed(2)}</td>
+                      <td title={`${(hi - lo).toFixed(3)} ${currentUnit()}`}>{(hi - lo).toFixed(2)}</td>
                     </tr>
                   );
                 })}
@@ -661,7 +685,7 @@ export const InspectorPanel: React.FC = () => {
                 { value: 'uniform', label: 'Solid' },
               ]}
               onChange={(colorMode) =>
-                updateCloudDisplay(selectedEntity.id, { colorMode: colorMode as ColorDisplayMode }, true)
+                updateCloudDisplay(selectedEntity.id, colorModePatch(selectedEntity, colorMode as ColorDisplayMode), true)
               }
             />
 
@@ -820,11 +844,11 @@ export const InspectorPanel: React.FC = () => {
             <div className="kv-grid">
               <span className="kv-key">Surface Area</span>
               <span className="kv-val mono">
-                {selectedEntity.meshSummary.surfaceArea.toFixed(2)} m²
+                {selectedEntity.meshSummary.surfaceArea.toFixed(2)} {unit}²
               </span>
               <span className="kv-key">Signed Volume</span>
               <span className="kv-val mono">
-                {selectedEntity.meshSummary.signedVolume.toFixed(2)} m³
+                {selectedEntity.meshSummary.signedVolume.toFixed(2)} {unit}³
               </span>
             </div>
             <div className="insp-shift-chip">

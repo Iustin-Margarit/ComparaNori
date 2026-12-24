@@ -37,7 +37,7 @@ describe('design pass: readable text', () => {
 
   it('uses no text smaller than 11 px', () => {
     expect(read('src/ui/styles/tokens.css')).toMatch(/--text-xs: 11px;/);
-    for (const f of ['tokens', 'primitives', 'workspace', 'viewport-hud', 'dockview']) {
+    for (const f of ['tokens', 'primitives', 'workspace', 'pipeline', 'viewport-hud', 'dockview']) {
       const sizes = [...read(`src/ui/styles/${f}.css`).matchAll(/font-size: ([\d.]+)px/g)].map((m) => Number(m[1]));
       expect(sizes.filter((s) => s < 11), f).toEqual([]);
     }
@@ -81,5 +81,12 @@ describe('design pass: faders', () => {
     expect(fill(400, 15, 100)).toBe('100.0%');
     expect(fill(-1, 0, 8)).toBe('0.0%');
     expect(fill(1, 1, 1)).toBe('0.0%');
+  });
+
+  it('gives the toolbar buttons of a group one width, whatever their labels', () => {
+    const css = read('src/ui/styles/workspace.css');
+    const group = /^\.tb-group \{([^}]*)\}/m.exec(css)?.[1] ?? '';
+    expect(group).toMatch(/display: inline-grid;/);
+    expect(group).toMatch(/grid-auto-columns: 1fr;/);
   });
 });

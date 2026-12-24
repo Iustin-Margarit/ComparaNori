@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
-// Runs scripts/check-rules.mjs (AGENTS.md §2a hard-rule ratchet) as part of every vitest run,
+// Runs scripts/check-rules.mjs (the project's hard rules) as part of every vitest run,
 // so a rule regression fails `npm run test:ts` even if `npm run check:rules` is skipped.
 describe('hard-rule ratchet (scripts/check-rules.mjs)', () => {
   it('has no new violations and no stale baselines', () => {

@@ -199,12 +199,25 @@ cnori::PointCloud seed_cloud() {
 void load_cloud(const std::string& p) { (void)cnori::load_point_cloud(p); }
 void load_mesh(const std::string& p) { (void)cnori::load_triangle_mesh(p); }
 void load_vec(const std::string& p) { (void)cnori::load_vector_polylines(p); }
+void load_lines(const std::string& p) { (void)cnori::load_line_geometry(p); }
 
 }  // namespace
 
 TEST_CASE("H-13: point cloud parsers survive malformed files", "[h13][fuzz]") {
   TempDir dir;
   const auto cloud = seed_cloud();
+  // BL-118: the same with named scalar fields and LAS record fields (extra bytes, extension fields).
+  auto fields = cloud;
+  fields.gps_time.resize_uninitialized(fields.size());
+  fields.las_info.resize_uninitialized(fields.size());
+  auto& extra = fields.add_scalar_field("C2C_Distance", fields.size());
+  for (size_t i = 0; i < fields.size(); ++i) {
+    fields.gps_time[i] = 1000.0 + static_cast<double>(i);
+    cnori::LasPointInfo info;
+    info.point_source_id = static_cast<uint16_t>(i);
+    fields.las_info[i] = info;
+    extra.values[i] = static_cast<float>(i) * 0.5f;
+  }
   struct Case {
     const char* ext;
     bool text;
@@ -222,6 +235,11 @@ TEST_CASE("H-13: point cloud parsers survive malformed files", "[h13][fuzz]") {
       {"pcd", true, [&](const std::string& p) { return cnori::save_pcd(cloud, p, false, false); }},
       {"pcd", true, [&](const std::string& p) { return cnori::save_pcd(cloud, p, true, false); }},
       {"pcd", true, [&](const std::string& p) { return cnori::save_pcd(cloud, p, true, true); }},
+      {"las", false, [&](const std::string& p) { return cnori::save_las_laz(fields, p, false); }},
+      {"laz", false, [&](const std::string& p) { return cnori::save_las_laz(fields, p, true); }},
+      {"ply", true, [&](const std::string& p) { return cnori::save_ply(fields, p, true); }},
+      {"xyz", true, [&](const std::string& p) { return cnori::save_ascii(fields, p, ' '); }},
+      {"pcd", true, [&](const std::string& p) { return cnori::save_pcd(fields, p, true, false); }},
   };
   uint32_t k = 0;
   for (const Case& c : cases) {
@@ -267,7 +285,10 @@ std::vector<uint8_t> e57_with_xml(const std::vector<uint8_t>& bytes, uint64_t xm
 TEST_CASE("H-13: E57 mutants with valid page checksums reach the XML and section parsers", "[h13][fuzz]") {
   TempDir dir;
   const std::string seed = dir.file("seed.e57");
-  REQUIRE(cnori::save_e57(seed_cloud(), seed));
+  auto seed_pc = seed_cloud();
+  auto& extra = seed_pc.add_scalar_field("C2C_Distance", seed_pc.size());  // BL-118: an extension field
+  std::fill(extra.values.data(), extra.values.data() + seed_pc.size(), 0.5f);
+  REQUIRE(cnori::save_e57(seed_pc, seed));
   REQUIRE(cnori::load_point_cloud(seed).ok);
   const auto bytes = read_all(seed);
   // The XML section (physical offset at byte 24, logical length at 32) is the last one we write.
@@ -439,6 +460,12 @@ TEST_CASE("H-13: vector parsers survive malformed files", "[h13][fuzz]") {
   const std::string shp = dir.file("seed.shp");
   REQUIRE(cnori::save_shapefile_polylines(lines, shp));
   replay(shp, dir.file("mut.shp"), false, 302, load_vec);
+  // BL-121: the polyline asset of a project.
+  const auto g = cnori::pack_polylines_for_gpu(lines);
+  const std::string geo = dir.file("seed.ply");
+  REQUIRE(cnori::save_line_geometry(g.vertices, g.line_indices, geo));
+  REQUIRE(cnori::load_line_geometry(geo).ok);
+  replay(geo, dir.file("mut.ply"), true, 303, load_lines);
 }
 
 // Manual repro helper: CNORI_FUZZ_FILE=<path> cnori_tests "[.fuzz-replay]" loads one saved mutant.

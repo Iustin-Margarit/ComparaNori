@@ -3,27 +3,30 @@ import { useJobStore, type BackgroundJob } from '@ui/stores/jobStore';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { formatDuration, plainStage } from '@ui/format';
 
-/** Work shorter than this shows no card: a flash is noise, and the result speaks for itself. */
-export const JOB_CARD_DELAY_MS = 300;
-export const MAX_JOB_CARDS = 3;
+/** Work shorter than this shows no progress on the welcome card: a flash is noise. */
+export const JOB_SHOW_DELAY_MS = 300;
+/** 12.2a: next to the 3D view only for real waits. The status bar shows every job from the start. */
+export const JOB_CARD_DELAY_MS = 2500;
+export const MAX_JOB_CARDS = 2;
 
 const isActive = (j: BackgroundJob): boolean => j.status === 'running' || j.status === 'cancelling';
 
-/** Running jobs that deserve a card at `now`, oldest first. */
-export function longRunningJobs(jobs: readonly BackgroundJob[], now: number): BackgroundJob[] {
-  return jobs.filter((j) => isActive(j) && now - j.startedAt >= JOB_CARD_DELAY_MS).reverse();
+/** Jobs that have been running for at least `delayMs` at `now`, oldest first. */
+export function longRunningJobs(jobs: readonly BackgroundJob[], now: number, delayMs = JOB_SHOW_DELAY_MS): BackgroundJob[] {
+  return jobs.filter((j) => isActive(j) && now - j.startedAt >= delayMs).reverse();
 }
 
 /** On the welcome screen the card itself shows the file being opened, so it is not shown twice. */
 export function jobCardsFor(jobs: readonly BackgroundJob[], now: number, sceneEmpty: boolean): BackgroundJob[] {
-  return longRunningJobs(jobs, now).filter((j) => !(sceneEmpty && j.kind === 'open'));
+  return longRunningJobs(jobs, now, JOB_CARD_DELAY_MS).filter((j) => !(sceneEmpty && j.kind === 'open'));
 }
 
-/** "File 2 of 5 · Reading the file · 12 s". */
+/** "File 2 of 5 · Reading the file · 12 s", "Step 2 of 4 · Computing normals". */
 export function jobCardDetail(job: BackgroundJob, now: number): string {
   const secs = Math.floor((now - job.startedAt) / 1000);
   return [
     job.batch ? `File ${job.batch.index} of ${job.batch.total}` : '',
+    job.step ? `Step ${job.step.index} of ${job.step.total}` : '',
     job.status === 'cancelling' ? 'Cancelling' : plainStage(job.stage),
     secs >= 2 ? formatDuration(secs * 1000).replace('.0 s', ' s') : '',
   ]

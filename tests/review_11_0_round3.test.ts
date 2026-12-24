@@ -1,10 +1,11 @@
 /**
- * 11.0 review round 3 (Gemini, docs/REVIEW_HANDOFF.md): S-01..S-03 on the Align swap, and the
+ * 11.0 review round 3: S-01..S-03 on the Align swap, and the
  * hands-on findings U-01..U-10.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { useHistoryStore } from '../src/ui/stores/historyStore';
+import { resolveVolumePair } from '../src/ui/components/pairPicker';
 import { useSceneStore } from '../src/ui/stores/sceneStore';
 import {
   isAlignApplied,
@@ -230,6 +231,7 @@ describe('U-02 / U-06 / U-07 / U-09 / U-10', () => {
     expect(welcome).toMatch(/XYZ\/CSV/);
     expect(welcome).toMatch(/STL/);
     expect(src('src/ui/components/RegistrationComparePanel.tsx')).toMatch(/formatMatrix4Text\(icpResult\.transform\)/);
-    expect(src('src/ui/components/GeoReconPanel.tsx')).toMatch(/\/_ground\$\/i\.test\(c\.name\)/);
+    const clouds = [{ id: 'a', name: 'site' }, { id: 'b', name: 'site_Ground' }];
+    expect(resolveVolumePair(clouds, { ground: '', ceil: '' })).toEqual({ ground: 'b', ceil: 'a' });
   });
 });

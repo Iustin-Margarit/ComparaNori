@@ -50,7 +50,7 @@ double wall_share(const cnori::OctreeIndex& t, uint32_t id) {
 
 }  // namespace
 
-// 11.0 review F-02 (Gemini): a count sum cannot see a duplicated index that replaced a dropped
+// 11.0 review F-02: a count sum cannot see a duplicated index that replaced a dropped
 // one, so check the partition itself: the node order is a permutation of 0..n-1, and the nodes'
 // slot ranges are disjoint and cover it exactly.
 static void check_partition(const cnori::OctreeIndex& t, size_t n) {

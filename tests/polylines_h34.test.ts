@@ -88,7 +88,7 @@ describe('H-34: polyline scene entities', () => {
     store.addPolylineEntity({ name: 'a.dxf', vectorData: vectorData([1, 2, 3]) });
     let s = useSceneStore.getState();
     expect(preferredSceneShift(s.entities, s.rootOrder)).toEqual([1, 2, 3]);
-    // Gemini F-03: a georeferenced mesh comes before a polyline set.
+    // A georeferenced mesh comes before a polyline set.
     const mesh = {
       id: 4,
       name: 'm',

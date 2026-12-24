@@ -3,9 +3,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "cnori/file_io.hpp"
 #include "cnori/geospatial_io.hpp"
 
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <limits>
 
 namespace {
@@ -85,4 +91,87 @@ TEST_CASE("H-34: UTM coordinates get a shift; a preferred shift is used only whe
     const auto g = cnori::pack_polylines_for_gpu(pls, &origin);
     CHECK(g.global_shift == std::array<double, 3>{512'300.0, 5'412'900.0, 300.0});
   }
+}
+
+namespace {
+
+struct TempFile {
+  std::string path;
+  explicit TempFile(const std::string& name)
+      : path(cnori::path_to_utf8(std::filesystem::temp_directory_path() / ("cnori-bl121-" + name))) {}
+  ~TempFile() {
+    std::error_code ec;
+    std::filesystem::remove(cnori::utf8_path(path), ec);
+  }
+  std::string read() const {
+    std::ifstream f(cnori::utf8_path(path), std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+  }
+  void write(const std::string& bytes) const {
+    std::ofstream f(cnori::utf8_path(path), std::ios::binary);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+};
+
+}  // namespace
+
+TEST_CASE("BL-121: line geometry survives its project asset bit for bit", "[bl121]") {
+  auto g = cnori::pack_polylines_for_gpu({line({{0.1, -2, 1}, {1, 0, 1}, {1, 1, 7}}, true), line({{5, 5, 5}, {6, 6, 6}}, false, "B", {1, 2, 3})});
+  g.vertices[9] = -0.0f;
+  g.vertices[19] = std::numeric_limits<float>::quiet_NaN();  // a scalar without a value
+  const TempFile f("round.ply");
+  std::string err;
+  REQUIRE(cnori::save_line_geometry(g.vertices, g.line_indices, f.path, &err));
+  const auto back = cnori::load_line_geometry(f.path);
+  REQUIRE(back.ok);
+  REQUIRE(back.geometry.vertices.size() == g.vertices.size());
+  CHECK(std::memcmp(back.geometry.vertices.data(), g.vertices.data(), g.vertices.size() * sizeof(float)) == 0);
+  CHECK(back.geometry.line_indices == g.line_indices);
+  CHECK(back.geometry.bounds_valid);
+  CHECK(back.geometry.bounds_min == g.bounds_min);
+  CHECK(back.geometry.bounds_max == g.bounds_max);
+
+  REQUIRE(cnori::save_line_geometry({}, {}, f.path, &err));  // an empty set
+  const auto none = cnori::load_line_geometry(f.path);
+  CHECK(none.ok);
+  CHECK(none.geometry.vertices.empty());
+  CHECK_FALSE(none.geometry.bounds_valid);
+
+  CHECK_FALSE(cnori::save_line_geometry(g.vertices, std::vector<uint32_t>{0, 5}, f.path, &err));  // 5 vertices: 0..4
+  CHECK_FALSE(cnori::save_line_geometry(std::vector<float>(11), {}, f.path, &err));
+  CHECK(cnori::load_line_geometry(f.path).ok);  // a refused save leaves the file as it was
+}
+
+TEST_CASE("BL-121: a damaged polyline asset is refused", "[bl121]") {
+  const auto g = cnori::pack_polylines_for_gpu({line({{0, 0, 1}, {1, 0, 1}, {1, 1, 1}}, true)});
+  const TempFile f("damaged.ply");
+  REQUIRE(cnori::save_line_geometry(g.vertices, g.line_indices, f.path));
+  const std::string good = f.read();
+  const auto refused = [&](const std::function<void(std::string&)>& damage) {
+    std::string b = good;
+    damage(b);
+    f.write(b);
+    const auto r = cnori::load_line_geometry(f.path);
+    return !r.ok && !r.cancelled && r.error.starts_with("Malformed polyline geometry") && r.geometry.vertices.empty();
+  };
+  const auto swap = [](std::string& b, const std::string& from, const std::string& to) { b.replace(b.find(from), from.size(), to); };
+  CHECK(refused([](std::string& b) { b.pop_back(); }));
+  CHECK(refused([](std::string& b) { b += 'x'; }));
+  CHECK(refused([](std::string& b) { b.clear(); }));
+  CHECK(refused([](std::string& b) { b[b.size() - 1] = 1; }));  // index 16,777,216 of 3 vertices
+  CHECK(refused([&](std::string& b) { swap(b, "vertex 3", "vertex 4"); }));
+  CHECK(refused([&](std::string& b) { swap(b, "vertex 3", "vertex 461168601842738791"); }));  // n * 40 overflows
+  CHECK(refused([&](std::string& b) { swap(b, "vertex 3", "vertex -3"); }));
+  CHECK(refused([&](std::string& b) { swap(b, "float ny", "double y"); }));
+  CHECK(refused([&](std::string& b) { swap(b, "end_header", "xxx_header"); }));
+
+  f.write(good);
+  cnori::CancellationToken token;
+  token.cancel();
+  CHECK(cnori::load_line_geometry(f.path, &token).cancelled);
+  const TempFile out("cancelled.ply");
+  std::string err;
+  CHECK_FALSE(cnori::save_line_geometry(g.vertices, g.line_indices, out.path, &err, &token));
+  CHECK(err == cnori::kWriteCancelled);
+  CHECK_FALSE(std::filesystem::exists(cnori::utf8_path(out.path)));
 }

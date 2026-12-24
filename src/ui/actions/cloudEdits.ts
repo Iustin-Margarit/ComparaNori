@@ -12,9 +12,10 @@
  * retained version earlier: undoing that step then logs an error and leaves the cloud as it is.
  */
 import type { CloudSummary, LabeledPoint, OctreeMeta } from '@shared/ipc';
+import { displayOffset, entityDeltaFromDisplay } from '@engine/scene/sceneFrame';
 import { useHistoryStore, type NativeHolder } from '../stores/historyStore';
 import { isNativeEntityStale, mountRebuiltOctree } from '../stores/nativeResources';
-import { useSceneStore } from '../stores/sceneStore';
+import { entityGlobalShift, IDENTITY_MAT4, invertAffineMat4, multiplyMat4RowMajor, useSceneStore } from '../stores/sceneStore';
 
 interface CloudState {
   cloudSummary: CloudSummary;
@@ -24,6 +25,8 @@ interface CloudState {
    * moves them, so undo / redo must restore them with the points. Undefined = keep what is shown.
    */
   labels?: LabeledPoint[];
+  /** BL-086: the entity transform that goes with this version, when the edit baked it into the points. */
+  transform?: number[];
 }
 
 /** The engine call undo / redo make (the bridge in the app, a stub in tests). */
@@ -68,14 +71,34 @@ function pruneEngineHeads(): void {
 }
 
 /**
+ * BL-086: the entity transform left over once `baked` is in the points: the identity, unless the
+ * entity was moved again while the edit ran. That later move, `current · baked⁻¹`, stays; an edit
+ * may also have changed the global shift, so it is expressed against the new one.
+ */
+export function transformAfterBake(
+  current: readonly number[],
+  baked: readonly number[],
+  shiftBefore: readonly [number, number, number] = [0, 0, 0],
+  shiftAfter: readonly [number, number, number] = [0, 0, 0]
+): number[] {
+  const inverse = current.every((v, i) => v === baked[i]) ? null : invertAffineMat4([...baked]);
+  if (!inverse) return [...IDENTITY_MAT4];
+  return entityDeltaFromDisplay(multiplyMat4RowMajor(current, inverse), displayOffset(shiftAfter, shiftBefore));
+}
+
+/**
  * Mounts the result of a native edit on `entityId` and records it as an undoable step. `after` is
  * the cloud summary the edit returned and, when the edit rebuilt it, the new octree. Returns false
  * when the entity was deleted while the edit ran (a rebuilt octree is then released at once).
+ *
+ * BL-086: an edit that moves the points passes `bakedTransform`, the entity transform it was given
+ * (`applyTransformToCloud`, ICP, TargetID). It is in the points now, so the entity goes back to the
+ * identity in the same step, and undo brings it back together with the old points.
  */
 export function commitCloudEdit(
   entityId: string,
   label: string,
-  after: { cloudSummary: CloudSummary; octreeMeta?: OctreeMeta; labels?: LabeledPoint[] }
+  after: { cloudSummary: CloudSummary; octreeMeta?: OctreeMeta; labels?: LabeledPoint[]; bakedTransform?: readonly number[] }
 ): boolean {
   const scene = useSceneStore.getState();
   const ent = scene.entities[entityId];
@@ -89,18 +112,27 @@ export function commitCloudEdit(
     octreeMeta: after.octreeMeta ?? ent.octreeMeta,
     labels: after.labels ?? ent.labels,
   };
+  if (after.bakedTransform) {
+    const shiftAfter = after.octreeMeta?.globalShift ?? after.cloudSummary.globalShift;
+    next.transform = transformAfterBake(ent.transform, after.bakedTransform, entityGlobalShift(ent), shiftAfter);
+  }
   if (!ent.cloudSummary || ent.cloudSummary.version === after.cloudSummary.version) {
     // Nothing to go back to (no summary known, or the edit committed no new version).
-    scene.updateCloudEntityData(entityId, next.cloudSummary, next.octreeMeta ?? undefined, next.labels);
+    scene.updateCloudEntityData(entityId, next.cloudSummary, next.octreeMeta ?? undefined, next.labels, next.transform);
     return true;
   }
-  const before: CloudState = { cloudSummary: ent.cloudSummary, octreeMeta: ent.octreeMeta, labels: ent.labels };
+  const before: CloudState = {
+    cloudSummary: ent.cloudSummary,
+    octreeMeta: ent.octreeMeta,
+    labels: ent.labels,
+    transform: next.transform && [...ent.transform],
+  };
   // The engine head is `next` now; a reply to an older move must not change the display.
   pruneEngineHeads();
   engineHeads.set(entityId, { confirmed: next, moves: (engineHeads.get(entityId)?.moves ?? 0) + 1 });
 
   const show = (s: CloudState) =>
-    useSceneStore.getState().updateCloudEntityData(entityId, s.cloudSummary, s.octreeMeta ?? undefined, s.labels);
+    useSceneStore.getState().updateCloudEntityData(entityId, s.cloudSummary, s.octreeMeta ?? undefined, s.labels, s.transform);
   /**
    * Shows `s` and moves the engine head to it. If the engine cannot (the version was evicted under
    * the RAM budget), shows what the engine still holds, so the next edit is not shown on the wrong
@@ -146,7 +178,8 @@ export function commitCloudEdit(
       },
       (err: unknown) => {
         const h = engineHeads.get(entityId);
-        if (h && h.moves === seq) show(h.confirmed);
+        // The step did not happen in the engine, so a transform it brought goes back too.
+        if (h && h.moves === seq) show({ ...h.confirmed, transform: current.transform });
         useSceneStore.getState().log('error', `${verb} "${label}" failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     );

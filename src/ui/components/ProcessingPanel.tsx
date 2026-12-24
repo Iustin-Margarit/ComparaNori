@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { GEOM_FEATURE_FLAGS, type CloudDnaReport } from '@shared/ipc';
+import { currentUnit, shortLength, shortNumber } from '@shared/units';
 import {
   analyzeCloudDnaAction,
   computeGeomFeaturesSelectedAction,
@@ -21,6 +22,7 @@ import {
   regionGrowSelectedAction,
   subsampleSelectedAction,
 } from '@ui/actions/workspaceActions';
+import { useSceneStore } from '@ui/stores/sceneStore';
 import { useActiveCloudTarget } from '@ui/stores/activeTarget';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { CollapsibleSection, SegmentedControl, WorkbenchHeader, rangeFill } from '@ui/components/ui';
@@ -101,6 +103,7 @@ const DecimalInput: React.FC<{
 };
 
 export const ProcessingPanel: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const tab = useUiPrefsStore((s) => s.processTab);
   const setTab = useUiPrefsStore((s) => s.setProcessTab);
   const [dna, setDna] = useState<CloudDnaReport | null>(null);
@@ -232,11 +235,11 @@ export const ProcessingPanel: React.FC = () => {
           <div className="kv-grid">
             <span className="kv-key">Spacing p50/p90</span>
             <span className="kv-val mono">
-              {(dna.spacingP50 * 1000).toFixed(1)} / {(dna.spacingP90 * 1000).toFixed(1)} mm
+              {shortLength(dna.spacingP50)} / {shortLength(dna.spacingP90)}
             </span>
             <span className="kv-key">Density / Rough</span>
             <span className="kv-val mono">
-              {dna.surfaceDensity.toFixed(0)}/m² · {(dna.medianRoughness * 1000).toFixed(1)} mm
+              {shortNumber(dna.surfaceDensity)}/{currentUnit()}² · {shortLength(dna.medianRoughness)}
             </span>
           </div>
           {dna.warnings.length > 0 && (
@@ -284,7 +287,7 @@ export const ProcessingPanel: React.FC = () => {
           </div>
           {subMode === 'spatial' && (
             <div className="ctrl-row">
-              <label>Min Spacing (m)</label>
+              <label>Min Spacing ({unit})</label>
               <input
                 className="num-input"
                 type="number"
@@ -374,7 +377,7 @@ export const ProcessingPanel: React.FC = () => {
           {filterMethod === 'ror' && (
             <div className="trs-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
               <label>
-                Radius (m)
+                Radius ({unit})
                 <DecimalInput step={0.05} min={0.001} value={rorRadius} onChange={setRorRadius} />
               </label>
               <label>
@@ -421,12 +424,12 @@ export const ProcessingPanel: React.FC = () => {
                   </label>
                 ) : (
                   <label>
-                    Radius (m)
+                    Radius ({unit})
                     <DecimalInput step={0.01} min={0.0001} value={noiseRadius} onChange={setNoiseRadius} />
                   </label>
                 )}
                 <label>
-                  {noiseRelative ? 'Rel Sigma' : 'Max Err (m)'}
+                  {noiseRelative ? 'Rel Sigma' : `Max Err (${unit})`}
                   <DecimalInput step={noiseRelative ? 0.1 : 0.001} min={0.00001} value={noiseMaxErr} onChange={setNoiseMaxErr} />
                 </label>
               </div>
@@ -453,7 +456,7 @@ export const ProcessingPanel: React.FC = () => {
 
           {filterMethod === 'duplicates' && (
             <div className="ctrl-row">
-              <label>Tolerance (m)</label>
+              <label>Tolerance ({unit})</label>
               <input
                 className="num-input"
                 type="number"
@@ -526,7 +529,7 @@ export const ProcessingPanel: React.FC = () => {
               </select>
             </div>
             <div className="ctrl-row">
-              <label>Radius (m)</label>
+              <label>Radius ({unit})</label>
               <input
                 className="num-input"
                 type="number"
@@ -586,7 +589,7 @@ export const ProcessingPanel: React.FC = () => {
           <section className="section-card">
             <div className="section-title">Geometric Features</div>
             <div className="ctrl-row">
-              <label>Neighborhood r (m)</label>
+              <label>Neighborhood r ({unit})</label>
               <input
                 className="num-input"
                 type="number"
@@ -648,7 +651,7 @@ export const ProcessingPanel: React.FC = () => {
             <div className="section-title">Connected Components</div>
             <div className="trs-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
               <label>
-                Voxel Size (m)
+                Voxel Size ({unit})
                 <input type="number" step={0.05} min={0.005} value={ccVoxel} onChange={(e) => setCcVoxel(Number(e.target.value) || 0.25)} />
               </label>
               <label>
@@ -687,7 +690,7 @@ export const ProcessingPanel: React.FC = () => {
             <div className="section-title">Smooth Surface Region Growing</div>
             <div className="trs-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
               <label>
-                Max Gap / r (m)
+                Max Gap / r ({unit})
                 <input type="number" step={0.05} min={0.01} value={rgRadius} onChange={(e) => setRgRadius(Number(e.target.value) || 0.35)} />
               </label>
               <label>
@@ -698,7 +701,7 @@ export const ProcessingPanel: React.FC = () => {
             <CollapsibleSection title="Advanced Options" defaultOpen={false}>
               <div className="trs-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
                 <label>
-                  Thickness (m)
+                  Thickness ({unit})
                   <input type="number" step={0.01} min={0.002} value={rgThick} onChange={(e) => setRgThick(Number(e.target.value) || 0.08)} />
                 </label>
                 <label>
@@ -780,7 +783,7 @@ export const ProcessingPanel: React.FC = () => {
             <span>{opBusy ? 'Evaluating…' : 'Evaluate Expression'}</span>
           </button>
           <div className="empty-hint" style={{ padding: '6px 0 0', fontSize: 'var(--text-xs)' }}>
-            Variables: <code>X, Y, Z, GX, GY, GZ, R, G, B, Nx, Ny, Nz, Intensity, Classification, Return_Number, Number_Of_Returns, GPS_Time</code> (seconds since the earliest point)<code>, Scan_Angle, Point_Source_ID, User_Data</code> or any named SF. Functions: <code>sqrt, abs, sin, cos, log, exp, min, max, clamp, normalize, gaussian_smooth, gradient</code>.
+            <code>GX, GY, GZ</code> are the real coordinates. <code>X, Y, Z</code> are the stored ones, counted from an origin that can differ from cloud to cloud. Variables: <code>X, Y, Z, GX, GY, GZ, R, G, B, Nx, Ny, Nz, Intensity, Classification, Return_Number, Number_Of_Returns, GPS_Time</code> (seconds since the earliest point)<code>, Scan_Angle, Point_Source_ID, User_Data</code> or any named SF. Functions: <code>sqrt, abs, sin, cos, log, exp, min, max, clamp, normalize, gaussian_smooth, gradient</code>.
           </div>
         </section>
       )}

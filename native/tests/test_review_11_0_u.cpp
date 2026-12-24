@@ -1,4 +1,4 @@
-// 11.0 hands-on review (Gemini): U-04 a text column of point names is the label, U-08 a subset
+// 11.0 hands-on review: U-04 a text column of point names is the label, U-08 a subset
 // is no longer the scanner's row x column grid.
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>

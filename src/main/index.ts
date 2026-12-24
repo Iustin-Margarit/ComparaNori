@@ -1,8 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
-import { APP_NAME, CACHE_EXT, PROJECT_EXT, cloudExportFiltersFor } from '@shared/appIdentity';
+import { app, BrowserWindow, dialog, ipcMain, net, powerSaveBlocker, safeStorage, screen, session, shell, type IpcMainInvokeEvent } from 'electron';
+import { APP_NAME, CACHE_EXT, PROJECT_EXT, PROJECT_OPEN_DIR, PROJECT_SAVE_DIR, cloudExportFiltersFor } from '@shared/appIdentity';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -30,10 +30,14 @@ import {
   taskProgressValue,
   type AppRoot,
 } from '@shared/security';
+import { MAX_PIPE_BYTES, PIPE_EXT } from '@shared/pipeline/recipe';
+import { MAX_FILM_WRITE_BYTES } from '@shared/film';
 import { EngineHost } from './engineHost';
 import { prepareCacheDir } from './cnoriCache';
+import { CloseGuard } from './closeGuard';
+import { projectDirPrefix, removeStaleProjectDirs } from './leftovers';
 import { planBatchExportNames } from './batchExport';
-import { extractProjectArchive, writeProjectArchive } from './projectArchive';
+import { MAX_PROJECT_ASSETS, assetsInManifest, extractProjectArchive, writeProjectArchive } from './projectArchive';
 import { parseSmokeArgs } from './smokeArgs';
 import {
   DEFAULT_WINDOW_STATE,
@@ -45,6 +49,9 @@ import {
 } from './windowState';
 import { gpuPreferenceSwitch } from './gpuPreference';
 import { createOpenRecentFileHandler, RecentFilesStore } from './recentFiles';
+import { writeFileSafely } from './safeWrite';
+import { AssistantService } from './assistant';
+import { FilmExportService } from './filmExport';
 
 // ADR-0001: the main process never loads cnori_native.node. All native work runs in the
 // utilityProcess supervised by EngineHost; renderers talk to it over a direct MessagePort.
@@ -142,6 +149,22 @@ function recordWritten(filePath: string): string {
   writtenPaths.add(path.resolve(filePath));
   return filePath;
 }
+/** Phase 8.7: flythroughs being written. */
+const films = new FilmExportService();
+let filmAwakeId: number | null = null;
+/** A video can take a while: Windows must not go to sleep in the middle of it. */
+function keepAwakeForFilms(): void {
+  if (films.active > 0 && filmAwakeId === null) filmAwakeId = powerSaveBlocker.start('prevent-app-suspension');
+  if (films.active === 0 && filmAwakeId !== null) {
+    powerSaveBlocker.stop(filmAwakeId);
+    filmAwakeId = null;
+  }
+}
+function dropUnfinishedFilms(): void {
+  films.abortAllNow();
+  keepAwakeForFilms();
+}
+
 interface ProjectSaveSession {
   projectPath: string;
   stageDir: string;
@@ -150,10 +173,65 @@ interface ProjectSaveSession {
 const projectSaveSessions = new Map<string, ProjectSaveSession>();
 const projectOpenSessions = new Map<string, string>();
 
+/** 12.1b: project files being packed (their session is no longer in `projectSaveSessions`). */
+const projectPacks = new Set<Promise<unknown>>();
+const closing = new AbortController();
+
 let workspaceDirty = false;
-let allowCloseWithoutPrompt = false;
-let closePromptOpen = false;
+/** How long the app waits, once told to close, for writers to stop and clean up. */
+const STOP_SAVING_LIMIT_MS = 5000;
+
+const closeGuard = new CloseGuard({
+  isSaving: () => engine.isWriting || projectSaveSessions.size > 0 || projectPacks.size > 0 || films.active > 0,
+  hasUnsavedChanges: () => workspaceDirty,
+  askSaving: async () => {
+    const video = films.active > 0;
+    const { response } = await dialog.showMessageBox(mainWindow ?? undefined!, {
+      type: 'warning',
+      buttons: ['Keep Open', 'Close Anyway'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: video ? 'A Video Is Still Being Saved' : 'A File Is Still Being Saved',
+      message: `A ${video ? 'video' : 'file'} is still being saved. Close anyway?`,
+      detail: `If you close now, the new ${video ? 'video' : 'file'} is lost. An older file it was going to replace stays as it is.`,
+    });
+    return response === 1;
+  },
+  askUnsaved: async () => {
+    const { response } = await dialog.showMessageBox(mainWindow ?? undefined!, {
+      type: 'warning',
+      buttons: ['Save Project…', "Don't Save", 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+      title: 'Unsaved Changes',
+      message: 'You have unsaved changes in your workspace.',
+      detail:
+        'Save your whole workspace as a ComparaNori Project (.cnoriproj) before closing, or discard changes?',
+    });
+    return response === 0 ? 'save' : response === 1 ? 'discard' : 'cancel';
+  },
+  stopSaving: async () => {
+    closing.abort(new Error('ComparaNori is closing'));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.all([
+      engine.stopWriting(STOP_SAVING_LIMIT_MS),
+      Promise.race([
+        Promise.allSettled([...projectPacks]),
+        new Promise((resolve) => (timer = setTimeout(resolve, STOP_SAVING_LIMIT_MS))),
+      ]),
+    ]);
+    clearTimeout(timer);
+  },
+  requestProjectSave: () => mainWindow?.webContents.send(IPC_CHANNELS.CLOSE_SAVE_REQUESTED),
+  close: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
+  },
+});
 const pendingLaunchFiles: string[] = [];
+/** Done once the files on the command line are in `pendingLaunchFiles`. */
+let launchFilesReady: Promise<void> = Promise.resolve();
 
 function recordProjectReadGrants(paths: readonly string[]): void {
   const suffix = `.${PROJECT_EXT}`;
@@ -194,14 +272,16 @@ function queueLaunchFiles(files: string[]): void {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC_CHANNELS.LAUNCH_FILES);
 }
 
+/** While quitting there is no time for promises: a project's working folder can hold hundreds of MB. */
 function cleanupAllProjectSessions(): void {
-  for (const s of projectSaveSessions.values()) {
-    void fs.rm(s.stageDir, { recursive: true, force: true }).catch(() => {});
+  for (const dir of [...[...projectSaveSessions.values()].map((s) => s.stageDir), ...projectOpenSessions.values()]) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 });
+    } catch (err) {
+      console.warn(`[ComparaNori] Could not remove ${dir}; the next start will:`, err);
+    }
   }
   projectSaveSessions.clear();
-  for (const dir of projectOpenSessions.values()) {
-    void fs.rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
   projectOpenSessions.clear();
 }
 
@@ -280,7 +360,7 @@ function registerIpcHandlers(): void {
         filters: [{ name: `${ext.toUpperCase()} File (.${ext})`, extensions: [ext] }],
       });
       if (res.canceled || !res.filePath) return null;
-      await fs.writeFile(res.filePath, content, 'utf8');
+      await writeFileSafely(res.filePath, content);
       return recordWritten(res.filePath);
     }
   );
@@ -296,10 +376,50 @@ function registerIpcHandlers(): void {
         filters: [{ name: 'PNG Image (.png)', extensions: ['png'] }],
       });
       if (res.canceled || !res.filePath) return null;
-      await fs.writeFile(res.filePath, Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength));
+      await writeFileSafely(res.filePath, pngBytes);
       return recordWritten(res.filePath);
     }
   );
+
+  // Phase 8.7: flythroughs. The user picks the file or folder here; the renderer only gets a token.
+  handle(IPC_CHANNELS.BEGIN_FILM_EXPORT, async (_event, formatArg, nameArg) => {
+    if (formatArg !== 'webm' && formatArg !== 'png') throw new IpcArgumentError('invalid video format');
+    const name = sanitizeDefaultFileName(nameArg, 'flythrough');
+    const token = await films.start(async () => {
+      if (formatArg === 'webm') {
+        const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+          title: 'Save Video',
+          defaultPath: `${name}.webm`,
+          filters: [{ name: 'WebM Video (.webm)', extensions: ['webm'] }],
+        });
+        if (res.canceled || !res.filePath) return null;
+        const named = /\.webm$/i.test(res.filePath);
+        return films.beginVideo(named ? res.filePath : `${res.filePath}.webm`, named);
+      }
+      const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+        title: `Choose Where to Put the Images (a new folder “${name}” is made there)`,
+        buttonLabel: 'Put Images Here',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (res.canceled || res.filePaths.length === 0) return null;
+      return films.beginFrames(res.filePaths[0], name);
+    });
+    keepAwakeForFilms();
+    return token;
+  });
+  handle(IPC_CHANNELS.WRITE_FILM, (_event, token, at, bytes) => {
+    if (typeof at !== 'number') throw new IpcArgumentError('invalid position');
+    return films.write(requireString(token, 'token', 64), at, requireBytes(bytes, 'bytes', MAX_FILM_WRITE_BYTES));
+  });
+  handle(IPC_CHANNELS.COMMIT_FILM, async (_event, token) => {
+    const written = await films.commit(requireString(token, 'token', 64));
+    keepAwakeForFilms();
+    return recordWritten(written);
+  });
+  handle(IPC_CHANNELS.ABORT_FILM, async (_event, token) => {
+    await films.abort(requireString(token, 'token', 64));
+    keepAwakeForFilms();
+  });
 
   // Phase 6: Triangle Mesh Engine, Registration (Point-Pair, TargetID, ICP) & Comparison (C2C, C2M, M3C2)
   handle(IPC_CHANNELS.SAVE_MESH_DIALOG, async (_event, nameArg) => {
@@ -401,6 +521,21 @@ function registerIpcHandlers(): void {
     return true;
   });
 
+  // Phase 8.2: the optional AI server; its key stays in this process (see assistant.ts).
+  const assistant = new AssistantService(
+    path.join(app.getPath('userData'), 'assistant.json'),
+    {
+      available: () => safeStorage.isEncryptionAvailable(),
+      encrypt: (text) => safeStorage.encryptString(text),
+      decrypt: (data) => safeStorage.decryptString(data),
+    },
+    (url, init) => net.fetch(url, init)
+  );
+  handle(IPC_CHANNELS.GET_ASSISTANT_SETTINGS, () => assistant.settings());
+  handle(IPC_CHANNELS.SET_ASSISTANT_SETTINGS, (_event, change) => assistant.change(change));
+  handle(IPC_CHANNELS.ASK_ASSISTANT, (_event, messages) => assistant.ask(messages));
+  handle(IPC_CHANNELS.CANCEL_ASSISTANT, () => assistant.cancel());
+
   // Phase 10.3: H-23-safe Recent Files IPC (main owns the allowlist).
   handle(IPC_CHANNELS.GET_RECENT_FILES, () => recentFiles.list());
 
@@ -417,12 +552,15 @@ function registerIpcHandlers(): void {
   );
 
   handle(IPC_CHANNELS.CLEAR_RECENT_FILES, () => recentFiles.clear());
+  handle(IPC_CHANNELS.FORGET_RECENT_FILE, (_event, filePathArg) =>
+    recentFiles.forget(requireString(filePathArg, 'filePath', 32_767))
+  );
 
   // Single-file project save/open (.cnoriproj) — main owns all staging paths & grants.
   handle(IPC_CHANNELS.BEGIN_PROJECT_SAVE, async (_event, defaultNameArg, assetsArg) => {
     const defaultName = sanitizeDefaultFileName(defaultNameArg, 'workspace');
-    if (!Array.isArray(assetsArg) || assetsArg.length > 1024) {
-      throw new IpcArgumentError('assets must be an array of at most 1024 items');
+    if (!Array.isArray(assetsArg) || assetsArg.length > MAX_PROJECT_ASSETS) {
+      throw new IpcArgumentError(`assets must be an array of at most ${MAX_PROJECT_ASSETS} items`);
     }
     const specs: ProjectAssetSpec[] = [];
     const seenIds = new Set<string>();
@@ -447,7 +585,7 @@ function registerIpcHandlers(): void {
     });
     if (res.canceled || !res.filePath) return null;
 
-    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cnori-proj-save-'));
+    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), projectDirPrefix(PROJECT_SAVE_DIR)));
     const token = crypto.randomBytes(16).toString('hex');
     const assetPaths: Record<string, string> = {};
     const entries: ProjectSaveSession['entries'] = [];
@@ -476,17 +614,30 @@ function registerIpcHandlers(): void {
     if (!session) throw new IpcArgumentError('unknown or expired project save session');
     projectSaveSessions.delete(token);
 
+    const pack = async (): Promise<{ projectPath: string; fileBytes: number }> => {
+      try {
+        const named = assetsInManifest(manifestJson);
+        const archiveEntries = [
+          { name: 'manifest.json', data: Buffer.from(manifestJson, 'utf8') },
+          // BL-139: an item deleted while the save ran is not in the manifest, and may have no file.
+          ...session.entries
+            .filter((e) => named.has(e.archiveName))
+            .map((e) => ({ name: e.archiveName, filePath: e.filePath })),
+        ];
+        const result = await writeProjectArchive(session.projectPath, archiveEntries, closing.signal);
+        recordProjectReadGrants([session.projectPath]);
+        if (!isSmokeTest) void recentFiles.record([session.projectPath]);
+        return { projectPath: recordWritten(session.projectPath), fileBytes: result.fileBytes };
+      } finally {
+        await fs.rm(session.stageDir, { recursive: true, force: true }).catch(() => {});
+      }
+    };
+    const packing = pack();
+    projectPacks.add(packing);
     try {
-      const archiveEntries = [
-        { name: 'manifest.json', data: Buffer.from(manifestJson, 'utf8') },
-        ...session.entries.map((e) => ({ name: e.archiveName, filePath: e.filePath })),
-      ];
-      const result = await writeProjectArchive(session.projectPath, archiveEntries);
-      recordProjectReadGrants([session.projectPath]);
-      if (!isSmokeTest) void recentFiles.record([session.projectPath]);
-      return { projectPath: recordWritten(session.projectPath), fileBytes: result.fileBytes };
+      return await packing;
     } finally {
-      await fs.rm(session.stageDir, { recursive: true, force: true }).catch(() => {});
+      projectPacks.delete(packing);
     }
   });
 
@@ -511,13 +662,41 @@ function registerIpcHandlers(): void {
     return picked;
   });
 
+  // Phase 8.1: recipes. Only the renderer reads their contents (`parseRecipe` checks them); main
+  // hands over the text of the one file the user picked, and never a file too large to be one.
+  const pipelineFilters = [{ name: `${APP_NAME} Recipe (.${PIPE_EXT})`, extensions: [PIPE_EXT] }];
+  handle(IPC_CHANNELS.SAVE_PIPELINE_FILE, async (_event, nameArg, contentArg) => {
+    const name = sanitizeDefaultFileName(nameArg, 'recipe');
+    const content = requireString(contentArg, 'content', MAX_PIPE_BYTES);
+    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+      title: 'Save Recipe',
+      defaultPath: name.endsWith(`.${PIPE_EXT}`) ? name : `${name}.${PIPE_EXT}`,
+      filters: pipelineFilters,
+    });
+    if (res.canceled || !res.filePath) return null;
+    await writeFileSafely(res.filePath, content);
+    return recordWritten(res.filePath);
+  });
+
+  handle(IPC_CHANNELS.OPEN_PIPELINE_FILE, async () => {
+    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+      title: 'Open Recipe',
+      properties: ['openFile'],
+      filters: pipelineFilters,
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const filePath = res.filePaths[0];
+    const tooLarge = (await fs.stat(filePath)).size > MAX_PIPE_BYTES;
+    return { filePath, text: tooLarge ? null : await fs.readFile(filePath, 'utf8') };
+  });
+
   handle(IPC_CHANNELS.EXTRACT_PROJECT, async (_event, projectPathArg) => {
     const rawPath = requireString(projectPathArg, 'projectPath', 4096);
     const resolved = path.resolve(rawPath);
     if (!grantedProjectReadPaths.has(resolved)) {
       throw new IpcArgumentError('project path was not authorized by user dialog or drop');
     }
-    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cnori-proj-open-'));
+    const stageDir = await fs.mkdtemp(path.join(os.tmpdir(), projectDirPrefix(PROJECT_OPEN_DIR)));
     try {
       const extracted = await extractProjectArchive(resolved, stageDir);
       const readPaths = Object.values(extracted.extractedPaths);
@@ -613,13 +792,13 @@ function registerIpcHandlers(): void {
   });
 
   handle(IPC_CHANNELS.CONFIRM_CLOSE_NOW, () => {
-    allowCloseWithoutPrompt = true;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.close();
-    }
+    void closeGuard.closeNow();
   });
 
-  handle(IPC_CHANNELS.CONSUME_LAUNCH_FILES, () => {
+  handle(IPC_CHANNELS.CONSUME_LAUNCH_FILES, async () => {
+    // The page can ask before the command line has been read: an empty answer then would start the
+    // first-run tutorial over the file that is about to open.
+    await launchFilesReady;
     return pendingLaunchFiles.splice(0, pendingLaunchFiles.length);
   });
 
@@ -718,35 +897,7 @@ function createMainWindow(): void {
     mainWindow.on('unmaximize', () => captureAndSave(false));
     mainWindow.on('close', (e) => {
       captureAndSave(true);
-      if (!workspaceDirty || allowCloseWithoutPrompt) return;
-      e.preventDefault();
-      if (closePromptOpen || !mainWindow || mainWindow.isDestroyed()) return;
-      closePromptOpen = true;
-      void dialog
-        .showMessageBox(mainWindow, {
-          type: 'warning',
-          buttons: ['Save Project…', "Don't Save", 'Cancel'],
-          defaultId: 0,
-          cancelId: 2,
-          noLink: true,
-          title: 'Unsaved Changes',
-          message: 'You have unsaved changes in your workspace.',
-          detail:
-            'Save your whole workspace as a ComparaNori Project (.cnoriproj) before closing, or discard changes?',
-        })
-        .then(({ response }) => {
-          closePromptOpen = false;
-          if (!mainWindow || mainWindow.isDestroyed()) return;
-          if (response === 1) {
-            allowCloseWithoutPrompt = true;
-            mainWindow.close();
-          } else if (response === 0) {
-            mainWindow.webContents.send(IPC_CHANNELS.CLOSE_SAVE_REQUESTED);
-          }
-        })
-        .catch(() => {
-          closePromptOpen = false;
-        });
+      if (!closeGuard.mayClose()) e.preventDefault();
     });
 
     if (initialState.isMaximized) {
@@ -788,7 +939,11 @@ function createMainWindow(): void {
     }
   }
 
+  // The page is what makes a video: when it goes, the unfinished file goes too.
+  mainWindow.webContents.on('render-process-gone', dropUnfinishedFilms);
+  mainWindow.webContents.on('did-start-loading', dropUnfinishedFilms);
   mainWindow.on('closed', () => {
+    dropUnfinishedFilms();
     mainWindow = null;
   });
 
@@ -826,10 +981,13 @@ app.whenReady().then(() => {
         if (r.removed.length > 0) console.log(`[ComparaNori] Removed ${r.removed.length} stale ingest cache file(s)`);
       })
       .catch((err: unknown) => console.warn('[ComparaNori] Ingest cache sweep failed:', err));
+    void removeStaleProjectDirs(os.tmpdir());
     engine.start();
     registerIpcHandlers();
     if (!isSmokeTest) {
-      void resolveAndGrantLaunchFiles(process.argv).then(queueLaunchFiles);
+      launchFilesReady = resolveAndGrantLaunchFiles(process.argv)
+        .then(queueLaunchFiles)
+        .catch((err: unknown) => console.error('[ComparaNori] Reading the start-up files failed:', err));
     }
     createMainWindow();
     void engine
@@ -850,8 +1008,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  dropUnfinishedFilms();
+  engine.stop(); // first: it may still hold files in the project folders
   cleanupAllProjectSessions();
-  engine.stop();
 });
 
 app.on('window-all-closed', () => {

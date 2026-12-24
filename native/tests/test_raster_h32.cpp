@@ -207,6 +207,29 @@ TEST_CASE("H-32: contour levels are round absolute heights, and a start elevatio
   CHECK(first == 303.0);
 }
 
+TEST_CASE("BL-033: heights above the contour limit are counted, and those below the grid do not use it up", "[raster][bl033]") {
+  const auto slope = [](uint32_t i, uint32_t) { return 0.25f * static_cast<float>(i); };
+  const auto res = cnori::rasterize_cloud(lattice(20, 2, {0.0, 0.0, 300.5}, slope), params_for(2));
+  REQUIRE(res.ok);
+  const double low = static_cast<double>(res.grid.min_height) + res.grid.height_shift;
+  const double high = static_cast<double>(res.grid.max_height) + res.grid.height_shift;
+
+  uint64_t skipped = 99;
+  REQUIRE_FALSE(cnori::extract_contours(res.grid, 1.0, std::nan(""), nullptr, nullptr, &skipped).empty());
+  CHECK(skipped == 0);
+
+  const double fine = 0.005;
+  const auto levels = static_cast<uint64_t>(std::floor(high / fine) - std::ceil(low / fine)) + 1u;
+  REQUIRE(levels > static_cast<uint64_t>(cnori::kMaxContourLevels));
+  REQUIRE_FALSE(cnori::extract_contours(res.grid, fine, std::nan(""), nullptr, nullptr, &skipped).empty());
+  CHECK(skipped == levels - static_cast<uint64_t>(cnori::kMaxContourLevels));
+
+  // A start far below the ground: the 600 empty heights under it used to take the whole limit.
+  const auto from_zero = cnori::extract_contours(res.grid, 0.5, 0.0, nullptr, nullptr, &skipped);
+  CHECK_FALSE(from_zero.empty());
+  CHECK(skipped == 0);
+}
+
 TEST_CASE("H-32: a volume difference grid exports differences, not differences plus the Z shift", "[h32][raster]") {
   TempDir dir;
   const auto flat = [](uint32_t, uint32_t) { return 2.0f; };

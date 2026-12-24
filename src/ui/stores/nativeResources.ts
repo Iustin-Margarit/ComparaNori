@@ -27,9 +27,12 @@
  * clouds the UI mounts. A result that arrives after its job ended is released at once. So a job must
  * mount what it keeps before it calls `finishJob` / `failJob`.
  *
+ * 8.1: something else that keeps native clouds (the pipeline's reusable results) registers itself with
+ * `registerNativeHolderSource` and counts as reachable, like the history.
+ *
  * After an engine restart (or loss) every id held by an existing entity named an object of the dead
- * process, and the new engine reuses those numbers. Such entities are marked stale and ignored from
- * then on, so deleting one can never free an object of the new engine (reopening them is BL-022).
+ * process. Such entities are marked stale (`lostItems.ts` shows them as lost) and ignored from then
+ * on. Since 12.1a a restarted engine also hands out ids from a new range, so an old id names nothing.
  */
 import { ENGINE_RESTARTED_ERROR_PREFIX, ENGINE_UNAVAILABLE_ERROR_PREFIX, type EngineEvent } from '@shared/engineProtocol';
 import type { CloudSummary, OctreeMeta } from '@shared/ipc';
@@ -37,6 +40,7 @@ import type { NativeHolder, VersionHolder } from './historyStore';
 import { useHistoryStore } from './historyStore';
 import { useJobStore, type BackgroundJob } from './jobStore';
 import { createdObjectsOf, type CreatedObjects } from './jobObjects';
+import { useLostItemsStore } from './lostItems';
 import { useSceneStore } from './sceneStore';
 
 export interface NativeReleaser {
@@ -66,7 +70,7 @@ let known: IdSets = emptySets();
 let scheduled = false;
 
 /** Entities whose ids belong to a dead engine process (see the header). */
-let staleEntityIds = new Set<string>();
+const isStale = (id: string): boolean => useLostItemsStore.getState().ids.has(id);
 
 /** BL-035: objects created by each running job's engine calls, until the job ends. */
 let jobObjects = new Map<string, CreatedObjects>();
@@ -84,14 +88,14 @@ function own(ids: IdSets): void {
 }
 
 function addHolder(out: IdSets, h: NativeHolder): void {
-  if (staleEntityIds.has(h.id)) return;
+  if (isStale(h.id)) return;
   if (h.cloudId != null) out.clouds.add(h.cloudId);
   if (h.octreeMeta) out.octrees.add(h.octreeMeta.octreeId);
   if (h.meshId != null) out.meshes.add(h.meshId);
 }
 
 function addVersion(out: IdSets, v: VersionHolder): void {
-  if (staleEntityIds.has(v.id)) return;
+  if (isStale(v.id)) return;
   let set = out.versions.get(v.cloudId);
   if (!set) out.versions.set(v.cloudId, (set = new Set()));
   set.add(v.version);
@@ -107,12 +111,39 @@ function forEachVersionHolder(fn: (v: VersionHolder) => void): void {
   for (const cmd of redoStack) for (const v of cmd.retainsVersions?.() ?? []) fn(v);
 }
 
-/** Every native id reachable from the scene and the undo / redo history. */
+export interface NativeHolderSource {
+  /** What it keeps now. Holder ids must be new for every object: they mark the dead ones after a restart. */
+  holders(): Iterable<NativeHolder>;
+  /** The engine that owned them is gone: forget them. */
+  engineLost(): void;
+}
+
+const holderSources = new Set<NativeHolderSource>();
+
+export function registerNativeHolderSource(source: NativeHolderSource): () => void {
+  holderSources.add(source);
+  return () => void holderSources.delete(source);
+}
+
+/** Call after a source kept or dropped something: records it at once (as a mounted entity) and sweeps. */
+export function nativeHoldersChanged(): void {
+  if (!releaser) return;
+  for (const source of holderSources) {
+    for (const h of source.holders()) {
+      addHolder(known, h);
+      addHolder(sweepOwned, h);
+    }
+  }
+  scheduleSweep();
+}
+
+/** Every native id reachable from the scene, the undo / redo history and the registered sources. */
 function forEachHolder(fn: (h: NativeHolder) => void): void {
   for (const ent of Object.values(useSceneStore.getState().entities)) fn(ent);
   const { undoStack, redoStack } = useHistoryStore.getState();
   for (const cmd of undoStack) for (const h of cmd.retains?.() ?? []) fn(h);
   for (const cmd of redoStack) for (const h of cmd.retains?.() ?? []) fn(h);
+  for (const source of holderSources) for (const h of source.holders()) fn(h);
 }
 
 /** Every native id reachable from the scene and the undo / redo history (stale entities excluded). */
@@ -125,18 +156,20 @@ export function collectReachableNativeIds(): IdSets {
 
 /** Whether the entity's native ids belong to an engine process that is gone. */
 export function isNativeEntityStale(entityId: string): boolean {
-  return staleEntityIds.has(entityId);
+  return isStale(entityId);
 }
 
 /** The engine process was replaced or lost: every entity existing now refers to dead ids. */
 export function markNativeEntitiesStale(): void {
-  forEachHolder((h) => staleEntityIds.add(h.id));
+  const lost = new Set(useLostItemsStore.getState().ids);
+  forEachHolder((h) => lost.add(h.id));
+  useLostItemsStore.setState({ ids: lost });
   known = emptySets(); // nothing of the old process can (or may) be released any more
   jobObjects = new Map(); // nor anything a job created there (BL-035)
-  sweepOwned = emptySets(); // the new engine reuses the old ids
+  sweepOwned = emptySets();
   engineEpoch += 1; // a job-orphan release queued before this names the old engine's ids
+  for (const source of holderSources) source.engineLost();
 }
-
 
 function release(kind: keyof IdSets, id: number): void {
   if (!releaser) return;
@@ -320,7 +353,7 @@ export function installNativeResourceGc(api: NativeReleaser): () => void {
     unsubEngine();
     releaser = null;
     known = emptySets();
-    staleEntityIds = new Set();
+    useLostItemsStore.setState({ ids: new Set() });
     jobObjects = new Map();
     sweepOwned = emptySets();
     scheduled = false;

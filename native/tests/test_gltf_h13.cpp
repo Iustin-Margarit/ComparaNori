@@ -191,7 +191,7 @@ std::string base64(const std::vector<uint8_t>& d) {
 }  // namespace
 
 TEST_CASE("H-13 review: an instancing DAG cannot blow up the index buffer", "[h13][gltf]") {
-  // Gemini: one 3-vertex mesh with 30,000 byte indices, instanced through a 16-level DAG
+  // One 3-vertex mesh with 30,000 byte indices, instanced through a 16-level DAG
   // (each node lists its child twice): 32,768 instances, ~98k vertices (under the vertex cap) but
   // ~983M indices (3.9 GB). Must be rejected quickly, not allocated.
   const size_t nidx = 30000;
@@ -235,4 +235,28 @@ TEST_CASE("H-13 review: an instancing DAG cannot blow up the index buffer", "[h1
   REQUIRE(ok.ok);
   REQUIRE(ok.mesh.vertex_count() == 24);
   REQUIRE(ok.mesh.indices.size() == 8 * nidx);
+}
+
+TEST_CASE("BL-037: glTF parts that are not plain triangles are counted, not dropped in silence", "[mesh][gltf][bl037]") {
+  std::string json = kKhronosMinimal;
+  REQUIRE(load_text("plain.gltf", json).skipped_parts == 0);
+
+  const std::string triangles = R"({ "attributes" : { "POSITION" : 1 }, "indices" : 0 })";
+  const std::string strip = R"({ "attributes" : { "POSITION" : 1 }, "indices" : 0, "mode" : 5 })";
+  const std::string lines = R"({ "attributes" : { "POSITION" : 1 }, "mode" : 1 })";
+  json.replace(json.find(triangles), triangles.size(), triangles + "," + strip + "," + lines);
+  // The same mesh placed twice: its two skipped parts still count once each.
+  const std::string node = R"("nodes" : [ { "mesh" : 0 } ])";
+  json.replace(json.find(node), node.size(), R"("nodes" : [ { "mesh" : 0, "children" : [ 1 ] }, { "mesh" : 0 } ])");
+  const auto mixed = load_text("mixed.gltf", json);
+  INFO(mixed.error);
+  REQUIRE(mixed.ok);
+  CHECK(mixed.mesh.triangle_count() == 2);
+  CHECK(mixed.skipped_parts == 2);
+
+  std::string only_strip = kKhronosMinimal;
+  only_strip.replace(only_strip.find(triangles), triangles.size(), strip);
+  const auto none = load_text("strip.gltf", only_strip);
+  REQUIRE_FALSE(none.ok);
+  CHECK(none.error.find("triangle strips") != std::string::npos);
 }

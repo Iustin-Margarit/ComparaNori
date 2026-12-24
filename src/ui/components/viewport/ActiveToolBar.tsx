@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import React from 'react';
 import {
   Activity,
@@ -28,6 +29,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
+import { useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
 import {
   computeElevationProfileAction,
@@ -35,7 +37,7 @@ import {
   extractClipBoxAction,
   fitClipBoxToSelectionAction,
 } from '@ui/actions/workspaceActions';
-import { focusDockPanel } from '@ui/dockApi';
+import { openToolsTab } from '@ui/dockApi';
 import {
   ClipBoxIcon,
   NumberScrubber,
@@ -45,6 +47,7 @@ import {
 } from '@ui/components/ui';
 
 export const ActiveToolBar: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const activeTool = useToolStore((s) => s.activeTool);
   const setActiveTool = useToolStore((s) => s.setActiveTool);
   const clipBoxEnabled = useToolStore((s) => s.clipBoxEnabled);
@@ -94,7 +97,7 @@ export const ActiveToolBar: React.FC = () => {
     const d3 = Math.hypot(dx, dy, dz);
     const d2 = Math.hypot(dx, dy);
     const slopeDeg = (Math.atan2(Math.abs(dz), Math.max(d2, 1e-9)) * 180) / Math.PI;
-    measureSummary = `Δ = ${d3.toFixed(3)} m · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(3)} m · ${slopeDeg.toFixed(1)}°`;
+    measureSummary = `Δ = ${d3.toFixed(3)} ${currentUnit()} · ΔZ ${dz >= 0 ? '+' : ''}${dz.toFixed(3)} ${currentUnit()} · ${slopeDeg.toFixed(1)}°`;
   } else if (activeTool === 'measure-3pt' && measurePoints.length >= 3) {
     const p0 = measurePoints[measurePoints.length - 3].globalXyz;
     const p1 = measurePoints[measurePoints.length - 2].globalXyz;
@@ -113,7 +116,7 @@ export const ActiveToolBar: React.FC = () => {
       const b = measurePoints[i].globalXyz;
       total += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
     }
-    measureSummary = `${measurePoints.length} pts · L = ${total.toFixed(3)} m`;
+    measureSummary = `${measurePoints.length} pts · L = ${total.toFixed(3)} ${currentUnit()}`;
   }
 
   return (
@@ -190,7 +193,7 @@ export const ActiveToolBar: React.FC = () => {
             type="button"
             className="mini-btn"
             title="Open full Interactive Tools panel"
-            onClick={() => focusDockPanel('tools')}
+            onClick={() => openToolsTab('segment')}
           >
             <SlidersHorizontal size={12} />
           </button>
@@ -236,7 +239,7 @@ export const ActiveToolBar: React.FC = () => {
           <div style={{ width: 96 }}>
             <NumberScrubber
               label="R"
-              unit="m"
+              unit={unit}
               value={brushRadius}
               min={0.05}
               max={100}
@@ -351,7 +354,7 @@ export const ActiveToolBar: React.FC = () => {
               className="mini-btn primary"
               onClick={() => {
                 void computeElevationProfileAction();
-                focusDockPanel('tools');
+                openToolsTab('measure');
               }}
             >
               <TrendingUp size={12} />
@@ -371,7 +374,7 @@ export const ActiveToolBar: React.FC = () => {
             type="button"
             className="mini-btn"
             title="Open detailed measurements & annotations"
-            onClick={() => focusDockPanel('tools')}
+            onClick={() => openToolsTab('measure')}
           >
             <SlidersHorizontal size={12} />
             <span>Details…</span>
@@ -423,7 +426,7 @@ export const ActiveToolBar: React.FC = () => {
             type="button"
             className="mini-btn"
             title="Repeat Slice & Box Controls"
-            onClick={() => focusDockPanel('tools')}
+            onClick={() => openToolsTab('clip')}
           >
             <Layers size={12} />
             <span>Slice…</span>

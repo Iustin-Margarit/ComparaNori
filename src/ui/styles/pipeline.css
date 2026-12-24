@@ -1,0 +1,368 @@
+/* Phase 8.1: Pipeline panel. Steps sit on one line, as stations on a drawing; the mark carries the state. */
+
+.pipe-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  margin: 0;
+  border: none;
+  overflow-y: auto;
+  padding: var(--panel-pad);
+}
+
+.pipe-name {
+  font-family: var(--font-label);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.pipe-file-row {
+  display: flex;
+  gap: 5px;
+  margin: 7px 0 9px;
+}
+
+.pipe-file-row .mini-btn {
+  flex: 1 1 auto;
+  padding: 0 6px;
+}
+
+.pipe-step-row {
+  margin: 0;
+}
+
+.pipe-ask {
+  margin: 0 0 10px;
+}
+
+.pipe-ask textarea {
+  display: block;
+  min-height: 48px;
+  max-height: 180px;
+  field-sizing: content;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.pipe-ask-row {
+  display: flex;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.pipe-ask-row .mini-btn {
+  flex: 1 1 0;
+}
+
+.pipe-reply p {
+  margin: 7px 0 0;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.pipe-reply .is-bad {
+  color: var(--warn);
+}
+
+.pipe-advice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 8px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pipe-advice p {
+  flex: 1 1 160px;
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--warn);
+}
+
+.assistant-text {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.assistant-text.is-ok {
+  color: var(--ok);
+}
+
+.assistant-text.is-bad {
+  color: var(--warn);
+}
+
+.assistant-form {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--text-sm);
+}
+
+.assistant-form > button {
+  grid-column: 2;
+  justify-self: start;
+}
+
+.assistant-key {
+  display: flex;
+  gap: 8px;
+}
+
+.assistant-key .ui-btn {
+  flex: 0 0 auto;
+}
+
+.pipe-note {
+  margin: 0 0 9px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pipe-scroll .section-card .ctrl-row {
+  margin-bottom: 0;
+}
+
+.pipe-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pipe-step {
+  position: relative;
+  display: flex;
+  gap: 9px;
+  padding-bottom: 7px;
+  --mark: var(--text-secondary);
+}
+
+/* The line from this step to the next */
+.pipe-step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 10.5px;
+  top: 24px;
+  bottom: -5px;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.pipe-step.is-ready {
+  --mark: var(--ok);
+}
+
+.pipe-step.is-running {
+  --mark: var(--accent);
+}
+
+.pipe-step.is-problem {
+  --mark: var(--warn);
+}
+
+.pipe-step.is-failed {
+  --mark: var(--danger);
+}
+
+.pipe-mark {
+  flex: 0 0 22px;
+  height: 22px;
+  margin-top: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--mark);
+  border-radius: var(--r-sm);
+  background: var(--bg-panel);
+  color: var(--mark);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.pipe-card {
+  flex: 1 1 0;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+}
+
+.pipe-step.is-off .pipe-card-name {
+  color: var(--text-muted);
+}
+
+.pipe-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 8px;
+}
+
+.pipe-card-title {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 0 6px 9px;
+  border: none;
+  background: none;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.pipe-card-name {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pipe-card-title:hover:not(:disabled) .pipe-card-name {
+  color: var(--accent);
+}
+
+.pipe-card-text {
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.pipe-step.is-problem .pipe-card-text,
+.pipe-step.is-failed .pipe-card-text {
+  color: var(--mark);
+}
+
+.pipe-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px 9px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.pipe-card-body .ctrl-row select,
+.pipe-card-body .ctrl-row > .num-input,
+.pipe-card-body .ctrl-row > .search-input {
+  flex-basis: 132px;
+}
+
+.pipe-card-body .num-input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.pipe-card-body .pipe-note {
+  margin: 0;
+}
+
+.pipe-target {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.pipe-card-actions {
+  display: flex;
+  gap: 5px;
+}
+
+.pipe-card-actions .danger {
+  margin-left: auto;
+}
+
+.pipe-kept {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.pipe-foot {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px var(--panel-pad) var(--panel-pad);
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 8.2: sentences to click on, in the panel and in Ctrl+K */
+.pipe-ask > .section-title {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.pipe-examples {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 9px;
+}
+
+.pipe-examples-title,
+.palette-examples-title {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.say-chip {
+  padding: 5px 9px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.say-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.say-chip:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.pipe-start {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.palette-examples {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.icp-doubt {
+  margin: 0 0 8px;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  color: var(--warn);
+}
+
+.assistant-servers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

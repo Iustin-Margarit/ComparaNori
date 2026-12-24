@@ -117,6 +117,10 @@ TEST_CASE("H-08: tiles come from an immutable snapshot of the cloud", "[h08][oct
 TEST_CASE("H-08: the octree retains ~4 B/pt beyond its cloud, not a second copy", "[h08][octree]") {
   const size_t n = 5'000'000;
   const auto cloud = make_cloud(n, true, true);
+  // The first build also grows the heaps of the worker threads, which stay with the process. How much
+  // depends on the tests that ran before, so what an octree keeps is measured on a second one.
+  const auto first = cnori::build_morton_octree(cloud);
+  REQUIRE(first.ok);
   const double base = private_mb();
   const auto built = cnori::build_morton_octree(cloud);
   REQUIRE(built.ok);

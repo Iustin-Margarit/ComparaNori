@@ -1,9 +1,10 @@
 /**
  * 11.8: turns what the app logs into notifications a person can act on.
  *
- * Every result, warning and error goes through `sceneStore.log`; `installFeedback` shows it next to
- * the 3D view in plain words. A call site that knows more (what to undo, where the file went, how to
- * retry) says so in the log entry's `note`. The console keeps the full technical text.
+ * Every result, warning and error goes through `sceneStore.log`; `installFeedback` shows it in plain
+ * words: warnings and errors as a popup next to the 3D view, everything else as one line in the
+ * status bar (12.2a, see toastStore.ts). A call site that knows more (what to undo, where the file
+ * went, how to retry) says so in the log entry's `note`. The console keeps the full technical text.
  */
 import {
   ENGINE_RESTARTED_ERROR_PREFIX,
@@ -11,7 +12,7 @@ import {
 } from '@shared/engineProtocol';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import { useSceneStore, type LogEntry } from '@ui/stores/sceneStore';
-import { notifyToast, type LogNote, type ToastAction, type ToastInput } from '@ui/stores/toastStore';
+import { notify, type LogNote, type ToastAction, type ToastInput } from '@ui/stores/toastStore';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 
 export const SUPPORTED_FORMATS_TEXT =
@@ -22,15 +23,22 @@ interface Explanation {
   hint?: string;
   /** The same call can work a moment later (a locked or moved file). */
   retry?: boolean;
+  /** The computer or the engine is the cause, so the file that was being opened may be fine. */
+  notTheFile?: boolean;
 }
 
 /** Engine error text → plain words. First match wins, so the specific rules come first. */
 const EXPLANATIONS: ReadonlyArray<readonly [RegExp, Explanation]> = [
   [
-    /for writing|output file|output:|Failed (to|while) writ|Error writing|write error|\b(EACCES|EPERM|EBUSY|ENOSPC|EROFS)\b/i,
+    /Not enough free disk space/i,
+    { text: 'There is not enough free disk space.', hint: 'Free some space, then try again.', retry: true, notTheFile: true },
+  ],
+  [
+    /for writing|output file|output:|Failed (to|while) writ|Failed to create file|Could not replace|ingest spill file|Short write\b|Error writing|write error|\b(EACCES|EPERM|EBUSY|ENOSPC|EROFS)\b/i,
     {
       text: 'The file could not be written.',
       hint: 'Check that it is not open in another program and that the disk has free space, or save to another folder.',
+      notTheFile: true,
     },
   ],
   [
@@ -42,6 +50,14 @@ const EXPLANATIONS: ReadonlyArray<readonly [RegExp, Explanation]> = [
     { text: 'The contents do not match the file type.', hint: 'It may be damaged, or have the wrong extension.' },
   ],
   [
+    /\b(Cloud|Octree|Mesh|Raster)( ID)? not found/i,
+    {
+      text: 'This item is no longer in the processing engine.',
+      hint: 'If the engine crashed and was restarted, open the file again to keep working with it.',
+      notTheFile: true,
+    },
+  ],
+  [
     /at least 3 numeric columns|Could not identify X, Y, Z/i,
     { text: 'No X, Y, Z columns were found.', hint: 'Each line needs at least three numbers.' },
   ],
@@ -51,17 +67,23 @@ const EXPLANATIONS: ReadonlyArray<readonly [RegExp, Explanation]> = [
     { text: 'The file contains no scans.' },
   ],
   [
-    /bad_alloc|bad allocation|out of memory|Array buffer allocation failed/i,
-    { text: 'There is not enough free memory.', hint: 'Close other programs or remove clouds you no longer need, then try again.', retry: true },
+    /bad_alloc|bad allocation|out of memory|too large for this computer's memory|Array buffer allocation failed/i,
+    { text: 'There is not enough free memory.', hint: 'Close other programs or remove clouds you no longer need, then try again.', retry: true, notTheFile: true },
   ],
   [
     /truncated|exceeds?\b.*(file|data)|implausible|ends before|too small|Corrupt|checksum|decompression failed|decode error|payload invalid|Malformed|^Invalid (E57|LAS|PLY|PTX)|Failed to (parse|read) E57/i,
     { text: 'The file is damaged or incomplete.', hint: 'Copy or export it again from its source.' },
   ],
+  [/Unsupported ComparaNori project version|unsupported project manifest/i, { text: 'This project was saved by another version of ComparaNori.', hint: 'Open it with the version that saved it.' }],
+  [
+    /\bproject (file|entry|asset|manifest)|Project (is missing|entry|manifest)/i,
+    { text: 'The project file is damaged or incomplete.', hint: 'Open an earlier copy of it if you have one.' },
+  ],
+  [/too many videos of this name/i, { text: 'This folder already has too many videos of this name.', hint: 'Choose another name or folder.' }],
   [/^Unsupported /i, { text: 'This variant of the format is not supported.', hint: 'Export the file again as LAS, LAZ, E57 or binary PLY.' }],
   [
-    /^Failed to open |\bENOENT\b/i,
-    { text: 'The file could not be opened.', hint: 'It may have been moved, or another program may be using it.', retry: true },
+    /^(Failed to|Cannot) open |^Failed to query file size|^(CreateFileMappingW|MapViewOfFile|mmap|fstat) failed|\b(ENOENT|EMFILE|ENFILE|EIO)\b/i,
+    { text: 'The file could not be opened.', hint: 'It may have been moved, or another program may be using it.', retry: true, notTheFile: true },
   ],
 ];
 
@@ -75,10 +97,10 @@ function withoutNoise(raw: string): string {
 
 export function explainError(raw: string): Explanation {
   if (raw.includes(ENGINE_RESTARTED_ERROR_PREFIX.trim())) {
-    return { text: 'The processing engine stopped and was restarted.', hint: 'Open the file again to keep working with it.' };
+    return { text: 'The processing engine stopped and was restarted.', hint: 'Open the file again to keep working with it.', notTheFile: true };
   }
-  if (raw.includes(ENGINE_UNAVAILABLE_ERROR_PREFIX.trim())) {
-    return { text: 'The processing engine is not running.', hint: 'Close ComparaNori and start it again.' };
+  if (raw.includes(ENGINE_UNAVAILABLE_ERROR_PREFIX.trim()) || /engine control channel failed|engine has no cache folder/i.test(raw)) {
+    return { text: 'The processing engine is not running.', hint: 'Close ComparaNori and start it again.', notTheFile: true };
   }
   const msg = withoutNoise(raw);
   for (const [re, e] of EXPLANATIONS) if (re.test(raw) || re.test(msg)) return e;
@@ -125,6 +147,7 @@ export function toastForLog(entry: LogEntry): ToastInput | null {
     ...(note.message ? { message: note.message } : {}),
     ...(note.action ? { action: note.action } : {}),
     ...(note.key ? { key: note.key } : {}),
+    ...(note.durationMs ? { durationMs: note.durationMs } : {}),
   };
   if (entry.level === 'error') {
     const { title, reason } = splitFailure(entry.message);
@@ -162,7 +185,7 @@ export function undoStepAction(): ToastAction | undefined {
       const now = useHistoryStore.getState().undoStack;
       if (now[now.length - 1]?.id === id) undoWithFeedback();
       else
-        notifyToast({
+        notify({
           kind: 'info',
           key: 'history',
           title: 'Other changes were made since',
@@ -177,7 +200,7 @@ function step(dir: 'undo' | 'redo'): void {
   const errorsBefore = useSceneStore.getState().logs.at(-1)?.id;
   const cmd = useHistoryStore.getState()[dir]();
   if (!cmd) {
-    notifyToast({ kind: 'info', key: 'history', title: dir === 'undo' ? 'Nothing to undo' : 'Nothing to redo' });
+    notify({ kind: 'info', key: 'history', title: dir === 'undo' ? 'Nothing to undo' : 'Nothing to redo' });
     return;
   }
   const last = useSceneStore.getState().logs.at(-1);
@@ -220,10 +243,10 @@ export function deleteWithFeedback(ids: readonly string[]): void {
 export async function copyWithFeedback(text: string, what: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
-    notifyToast({ kind: 'success', key: 'copy', title: `Copied ${what}` });
+    notify({ kind: 'success', key: 'copy', title: `Copied ${what}` });
     return true;
   } catch {
-    notifyToast({ kind: 'error', key: 'copy', title: `Could not copy ${what}`, message: 'Click inside the window and try again.' });
+    notify({ kind: 'error', key: 'copy', title: `Could not copy ${what}`, message: 'Click inside the window and try again.' });
     return false;
   }
 }
@@ -238,7 +261,7 @@ export function savedNote(filePath: string, title?: string): LogNote {
       label: 'Show in Folder',
       onClick: () => {
         const missing = (): string =>
-          notifyToast({ kind: 'warn', title: 'The file is no longer there', message: filePath });
+          notify({ kind: 'warn', title: 'The file is no longer there', message: filePath });
         void window.cnori.showInFolder(filePath).then((ok) => (ok ? undefined : missing()), missing);
       },
     },
@@ -283,6 +306,6 @@ export function installFeedback(enabled: () => boolean): () => void {
     lastId = latest.id;
     if (!enabled()) return;
     const toast = toastForLog(latest);
-    if (toast) notifyToast(toast);
+    if (toast) notify(toast);
   });
 }

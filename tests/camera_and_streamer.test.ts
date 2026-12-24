@@ -161,7 +161,10 @@ describe('OctreeTileStreamer & VRAM LRU Eviction', () => {
     const f1 = streamer.selectVisibleTiles(cam, 1280, 720, true, 500_000);
     expect(f1.missingNodeIds).toContain(0);
     streamer.requestTiles(f1.missingNodeIds);
-    await new Promise((r) => setTimeout(r, 10));
+    // 8.7: a video frame waits for its tiles; nothing in flight means nothing to wait for.
+    expect(streamer.inflightBatchCount).toBeGreaterThan(0);
+    while (streamer.inflightBatchCount > 0) await streamer.nextBatchDone();
+    await streamer.nextBatchDone();
 
     expect(streamer.residentNodeCount).toBeGreaterThanOrEqual(1);
     const f2 = streamer.selectVisibleTiles(cam, 1280, 720, true, 500_000);

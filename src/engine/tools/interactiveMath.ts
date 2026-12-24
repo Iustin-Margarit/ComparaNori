@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import type { Aabb3, ClipBoxParams, ElevationProfileResult } from '@shared/ipc';
 import type { CadCamera } from '@engine/camera/cadCamera';
 
@@ -540,6 +541,53 @@ export function buildScaleMatrixAroundPivot(
   ];
 }
 
+/** The axis of a gizmo drag and where on it the mouse went down. */
+export interface GizmoGrip {
+  mode: 'translate' | 'rotate' | 'scale';
+  axisIndex: 0 | 1 | 2;
+  axisDir: Vec3;
+  pivot: Vec3;
+  startParam: number;
+  startAngleRad: number;
+}
+
+/** What a gizmo drag has done to the item so far: a row-major matrix in the scene frame. */
+export function gizmoDelta(
+  grip: GizmoGrip,
+  ray: Pick<WorldRay, 'origin' | 'dir'>,
+  opts: {
+    /** Length of a gizmo arm: dragging by one arm scales by one. */
+    armWorld: number;
+    allAxes: boolean;
+    snapEnabled: boolean;
+    translateSnap: number;
+    rotateSnapDeg: number;
+    scaleSnap: number;
+  }
+): number[] {
+  const { axisDir, pivot } = grip;
+  if (grip.mode === 'rotate') {
+    const hit = intersectRayPlane(ray.origin, ray.dir, pivot, axisDir);
+    if (!hit) return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const ref: Vec3 = Math.abs(axisDir[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
+    const u = vec3Normalize(vec3Cross(axisDir, ref));
+    const v = vec3Normalize(vec3Cross(axisDir, u));
+    const rel = vec3Sub(hit, pivot);
+    const deg = ((Math.atan2(vec3Dot(rel, v), vec3Dot(rel, u)) - grip.startAngleRad) * 180) / Math.PI;
+    const snapped = snapValue(deg, opts.rotateSnapDeg, opts.snapEnabled);
+    return buildAxisAngleMatrixAroundPivot(axisDir, (snapped * Math.PI) / 180, pivot);
+  }
+  const moved = closestParamOnAxisToRay(pivot, axisDir, ray.origin, ray.dir) - grip.startParam;
+  if (grip.mode === 'translate') {
+    const t = vec3Scale(axisDir, snapValue(moved, opts.translateSnap, opts.snapEnabled));
+    return [1, 0, 0, t[0], 0, 1, 0, t[1], 0, 0, 1, t[2], 0, 0, 0, 1];
+  }
+  const raw = Math.max(0.05, 1 + moved / opts.armWorld);
+  const factor = Math.max(0.05, snapValue(raw, opts.scaleSnap, opts.snapEnabled));
+  const along = (axis: number): number => (opts.allAxes || grip.axisIndex === axis ? factor : 1);
+  return buildScaleMatrixAroundPivot(along(0), along(1), along(2), pivot);
+}
+
 export function snapValue(value: number, step: number, enabled: boolean): number {
   if (!enabled || step <= 0) return value;
   return Math.round(value / step) * step;
@@ -548,7 +596,7 @@ export function snapValue(value: number, step: number, enabled: boolean): number
 /** Generates a clean CSV file from an ElevationProfileResult (including exact global Z). */
 export function generateElevationProfileCsv(profile: ElevationProfileResult): string {
   const lines = [
-    'Distance_m,MinZ_Local,MeanZ_Local,MaxZ_Local,MeanZ_Global,WorldX,WorldY,SampleCount',
+    `Distance_${currentUnit()},MinZ_Local,MeanZ_Local,MaxZ_Local,MeanZ_Global,WorldX,WorldY,SampleCount`,
   ];
   for (const b of profile.bins) {
     if (b.count === 0) continue;
@@ -596,7 +644,7 @@ export function generateElevationProfileSvg(profile: ElevationProfileResult, wid
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
     `<rect width="${width}" height="${height}" fill="#0d131d"/>`,
-    `<text x="${padL}" y="15" fill="#93c5fd" font-family="sans-serif" font-size="11" font-weight="600">ComparaNori 2D Elevation Profile (Length: ${profile.totalLength.toFixed(2)} m, Samples: ${profile.totalSamples.toLocaleString()})</text>`,
+    `<text x="${padL}" y="15" fill="#93c5fd" font-family="sans-serif" font-size="11" font-weight="600">ComparaNori 2D Elevation Profile (Length: ${profile.totalLength.toFixed(2)} ${currentUnit()}, Samples: ${profile.totalSamples.toLocaleString()})</text>`,
     `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#334155"/>`,
     `<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="#334155"/>`,
     valid.length >= 2
@@ -607,8 +655,8 @@ export function generateElevationProfileSvg(profile: ElevationProfileResult, wid
       : '',
     `<text x="${padL - 6}" y="${padT + 8}" fill="#cbd5e1" font-family="monospace" font-size="10" text-anchor="end">${maxZ.toFixed(2)}</text>`,
     `<text x="${padL - 6}" y="${padT + plotH}" fill="#cbd5e1" font-family="monospace" font-size="10" text-anchor="end">${minZ.toFixed(2)}</text>`,
-    `<text x="${padL}" y="${height - 12}" fill="#94a3b8" font-family="monospace" font-size="10">0.0 m</text>`,
-    `<text x="${padL + plotW}" y="${height - 12}" fill="#94a3b8" font-family="monospace" font-size="10" text-anchor="end">${profile.totalLength.toFixed(2)} m</text>`,
+    `<text x="${padL}" y="${height - 12}" fill="#94a3b8" font-family="monospace" font-size="10">0.0 ${currentUnit()}</text>`,
+    `<text x="${padL + plotW}" y="${height - 12}" fill="#94a3b8" font-family="monospace" font-size="10" text-anchor="end">${profile.totalLength.toFixed(2)} ${currentUnit()}</text>`,
     `</svg>`,
   ].join('\n');
 }

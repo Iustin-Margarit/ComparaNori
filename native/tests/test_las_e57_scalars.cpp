@@ -11,12 +11,15 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -253,6 +256,61 @@ TEST_CASE("E57 timeStamp decodes cleanly, matches E57BatchReader bit-for-bit, an
   REQUIRE(std::isnan(rt_sf->values[7]));
   REQUIRE(rt_sf->values[0] == Catch::Approx(0.0f));
   REQUIRE(rt_sf->values[n - 1] == Catch::Approx(static_cast<float>(n - 1) * 2.5f));
+
+  // BL-119: the missing value is marked by the standard flag, not left as a NaN in the file.
+  std::string out_text;
+  {
+    std::ifstream f(tmp_out.path, std::ios::binary);
+    out_text.assign(std::istreambuf_iterator<char>(f), {});
+  }
+  CHECK(out_text.find("<isTimeStampInvalid type=\"Integer\" minimum=\"0\" maximum=\"1\"/>") != std::string::npos);
+}
+
+TEST_CASE("BL-119: missing E57 time stamps are flagged across packets, whatever the packet size", "[e57][scalars][bl119]") {
+  // 2505 points do not fill the last packet or its last flag byte; 2500 extra fields leave room for
+  // only 6 points per packet, so flag bytes span packets.
+  const auto extra = GENERATE(size_t{0}, size_t{2500});
+  const size_t n = extra == 0 ? 2505 : 101;
+  cnori::PointCloud c;
+  c.resize_xyz_uninitialized(n);
+  for (size_t i = 0; i < n; ++i) {
+    c.x[i] = static_cast<float>(i);
+    c.y[i] = 0.0f;
+    c.z[i] = 1.0f;
+  }
+  const auto missing = [](size_t i) { return i % 7 == 3 || i % 64 == 0; };
+  cnori::ScalarField ts;
+  ts.name = "TimeStamp";
+  ts.values.resize(n);
+  for (size_t i = 0; i < n; ++i) ts.values[i] = missing(i) ? std::numeric_limits<float>::quiet_NaN() : 1.0f + static_cast<float>(i);
+  c.scalar_fields.push_back(ts);
+  for (size_t f = 0; f < extra; ++f) {
+    cnori::ScalarField sf;
+    sf.name = "F" + std::to_string(f);
+    sf.values.resize(n);
+    for (size_t i = 0; i < n; ++i) sf.values[i] = static_cast<float>(f + i);
+    c.scalar_fields.push_back(std::move(sf));
+  }
+  c.recompute_bounds();
+
+  TempFile out("cnori_test_bl119.e57");
+  std::string err;
+  REQUIRE(cnori::save_e57_multi({&c}, out.path.string(), &err));
+  const auto rt = cnori::load_e57(out.path.string());
+  REQUIRE(rt.ok);
+  const auto* back = rt.clouds.at(0).find_scalar_field("TimeStamp");
+  REQUIRE(back != nullptr);
+  REQUIRE(back->values.size() == n);
+  size_t wrong = 0;
+  for (size_t i = 0; i < n; ++i) {
+    wrong += missing(i) ? !std::isnan(back->values[i]) : back->values[i] != 1.0f + static_cast<float>(i);
+  }
+  CHECK(wrong == 0);
+  if (extra > 0) {
+    const auto* last = rt.clouds[0].find_scalar_field("F2499");  // the columns after the flags kept their place
+    REQUIRE(last != nullptr);
+    CHECK(last->values[n - 1] == static_cast<float>(2499 + n - 1));
+  }
 }
 
 TEST_CASE("Real-world lidar_Data trajectory LAS exposes GpsTime only when other LAS fields are constant", "[las][scalars]") {

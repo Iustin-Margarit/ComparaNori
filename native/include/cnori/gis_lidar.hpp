@@ -127,6 +127,7 @@ struct RasterizeResult {
   bool has_mesh = false;
   TriangleMesh raster_mesh;
   std::vector<Polyline3D> contours;
+  uint64_t contour_levels_skipped = 0;  ///< BL-033: heights above the level limit, not drawn
   double elapsed_ms = 0.0;
 };
 
@@ -139,12 +140,16 @@ RasterizeResult rasterize_cloud(
 /// Extracts Marching Squares contour polylines from a RasterGrid in double global coordinates.
 /// A cancel returns an empty vector; callers must check the token before using the result.
 /// Levels are round absolute heights (multiples of `interval`, or `start_elevation + k * interval`).
+/// At most `kMaxContourLevels` heights inside the grid's range are drawn, from the lowest up;
+/// `levels_skipped` receives how many were left out (BL-033), so a caller can say so.
+inline constexpr int kMaxContourLevels = 500;
 std::vector<Polyline3D> extract_contours(
     const RasterGrid& grid,
     double interval,
     double start_elevation = std::numeric_limits<double>::quiet_NaN(),
     const CancellationToken* cancel = nullptr,
-    ProgressReporter* progress = nullptr);
+    ProgressReporter* progress = nullptr,
+    uint64_t* levels_skipped = nullptr);
 
 /// Writes an uncompressed DEM GeoTIFF of absolute heights (`heights + height_shift`) with OGC GeoKeys &
 /// CRS: Float32 when every height is within `kFloat32ExactHeight`, else Float64 (H-32). Or an RGB
@@ -196,6 +201,7 @@ struct Volume2d5Params {
   double constant_plane_z = 0.0; // Global Z when use_constant_plane=true
   bool generate_diff_cloud = true;
   bool generate_diff_mesh = false;
+  std::string unit = "m";  ///< BL-134: what the report calls the data's length unit; nothing is converted
 };
 
 struct Volume2d5Result {

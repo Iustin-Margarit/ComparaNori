@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,25 @@ struct PolylineGpuBuffers {
 /// threshold of it; otherwise, or when null, the usual auto shift from that vertex.
 PolylineGpuBuffers pack_polylines_for_gpu(const std::vector<Polyline3D>& polylines,
                                           const std::array<double, 3>* shift = nullptr);
+
+/// BL-121: packed line geometry as a project asset: a binary PLY with a `vertex` element (the 10
+/// floats above) and an `edge` element (`vertex1`, `vertex2`), so other programs read it too.
+/// Vertices are local; the global shift stays in the project manifest.
+bool save_line_geometry(std::span<const float> vertices, std::span<const uint32_t> line_indices,
+                        const std::string& path, std::string* err = nullptr,
+                        const CancellationToken* cancel = nullptr, ProgressReporter* progress = nullptr);
+
+struct LineGeometryResult {
+  bool ok = false;
+  bool cancelled = false;
+  std::string error;
+  PolylineGpuBuffers geometry;  ///< vertices, line_indices and bounds
+};
+
+/// Reads what `save_line_geometry` wrote, and only that layout. Untrusted input: the counts must
+/// match the file size and every index must name a vertex. The bounds skip non-finite positions.
+LineGeometryResult load_line_geometry(const std::string& path, const CancellationToken* cancel = nullptr,
+                                      ProgressReporter* progress = nullptr);
 
 /// Auto-detects DXF or SHP by file extension.
 VectorLoadResult load_vector_polylines(

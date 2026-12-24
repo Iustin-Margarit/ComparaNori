@@ -7,7 +7,8 @@
  * single-file whole-workspace snapshot preserving folders, styling, transforms, camera, and picks.
  */
 import { APP_NAME, PROJECT_EXT, defaultCloudExportExt } from '@shared/appIdentity';
-import type { BatchExportItemSpec, BatchExportPlan, ProjectAssetSpec } from '@shared/ipc';
+import type { BatchExportItemSpec, BatchExportPlan, LineGeometry, ProjectAssetSpec } from '@shared/ipc';
+import { isLengthUnit } from '@shared/units';
 import { useAlignResultStore } from '@ui/stores/alignResultStore';
 import { useJobStore } from '@ui/stores/jobStore';
 import {
@@ -18,20 +19,27 @@ import {
   useSceneStore,
   type SceneEntity,
 } from '@ui/stores/sceneStore';
+import { displayFromProject } from '@ui/components/colorRange';
 import { carriedScalarField } from '@ui/components/histogramBinding';
-import { savedNote } from '@ui/feedback';
+import { explainError, savedNote } from '@ui/feedback';
 import { useToolStore } from '@ui/stores/toolStore';
+import { useFlythroughStore } from '@ui/stores/flythroughStore';
 import { jobApi } from './jobApi';
 import {
+  PROJECT_FORMAT_VERSIONS,
   buildProjectTree,
+  flythroughFromManifest,
+  flythroughToManifest,
   scalarFieldToRestore,
   toVec3,
   transformForShift,
   type ProjectCameraManifest,
   type ProjectEntityManifest,
-  type ProjectManifestV1,
+  type ProjectManifest,
 } from './projectManifest';
-import { getViewportEngine, warnExportLosses } from './workspaceActions';
+import { forgetIfBroken, getViewportEngine, warnExportLosses } from './workspaceActions';
+import { clearFlythrough } from './flythroughActions';
+import { refuseLostItems } from './lostItemActions';
 
 const fileNameOf = (filePath: string): string => filePath.split(/[\\/]/).pop() ?? '';
 
@@ -57,16 +65,30 @@ function defaultProjectFileName(currentProjectPath: string | null, rootOrder: st
 }
 
 /**
- * Annotations are part of a project but live in the tool store: a change to them makes the workspace
- * unsaved, like any scene edit. Returns the unsubscribe function.
+ * Annotations and video views are part of a project but live in stores of their own: a change to
+ * them makes the workspace unsaved, like any scene edit. Returns the unsubscribe function.
  */
 export function trackAnnotationEdits(): () => void {
-  return useToolStore.subscribe((s, prev) => {
-    if (s.annotations === prev.annotations) return;
+  const edited = (): void => {
     const scene = useSceneStore.getState();
     if (Object.keys(scene.entities).length > 0 && !scene.projectDirty) scene.setProjectState(true);
-  });
+  };
+  const offs = [
+    useToolStore.subscribe((s, prev) => s.annotations !== prev.annotations && edited()),
+    useFlythroughStore.subscribe(
+      (s, prev) => (s.views !== prev.views || s.gaps !== prev.gaps || s.gentle !== prev.gentle) && edited()
+    ),
+  ];
+  return () => offs.forEach((off) => off());
 }
+
+/** What a project keeps besides the scene items; compared by reference to notice edits. */
+function sideEdits(): readonly unknown[] {
+  const { views, gaps, gentle } = useFlythroughStore.getState();
+  return [useToolStore.getState().annotations, views, gaps, gentle];
+}
+
+const editedSince = (before: readonly unknown[]): boolean => sideEdits().some((v, i) => v !== before[i]);
 
 /**
  * Clears the workspace cleanly (releasing all native clouds, octrees, meshes via H-07 mark-and-sweep).
@@ -83,6 +105,7 @@ export function newSceneAction(opts?: { skipConfirm?: boolean }): boolean {
     if (!ok) return false;
   }
 
+  clearFlythrough();
   scene.clearScene();
   useToolStore.getState().resetToolStore();
   useAlignResultStore.getState().setResult(null);
@@ -109,6 +132,7 @@ export async function batchExportSelectionAction(explicitEntityIds?: string[]): 
     scene.log('warn', msg);
     return false;
   }
+  if (refuseLostItems(saveableIds)) return false;
 
   const specs: BatchExportItemSpec[] = [];
   const skipped: string[] = [];
@@ -218,6 +242,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
     scene.log('warn', msg, { title: 'There is nothing to save yet', message: 'Open a file first, then save the project.' });
     return false;
   }
+  if (refuseLostItems(allEntities.map((e) => e.id))) return false;
 
   const assets: ProjectAssetSpec[] = [];
   const entityArchiveName = new Map<string, string>();
@@ -236,7 +261,10 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       entityArchiveName.set(ent.id, `assets/a_${assetIndex}_${ent.id}.ply`);
       assetIndex++;
     } else if (ent.kind === 'polylines' && ent.vectorData) {
-      // Polylines are stored inline in the manifest (compact JSON); no binary asset needed.
+      // BL-121: the manifest is limited to 32 MiB, which large vector files do not fit in.
+      assets.push({ id: ent.id, ext: 'ply' });
+      entityArchiveName.set(ent.id, `assets/a_${assetIndex}_${ent.id}.ply`);
+      assetIndex++;
     }
   }
 
@@ -245,7 +273,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
   if (!begin) return false;
 
   const jobs = useJobStore.getState();
-  const annotationsAtStart = useToolStore.getState().annotations;
+  const sideAtStart = sideEdits();
   const jid = jobs.startJob(
     `Save ${begin.projectPath.split(/[\\/]/).pop()}`,
     'Collecting the scene...'
@@ -254,11 +282,18 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
 
   try {
     const totalAssets = Math.max(1, assets.length);
-    for (let i = 0; i < assets.length; i++) {
-      const a = assets[i];
+    const written = new Set<string>();
+    // BL-139: items can be deleted, or brought back with Undo, while this runs. Every item known at
+    // the start and still in the scene when the loop ends has its file; the manifest below is made
+    // from the same moment and leaves out what has none (items that came later).
+    for (;;) {
+      const a = assets.find((x) => !written.has(x.id) && useSceneStore.getState().entities[x.id]);
+      if (!a) break;
+      const i = written.size;
+      written.add(a.id);
       const ent = useSceneStore.getState().entities[a.id];
       const stagedPath = begin.assetPaths[a.id];
-      if (!ent || !stagedPath) continue;
+      if (!stagedPath) throw new Error(`No place was prepared for ${ent.name}`);
       const from = (i / totalAssets) * 0.9;
       const to = ((i + 1) / totalAssets) * 0.9;
       jobs.updateJob(jid, { stage: `Saving ${i + 1}/${assets.length}: ${ent.name}` });
@@ -271,6 +306,9 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
         );
       } else if (ent.kind === 'mesh' && ent.meshId != null) {
         await jobApi(jid, from, to).saveMesh(ent.meshId, stagedPath);
+      } else if (ent.kind === 'polylines' && ent.vectorData) {
+        const { vertices, lineIndices } = ent.vectorData.geometry;
+        await jobApi(jid, from, to).saveLineGeometry(vertices, lineIndices, stagedPath);
       }
     }
 
@@ -291,7 +329,9 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
 
     const latestScene = useSceneStore.getState();
     const annotations = useToolStore.getState().annotations;
-    const manifestEntities: ProjectEntityManifest[] = Object.values(latestScene.entities).map((e) => ({
+    const kept = Object.values(latestScene.entities).filter((e) => e.kind === 'group' || written.has(e.id));
+    const keptIds = new Set(kept.map((e) => e.id));
+    const manifestEntities: ProjectEntityManifest[] = kept.map((e) => ({
       id: e.id,
       kind: e.kind,
       name: e.name,
@@ -300,6 +340,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
       expanded: e.expanded,
       transform: [...e.transform],
       display: { ...e.display, uniformColor: [...e.display.uniformColor] },
+      ...(e.kind === 'pointcloud' && e.display.colorMode === 'elevation' ? { heightRange: true as const } : {}),
       ...(e.meshDisplay
         ? { meshDisplay: { ...e.meshDisplay, uniformColor: [...e.meshDisplay.uniformColor] } }
         : {}),
@@ -316,26 +357,26 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
               vertexCount: e.vectorData.vertexCount,
               globalShift: [...e.vectorData.globalShift],
               layers: [...e.vectorData.layers],
-              vertices: Array.from(e.vectorData.geometry.vertices),
-              lineIndices: Array.from(e.vectorData.geometry.lineIndices),
               localBounds: e.vectorData.geometry.localBounds,
             },
           }
         : {}),
     }));
 
-    const manifest: ProjectManifestV1 = {
-      formatVersion: 1,
+    const manifest: ProjectManifest = {
+      formatVersion: manifestEntities.some((e) => e.vectorData) ? 2 : 1,
       appName: APP_NAME,
       savedAt: new Date().toISOString(),
-      rootOrder: [...latestScene.rootOrder],
+      rootOrder: latestScene.rootOrder.filter((id) => keptIds.has(id)),
       childOrder: Object.fromEntries(
-        Object.entries(latestScene.childOrder).map(([k, v]) => [k, [...v]])
+        Object.entries(latestScene.childOrder).map(([k, v]) => [k, v.filter((id) => keptIds.has(id))])
       ),
       entities: manifestEntities,
       camera,
       sceneOrigin: latestScene.sceneOrigin,
+      lengthUnit: latestScene.lengthUnit,
       annotations,
+      flythrough: flythroughToManifest(useFlythroughStore.getState(), useFlythroughStore.getState().pictures),
     };
 
     const committed = await window.cnori.commitProjectSave(begin.token, JSON.stringify(manifest));
@@ -345,7 +386,7 @@ export async function saveProjectAction(opts?: { closeAfterSave?: boolean }): Pr
     // Edits made while the save ran are not in the file (its assets were written one by one from the
     // start), so the workspace stays unsaved for them.
     const editedMeanwhile =
-      useSceneStore.getState().entities !== scene.entities || useToolStore.getState().annotations !== annotationsAtStart;
+      useSceneStore.getState().entities !== scene.entities || editedSince(sideAtStart);
     useSceneStore.getState().setProjectState(editedMeanwhile, committed.projectPath);
     if (typeof window !== 'undefined' && window.cnori?.setDirtyState) {
       void window.cnori.setDirtyState(editedMeanwhile);
@@ -384,6 +425,11 @@ export async function openProjectDialogAction(): Promise<boolean> {
 /**
  * Opens a `.cnoriproj` single-file project, restoring all folders, clouds, meshes, styling,
  * transforms, camera view, and picked annotations.
+ *
+ * BL-123: everything that can fail comes first. The workspace is replaced in one synchronous step
+ * once the whole project is loaded, so a damaged file, a cancel or an engine error leaves the current
+ * scene (its undo history, labels and project path included) as it was. What a failed open had
+ * already loaded is released when its job ends (BL-035).
  */
 export async function openProjectFromPathAction(projectPath: string): Promise<boolean> {
   const scene = useSceneStore.getState();
@@ -400,19 +446,17 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
   const jobs = useJobStore.getState();
   const jid = jobs.startJob(`Open ${fname}`, 'Unpacking the project...', undefined, { kind: 'open' });
   const t0 = performance.now();
+  const sideAtStart = sideEdits();
 
   let sessionToken: string | null = null;
   try {
     const extracted = await window.cnori.extractProject(projectPath);
     sessionToken = extracted.token;
 
-    const manifest = JSON.parse(extracted.manifestJson) as ProjectManifestV1;
-    if (!manifest || manifest.formatVersion !== 1 || !Array.isArray(manifest.entities)) {
+    const manifest = JSON.parse(extracted.manifestJson) as ProjectManifest;
+    if (!manifest || !PROJECT_FORMAT_VERSIONS.includes(manifest.formatVersion) || !Array.isArray(manifest.entities)) {
       throw new Error('Unrecognized or unsupported project manifest format');
     }
-
-    // Clear current workspace before loading the project's entities cleanly.
-    newSceneAction({ skipConfirm: true });
 
     // BL-114: the saved ids belong to the session that wrote the file. Keeping them let the next
     // file opened here take the same id and silently replace a project item, so every item gets a
@@ -465,7 +509,9 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
         const field = scalarFieldToRestore(m, opened.meta, cloud);
         const octreeMeta =
           field && cloud ? (await jobApi(jid, mid, to).buildOctree(cloud.id, { scalarField: field })).meta : opened.meta;
-        let display = m.display ?? defaultDisplayForOctree(octreeMeta);
+        let display = m.display
+          ? displayFromProject(m.display, octreeMeta, m.heightRange === true)
+          : defaultDisplayForOctree(octreeMeta);
         if (m.scalarField && m.scalarField !== carriedScalarField(octreeMeta) && display.colorMode !== 'elevation') {
           const { scalarDisplayMin, scalarDisplayMax } = defaultDisplayForOctree(octreeMeta);
           display = { ...display, scalarDisplayMin, scalarDisplayMax }; // the saved range is another field's
@@ -524,6 +570,18 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
           },
         };
       } else if (m.kind === 'polylines' && m.vectorData) {
+        let geometry: LineGeometry;
+        if (m.assetEntry) {
+          const filePath = extracted.extractedPaths[m.assetEntry];
+          if (!filePath) throw new Error(`Project is missing polyline asset '${m.assetEntry}'`);
+          geometry = await jobApi(jid, from, to).loadLineGeometry(filePath);
+        } else {
+          const { vertices, lineIndices, localBounds } = m.vectorData; // written before BL-121
+          if (!Array.isArray(vertices) || !Array.isArray(lineIndices)) {
+            throw new Error('Malformed project: a polyline item has no geometry');
+          }
+          geometry = { vertices: new Float32Array(vertices), lineIndices: new Uint32Array(lineIndices), localBounds };
+        }
         restoredEntities[id] = {
           id,
           kind: 'polylines',
@@ -541,11 +599,7 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
             vertexCount: m.vectorData.vertexCount,
             globalShift: [...m.vectorData.globalShift],
             layers: [...m.vectorData.layers],
-            geometry: {
-              vertices: new Float32Array(m.vectorData.vertices),
-              lineIndices: new Uint32Array(m.vectorData.lineIndices),
-              localBounds: m.vectorData.localBounds,
-            },
+            geometry,
           },
           labels: [],
           transform,
@@ -574,6 +628,37 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
       )
     );
 
+    const annotations = Array.isArray(manifest.annotations)
+      ? manifest.annotations.map((a) => {
+          if (!a || typeof a !== 'object' || !toVec3(a.worldXyz)) throw new Error('Malformed project: unreadable annotation');
+          return { ...a, entityId: idOf(a.entityId) ?? a.entityId };
+        })
+      : null;
+    const flythrough = flythroughFromManifest(manifest.flythrough);
+    const savedCamera = manifest.camera;
+    const cameraTarget = toVec3(savedCamera?.target);
+
+    // The question above was about the workspace as it was then; loading can take a while.
+    const now = useSceneStore.getState();
+    const editedMeanwhile = now.entities !== scene.entities || editedSince(sideAtStart);
+    if (
+      editedMeanwhile &&
+      now.projectDirty &&
+      Object.keys(now.entities).length > 0 &&
+      typeof window.confirm === 'function' &&
+      !window.confirm('The current workspace changed while the project was loading. Replace it anyway? Those changes will be lost.')
+    ) {
+      jobs.failJob(jid, '[cancelled] The current workspace was kept');
+      scene.log('info', `${fname} was not opened; the current workspace was kept.`, {
+        title: `${fname} was not opened`,
+        message: 'Your current scene was kept.',
+      });
+      return false;
+    }
+
+    // From here on nothing is awaited and nothing can fail.
+    newSceneAction({ skipConfirm: true });
+
     // BL-114: the camera and the annotations were saved in this frame. Items deleted before the save
     // may have set it, so it cannot be worked out again from the items in the file.
     useSceneStore.getState().restoreProjectTree({
@@ -582,20 +667,20 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
       childOrder,
       projectPath,
       sceneOrigin: toVec3(manifest.sceneOrigin),
+      ...(isLengthUnit(manifest.lengthUnit) ? { lengthUnit: manifest.lengthUnit } : {}),
     });
 
-    if (Array.isArray(manifest.annotations)) {
-      useToolStore
-        .getState()
-        .setAnnotations(manifest.annotations.map((a) => ({ ...a, entityId: idOf(a.entityId) ?? a.entityId })));
+    if (annotations) useToolStore.getState().setAnnotations(annotations);
+    if (flythrough) useFlythroughStore.getState().restore(flythrough.trip, flythrough.pictures);
+    if (annotations || flythrough) {
       useSceneStore.getState().setProjectState(false); // restoring them is not an edit (trackAnnotationEdits)
     }
 
-    if (manifest.camera) {
-      const c = manifest.camera;
+    if (savedCamera && cameraTarget) {
+      const c = savedCamera;
       const eng = getViewportEngine();
       if (eng) {
-        eng.camera.target = [...c.target];
+        eng.camera.target = cameraTarget;
         eng.camera.yaw = c.yaw;
         eng.camera.pitch = c.pitch;
         eng.camera.distance = c.distance;
@@ -624,7 +709,14 @@ export async function openProjectFromPathAction(projectPath: string): Promise<bo
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     jobs.failJob(jid, msg);
-    useSceneStore.getState().log('error', `Open Project failed: ${msg}`);
+    await forgetIfBroken(projectPath, jid, msg);
+    useSceneStore
+      .getState()
+      .log(
+        'error',
+        `Open Project failed: ${msg}`,
+        hasEntities ? { message: `${explainError(msg).text} Your current scene was not changed.` } : undefined
+      );
     return false;
   } finally {
     if (sessionToken) {

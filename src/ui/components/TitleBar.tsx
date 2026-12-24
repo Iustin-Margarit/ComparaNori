@@ -18,6 +18,7 @@ import {
   Filter,
   Focus,
   FolderOpen,
+  GraduationCap,
   FolderPlus,
   GitCompareArrows,
   Grid,
@@ -49,13 +50,18 @@ import {
   Terminal,
   Trash2,
   Undo2,
+  Video,
+  Workflow,
   Wrench,
 } from 'lucide-react';
+import { openDescribeAction } from '@ui/actions/assistantActions';
+import { openVideoPanelAction } from '@ui/actions/flythroughActions';
 import type { RecentFileEntry } from '@shared/ipc';
 import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import { useSceneStore } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
+import { startTutorial } from '@ui/stores/tutorialStore';
 import {
   isLightTheme,
   useUiPrefsStore,
@@ -197,6 +203,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
         { kind: 'item', id: 'project-save', label: 'Save project…', icon: <Package size={15} />, tone: 'file', shortcut: 'Ctrl+Shift+S', run: () => void saveProjectAction() },
         { kind: 'separator', id: 'sep-1' },
         { kind: 'item', id: 'screenshot', label: 'Export image…', hint: 'PNG', icon: <Camera size={15} />, tone: 'util', run: () => void captureAndSaveScreenshotAction() },
+        { kind: 'item', id: 'video', label: 'Export video…', hint: 'WebM', icon: <Video size={15} />, tone: 'util', run: openVideoPanelAction },
         {
           kind: 'submenu',
           id: 'samples',
@@ -262,6 +269,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
         { kind: 'item', id: 'normals', label: 'Normals and features', icon: <Compass size={15} />, tone: 'process', run: () => openProcessOperator('normals') },
         { kind: 'item', id: 'regions', label: 'Split into regions', hint: 'components, region grow', icon: <Shapes size={15} />, tone: 'process', run: () => openProcessOperator('regions') },
         { kind: 'item', id: 'sfcalc', label: 'Scalar field calculator', icon: <Sigma size={15} />, tone: 'process', run: () => openProcessOperator('sfcalc') },
+        { kind: 'separator', id: 'sep-2' },
+        { kind: 'item', id: 'pipeline', label: 'Describe what to do…', hint: 'Pipeline', icon: <Workflow size={15} />, tone: 'process', title: 'Type what you want in your own words, or line up steps, and run them on any cloud', run: openDescribeAction },
       ],
     },
     {
@@ -325,6 +334,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
       label: 'Help',
       items: [
         { kind: 'item', id: 'guide', label: 'User Guide', icon: <BookOpen size={15} />, shortcut: 'F1', run: () => openHelp('quickstart') },
+        { kind: 'item', id: 'tutorial', label: 'Tutorial', icon: <GraduationCap size={15} />, run: startTutorial },
         { kind: 'item', id: 'shortcuts', label: 'Keyboard shortcuts', icon: <Keyboard size={15} />, run: () => openSettingsTab('shortcuts') },
         { kind: 'separator', id: 'sep-1' },
         { kind: 'item', id: 'about', label: `About ${APP_NAME}`, icon: <Info size={15} />, run: () => openHelp('about') },
@@ -349,11 +359,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
         <button
           type="button"
           className="titlebar-cmd-pill"
-          title="Open Command Palette (Ctrl+K)"
+          title="Find a command, or say what to do in your own words (Ctrl+K)"
           onClick={() => setCommandPaletteOpen(true)}
         >
           <Search size={11} />
-          <span className="titlebar-cmd-label">Commands</span>
+          <span className="titlebar-cmd-label">Search or describe a task</span>
           <span className="ui-kbd">Ctrl+K</span>
         </button>
 
@@ -380,6 +390,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onResetLayout }) => {
         <button
           type="button"
           className="titlebar-btn titlebar-icon-btn"
+          data-guide="help"
           title="User Guide & Help (F1)"
           aria-label="Open User Guide"
           onClick={() => openHelp()}

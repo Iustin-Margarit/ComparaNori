@@ -125,6 +125,7 @@ struct MeshLoadResult {
   bool cancelled = false;
   std::string error;
   TriangleMesh mesh;
+  size_t skipped_parts = 0;  ///< BL-037: glTF parts that are not plain triangles (lines, points, strips, fans)
   double elapsed_ms = 0.0;
 };
 
@@ -145,6 +146,10 @@ bool resolve_gltf_sidecar(const std::string& gltf_path, const std::string& uri, 
 /// chunk 4-byte aligned with an 8-byte header), or nullopt when it does not fit the format's uint32
 /// length fields (> 4 GiB). Exposed for tests.
 std::optional<uint32_t> glb_container_length(uint64_t json_bytes, uint64_t bin_bytes);
+
+/// BL-081: the triangle count of a binary STL, or nullopt when it does not fit the format's uint32
+/// field (it used to be cut to its low 32 bits). Exposed for tests.
+std::optional<uint32_t> binary_stl_triangle_count(uint64_t triangles);
 
 /// BL-084: estimated peak bytes of loading a mesh with `vertices` vertices and `indices` indices,
 /// reached at the end of `compute_normals_and_pseudonormals`. Per vertex 48 B: float positions

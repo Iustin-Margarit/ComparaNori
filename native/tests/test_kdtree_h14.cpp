@@ -137,7 +137,7 @@ TEST_CASE("H-14: a cancelled parallel build leaves the tree empty", "[h14][kdtre
 }
 
 TEST_CASE("H-14 review: a cancel during the parallel build leaves the tree empty", "[h14][kdtree]") {
-  // Gemini: the pre-cancelled case above returns before build_parallel(). Here the cancel comes
+  // The pre-cancelled case above returns before build_parallel(). Here the cancel comes
   // from the build's own progress, so the parallel build is running when it is cancelled.
   const auto c = random_cloud(2'000'000, 7);
   for (const float at : {0.05f, 0.3f, 0.7f, 0.999f}) {

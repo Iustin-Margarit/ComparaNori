@@ -7,6 +7,7 @@ import {
   type ProcessSubTab,
   type WorkbenchId,
 } from '@ui/stores/uiPrefsStore';
+import { useToolStore, type ToolsTab } from '@ui/stores/toolStore';
 
 export const WORKBENCH_TITLES: Record<WorkbenchId, string> = {
   inspect: 'Properties',
@@ -25,6 +26,8 @@ export const PANEL_TITLES: Record<string, string> = {
   geoRecon: 'GIS & Mesh',
   tools: 'Tools',
   scalarHistogram: 'Histogram',
+  pipeline: 'Pipeline',
+  video: 'Video',
   console: 'Console & Jobs',
 };
 
@@ -34,9 +37,11 @@ export const MAX_LEFT_SIDEBAR_WIDTH = 480;
 /** 10.12 P2-6: the DB Tree and Properties never collapse below a usable height. */
 /** Right Operator Dock (Histogram / Tools / workbench) default and kept-on-resize range. */
 export const DEFAULT_RIGHT_DOCK_WIDTH = 316;
+/** BL-098: with room to spare, wide enough for the titles of all five panels. */
+const WIDE_RIGHT_DOCK_WIDTH = 392;
 const MIN_RIGHT_DOCK_WIDTH = 240;
 const MAX_RIGHT_DOCK_WIDTH = 720;
-const RIGHT_DOCK_PANEL_IDS = ['workbench', 'tools', 'scalarHistogram'] as const;
+const RIGHT_DOCK_PANEL_IDS = ['workbench', 'tools', 'scalarHistogram', 'pipeline', 'video'] as const;
 
 export const MIN_DB_TREE_HEIGHT = 120;
 export const MIN_PROPERTIES_HEIGHT = 160;
@@ -72,7 +77,8 @@ export interface DockApiLike {
 let activeDockApi: DockApiLike | null = null;
 let pinnedLeftWidth = DEFAULT_LEFT_SIDEBAR_WIDTH;
 let suppressingWidthSync = false;
-let pinnedRightWidth = DEFAULT_RIGHT_DOCK_WIDTH;
+let pinnedRightWidth =
+  typeof window !== 'undefined' && window.innerWidth >= 1600 ? WIDE_RIGHT_DOCK_WIDTH : DEFAULT_RIGHT_DOCK_WIDTH;
 
 function rightDockGroupApi(api: DockApiLike | null): DockGroupApiLike | undefined {
   if (!api) return undefined;
@@ -228,7 +234,7 @@ export function leftWidthForContainer(containerWidth: number): number {
  */
 export const useDockVisibilityStore = create<{ visible: Record<string, boolean> }>(() => ({ visible: {} }));
 
-const TRACKED_VISIBILITY_IDS = ['workbench', 'tools', 'scalarHistogram'] as const;
+const TRACKED_VISIBILITY_IDS = RIGHT_DOCK_PANEL_IDS;
 
 export function refreshDockVisibility(api: DockApiLike | null): void {
   const next: Record<string, boolean> = {};
@@ -266,10 +272,7 @@ function activateRightDockPanel(api: DockApiLike | null, panelId: string): void 
   const targetLeft = lastContainerWidth !== null ? leftWidthForContainer(lastContainerWidth) : pinnedLeftWidth;
 
   // Never group right-side operator panels into bottom-left Properties ('inspector').
-  const sibling =
-    api.getPanel('workbench') ??
-    api.getPanel('tools') ??
-    api.getPanel('scalarHistogram');
+  const sibling = RIGHT_DOCK_PANEL_IDS.map((id) => api.getPanel(id)).find(Boolean);
   const viewport = api.getPanel('viewport');
   suppressingWidthSync = true;
   try {
@@ -282,7 +285,7 @@ function activateRightDockPanel(api: DockApiLike | null, panelId: string): void 
         : viewport
           ? { referencePanel: viewport, direction: 'right' }
           : undefined,
-      initialWidth: sibling ? undefined : 316,
+      initialWidth: sibling ? undefined : pinnedRightWidth,
     });
     added.api.setActive();
     applyLeftWidth(api, targetLeft);
@@ -304,6 +307,12 @@ export function focusDockPanel(panelId: string): void {
     prefs.setZenMode(false);
   }
   activateRightDockPanel(activeDockApi, panelId);
+}
+
+/** Opens the Tools panel on the tab the caller is about, not on the one used last. */
+export function openToolsTab(tab: ToolsTab): void {
+  useToolStore.getState().setToolsTab(tab);
+  focusDockPanel('tools');
 }
 
 /**

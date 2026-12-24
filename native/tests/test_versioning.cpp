@@ -305,3 +305,44 @@ TEST_CASE("CloudRegistry::clear releases clouds, meshes, octrees and rasters (H-
   REQUIRE(reg.get_raster(rid) == nullptr);
   REQUIRE(held->size() == 10);
 }
+
+TEST_CASE("CloudRegistry::set_id_base keeps the ids of two engine starts apart (12.1a)", "[registry][12_1]") {
+  cnori::CloudRegistry reg;
+  reg.set_id_base(1'000'000);
+  const uint32_t cid = reg.add(make_line_cloud(10));
+  CHECK(cid == 1'000'001);
+  CHECK(reg.add_octree(std::make_shared<cnori::OctreeIndex>()) == 1'000'001);
+  CHECK(reg.add_mesh(cnori::make_icosphere_mesh(1.0f, 1)) == 1'000'001);
+  CHECK(reg.add_raster(cnori::RasterGrid{}) == 1'000'001);
+  // An id of the first engine names nothing here.
+  CHECK(reg.get(1) == nullptr);
+  CHECK(reg.get_octree(1) == nullptr);
+  CHECK(reg.get_mesh(1) == nullptr);
+  // It never goes back, so it cannot hand out an id twice.
+  reg.set_id_base(0);
+  CHECK(reg.add(make_line_cloud(10)) == cid + 1);
+}
+
+TEST_CASE("BL-134: a cloud's summary gives the length unit of its GeoKeys, whatever the record holds", "[registry][units]") {
+  const auto unit_of = [](std::vector<uint16_t> words, size_t cut_bytes = 0) {
+    cnori::PointCloud c;
+    c.resize_xyz_uninitialized(1);
+    c.x[0] = c.y[0] = c.z[0] = 0.0f;
+    cnori::LasVlr v;
+    v.user_id = "LASF_Projection";
+    v.record_id = 34735;
+    for (uint16_t w : words) {
+      v.data.push_back(static_cast<uint8_t>(w & 0xff));
+      v.data.push_back(static_cast<uint8_t>(w >> 8));
+    }
+    v.data.resize(v.data.size() - cut_bytes);
+    c.las_meta.crs_vlrs.push_back(std::move(v));
+    cnori::CloudRegistry reg;
+    return reg.summarize(reg.add(std::move(c))).linear_unit_code;
+  };
+  CHECK(unit_of({1, 1, 0, 2, 1024, 0, 1, 1, 3076, 0, 1, 9002}) == 9002u);  // international foot
+  CHECK(unit_of({1, 1, 0, 1, 1024, 0, 1, 1}) == 0u);                       // no unit key
+  CHECK(unit_of({1, 1, 0, 60000, 3076, 0, 1, 9003}) == 9003u);             // a count the record cannot hold
+  CHECK(unit_of({1, 1, 0, 1, 3076, 0, 1, 9003}, 1) == 0u);                 // cut in the middle of the key
+  CHECK(unit_of({1, 1}) == 0u);
+}

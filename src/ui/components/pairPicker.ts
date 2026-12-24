@@ -1,22 +1,26 @@
+import { isLostItem } from '@ui/stores/lostItems';
 import { isEntityEffectivelyVisible, type SceneEntity } from '@ui/stores/sceneStore';
 
 /**
  * 10.12 P1-2: Align / ICP / Compare pick two entities (reference + compared/aligned). The same
  * rules as `resolveActiveCloudTarget` apply: hidden entities are never offered, and nothing is
  * guessed from scene order when the choice is ambiguous. Defaults come from the selection.
+ *
+ * `lostIds` is asked for, not read here: an engine crash changes `useLostItemsStore` and not
+ * `entities`, so a panel has to subscribe to it or it keeps offering what is gone.
  */
 
 /** Visible point clouds with native data, in scene order. */
-export function operatorClouds(entities: Record<string, SceneEntity>): SceneEntity[] {
+export function operatorClouds(entities: Record<string, SceneEntity>, lostIds: ReadonlySet<string>): SceneEntity[] {
   return Object.values(entities).filter(
-    (e) => e.kind === 'pointcloud' && e.cloudId !== null && isEntityEffectivelyVisible(entities, e.id)
+    (e) => e.kind === 'pointcloud' && e.cloudId !== null && !isLostItem(e, lostIds) && isEntityEffectivelyVisible(entities, e.id)
   );
 }
 
 /** Visible meshes with native data, in scene order. */
-export function operatorMeshes(entities: Record<string, SceneEntity>): SceneEntity[] {
+export function operatorMeshes(entities: Record<string, SceneEntity>, lostIds: ReadonlySet<string>): SceneEntity[] {
   return Object.values(entities).filter(
-    (e) => e.kind === 'mesh' && e.meshId != null && isEntityEffectivelyVisible(entities, e.id)
+    (e) => e.kind === 'mesh' && e.meshId != null && !isLostItem(e, lostIds) && isEntityEffectivelyVisible(entities, e.id)
   );
 }
 
@@ -80,6 +84,20 @@ export function resolveSingle(
   const sel = selectedIds.find((id) => candidateIds.includes(id));
   if (sel) return sel;
   return candidateIds.length === 1 ? candidateIds[0] : '';
+}
+
+/**
+ * The two surfaces of a 2.5D volume. A choice stays while it is still offered; otherwise the ground is
+ * a CSF ground cloud ("*_Ground", 11.0 review U-10.7) or the first one, and the ceiling the first other.
+ */
+export function resolveVolumePair(
+  clouds: ReadonlyArray<Pick<SceneEntity, 'id' | 'name'>>,
+  chosen: { ground: string; ceil: string }
+): { ground: string; ceil: string } {
+  const offered = (id: string): string => (clouds.some((c) => c.id === id) ? id : '');
+  const first = clouds[0]?.id ?? '';
+  const ground = offered(chosen.ground) || clouds.find((c) => /_ground$/i.test(c.name))?.id || first;
+  return { ground, ceil: offered(chosen.ceil) || clouds.find((c) => c.id !== ground)?.id || first };
 }
 
 /** A pair can run only when both sides are chosen and distinct. */

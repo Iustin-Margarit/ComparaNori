@@ -40,7 +40,9 @@ export const ColorRampPicker: React.FC<ColorRampPickerProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key !== 'Escape') return;
+      e.preventDefault(); // this Esc is used up: a tool or the tutorial stays
+      setOpen(false);
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);

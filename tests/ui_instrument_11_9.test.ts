@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { ACCENT_LIST, THEME_LIST, VIEWPORT_BG_LIST, useUiPrefsStore } from '../src/ui/stores/uiPrefsStore';
-import { contrastGrade, contrastRatio } from '../src/ui/components/AppearancePreview';
+import { contrastRatio } from '../src/ui/accent';
+import { contrastGrade } from '../src/ui/components/AppearancePreview';
 import { CadCamera } from '../src/engine/camera/cadCamera';
 import { formatHeading, formatTilt, viewAngles } from '../src/engine/camera/viewAngles';
 
@@ -142,5 +143,21 @@ describe('instrument look', () => {
     // "X:hover:not(:disabled)" outranks "X.active", so it has to leave the active button out.
     const hiding = [...all.matchAll(/^(\.[\w-]+):hover:not\(:disabled\) \{/gm)].map((m) => m[1]).filter((s) => withActive.has(s));
     expect(hiding).toEqual([]);
+  });
+
+  it('the corner marks appear in place: nothing drawn with positioned marks animates its whole background', () => {
+    const all = ['tokens', 'primitives', 'workspace', 'viewport-hud', 'dockview'].map(css).join('\n').replace(/\/\*[\s\S]*?\*\//g, '');
+    const rules = [...all.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+      bases: m[1].split(',').map((s) => /\.[\w-]+/.exec(s)?.[0]).filter((s): s is string => !!s),
+      body: m[2],
+    }));
+    const framed = new Set(rules.filter((r) => /background:\s*var\(--t\) 0 0/.test(r.body)).flatMap((r) => r.bases));
+    expect(framed.has('.tb-btn')).toBe(true);
+    // `transition: background` includes background-position, so the marks would glide in from one corner.
+    const sliding = rules
+      .filter((r) => /transition:[^;]*\b(?:all|background(?!-color))\b/.test(r.body))
+      .flatMap((r) => r.bases)
+      .filter((b) => framed.has(b));
+    expect(sliding).toEqual([]);
   });
 });

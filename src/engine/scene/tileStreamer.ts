@@ -132,6 +132,7 @@ export class OctreeTileStreamer<THandle> implements VramBudgetClient {
   private readonly resident = new Map<number, ResidentTile<THandle>>();
   private readonly inflight = new Set<number>();
   private inflightBatches = 0;
+  private batchWaiters: Array<() => void> = [];
   /** Latest frame and priority at which a selection wanted each missing node. */
   private readonly wanted = new Map<number, { frame: number; score: number }>();
   private readonly heap = new MaxHeap<OctreeNodeMeta>();
@@ -329,7 +330,20 @@ export class OctreeTileStreamer<THandle> implements VramBudgetClient {
       })
       .finally(() => {
         this.inflightBatches -= 1;
+        this.releaseBatchWaiters();
       });
+  }
+
+  /** Resolves when the next fetch in flight has ended (arrived, failed or been dropped). */
+  nextBatchDone(): Promise<void> {
+    if (this.disposed || this.inflightBatches === 0) return Promise.resolve();
+    return new Promise((r) => this.batchWaiters.push(r));
+  }
+
+  private releaseBatchWaiters(): void {
+    const waiting = this.batchWaiters;
+    this.batchWaiters = [];
+    for (const resolve of waiting) resolve();
   }
 
   *evictableTiles(): Iterable<EvictableTile> {
@@ -349,6 +363,7 @@ export class OctreeTileStreamer<THandle> implements VramBudgetClient {
 
   dispose(): void {
     this.disposed = true;
+    this.releaseBatchWaiters();
     for (const tile of this.resident.values()) {
       this.allocator.destroyTile(tile.handle);
     }

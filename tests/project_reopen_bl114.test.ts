@@ -13,12 +13,15 @@ import { useToolStore } from '@ui/stores/toolStore';
 import {
   batchExportSelectionAction,
   entitySourceName,
+  newSceneAction,
   openProjectFromPathAction,
   saveProjectAction,
   trackAnnotationEdits,
 } from '@ui/actions/projectActions';
-import { buildProjectTree, transformForShift, type ProjectManifestV1 } from '@ui/actions/projectManifest';
+import { useFlythroughStore } from '@ui/stores/flythroughStore';
+import { buildProjectTree, transformForShift, type ProjectManifest } from '@ui/actions/projectManifest';
 import { openFilesAction } from '@ui/actions/workspaceActions';
+import { assetsInManifest } from '../src/main/projectArchive';
 
 const bounds = { minX: 0, minY: 0, minZ: 0, maxX: 1, maxY: 1, maxZ: 1, valid: true };
 const UTM: [number, number, number] = [500000, 4000000, 0];
@@ -89,7 +92,7 @@ const annotation = (entityId: string, label: string) => ({
 });
 
 let engine: Record<string, (...args: never[]) => unknown>;
-let manifest: ProjectManifestV1 | null;
+let manifest: ProjectManifest | null;
 let assets: Array<{ id: string; ext: string }>;
 let builds: Array<string | undefined>;
 let loadedMeshShift: [number, number, number];
@@ -103,6 +106,7 @@ const settle = async () => {
 
 beforeEach(() => {
   scene().resetStore();
+  useFlythroughStore.getState().reset();
   useToolStore.getState().resetToolStore();
   useHistoryStore.getState().clear();
   useJobStore.setState({ jobs: [] });
@@ -123,7 +127,7 @@ beforeEach(() => {
     saveCnoriCache: async () => ({ fileBytes: 1, elapsedMs: 1 }),
     saveMesh: async () => ({ elapsedMs: 1 }),
     commitProjectSave: async (_t: never, json: never) => {
-      manifest = JSON.parse(json) as ProjectManifestV1;
+      manifest = JSON.parse(json) as ProjectManifest;
       return { projectPath: 'C:\\work\\site.cnoriproj', fileBytes: 100 };
     },
     abortProjectSave: async () => {},
@@ -204,7 +208,7 @@ describe('BL-114: ids after reopening a project', () => {
     const swap = new Map(manifest!.entities.map((e, i) => [e.id, `${e.kind === 'group' ? 'grp' : 'ent'}-${n + 1 + i}`]));
     let json = JSON.stringify(manifest);
     for (const [from, to] of swap) json = json.replaceAll(`"${from}"`, `"${to}"`);
-    manifest = JSON.parse(json) as ProjectManifestV1;
+    manifest = JSON.parse(json) as ProjectManifest;
 
     expect(await openProjectFromPathAction('C:\\work\\site.cnoriproj')).toBe(true);
     const before = Object.keys(scene().entities);
@@ -236,6 +240,50 @@ describe('BL-114: ids after reopening a project', () => {
     expect(useToolStore.getState().annotations).toHaveLength(2);
     useToolStore.getState().removeAnnotation(added);
     expect(useToolStore.getState().annotations.map((a) => a.label)).toEqual(['corner']);
+  });
+});
+
+describe('8.7: video views in a project', () => {
+  const camera = { target: [1, 2, 3] as [number, number, number], yaw: 0.5, pitch: 0.2, distance: 9, fovDeg: 50, projection: 'perspective' as const, sceneRadius: 5 };
+  const views = [1, 2].map((n) => ({ id: `view-x${n}`, camera: { ...camera, yaw: n }, origin: UTM, picture: `p${n}` }));
+  const fly = () => useFlythroughStore.getState();
+
+  it('come back after New and Open, without making the project unsaved; v0.1.0 still opens the file', async () => {
+    buildWorkspace();
+    fly().edit('Add views', { views, gaps: [4.5], gentle: false });
+    expect(await saveProjectAction()).toBe(true);
+    expect(manifest!.formatVersion).toBe(1);
+    expect(scene().projectDirty).toBe(false);
+    newSceneAction({ skipConfirm: true });
+    expect(fly().views).toEqual([]);
+    expect(await openProjectFromPathAction('C:\\work\\site.cnoriproj')).toBe(true);
+    expect(fly().views.map((v) => v.camera.yaw)).toEqual([1, 2]);
+    expect(fly()).toMatchObject({ gaps: [4.5], gentle: false });
+    expect(scene().projectDirty).toBe(false);
+  });
+
+  it('a project without views leaves none of the last scene; a damaged one changes nothing', async () => {
+    buildWorkspace();
+    await saveProjectAction();
+    expect(manifest!.flythrough).toBeUndefined();
+    fly().edit('Add views', { views, gaps: [2] });
+    const good = manifest!;
+    manifest = { ...good, flythrough: { views: [{}], gaps: [], gentle: true } } as unknown as ProjectManifest;
+    expect(await openProjectFromPathAction('C:\\work\\site.cnoriproj')).toBe(false);
+    expect(fly().views).toBe(views);
+    manifest = good;
+    expect(await openProjectFromPathAction('C:\\work\\site.cnoriproj')).toBe(true);
+    expect(fly().views).toEqual([]);
+  });
+
+  it('views edited while the project is being written leave it unsaved', async () => {
+    buildWorkspace();
+    engine.saveCnoriCache = async () => {
+      fly().edit('Add views', { views, gaps: [2] });
+      return { fileBytes: 1, elapsedMs: 1 };
+    };
+    await saveProjectAction();
+    expect(scene().projectDirty).toBe(true);
   });
 });
 
@@ -360,6 +408,114 @@ describe('BL-114: unsaved changes', () => {
   });
 });
 
+describe('BL-123: a project that cannot be opened leaves the scene as it is', () => {
+  /** A saved project on disk, then other work in the workspace: unsaved, with an undo step and a label. */
+  async function projectThenOtherWork() {
+    buildWorkspace();
+    await saveProjectAction();
+    scene().clearScene();
+    useToolStore.getState().resetToolStore();
+    const work = scene().addPointCloudEntity({
+      name: 'work',
+      cloudId: 900,
+      octreeMeta: meta(901, 'Intensity'),
+      cloudSummary: cloud(900, 'C:\\scans\\work.laz'),
+      recordUndo: false,
+    });
+    scene().commitEntityTransform(work, [...scene().entities[work].transform], [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], 'Move');
+    useToolStore.getState().addAnnotation(annotation(work, 'mine'));
+    await settle();
+    released.length = 0;
+    vi.stubGlobal('confirm', () => true);
+    (window as unknown as { confirm: () => boolean }).confirm = () => true;
+    return { work, before: snapshot() };
+  }
+  const snapshot = () => ({
+    entities: scene().entities,
+    rootOrder: scene().rootOrder,
+    selectedIds: scene().selectedIds,
+    dirty: scene().projectDirty,
+    path: scene().currentProjectPath,
+    origin: scene().sceneOrigin,
+    annotations: useToolStore.getState().annotations,
+    undo: useHistoryStore.getState().undoStack,
+  });
+  const open = () => openProjectFromPathAction('C:\\work\\site.cnoriproj');
+  const fail = (msg: string) => async () => {
+    throw new Error(msg);
+  };
+
+  it.each([
+    ['a damaged mesh, after its cloud was read', () => void (engine.loadMesh = fail('Corrupt PLY')), ['cloud500', 'octree500', 'octree501']],
+    ['a damaged cloud', () => void (engine.openCnoriCache = fail('checksum mismatch')), []],
+    ['a cancel', () => void (engine.loadMesh = fail('[cancelled] load')), ['cloud500', 'octree500', 'octree501']],
+    ['a missing asset', () => void (manifest!.entities.find((e) => e.kind === 'mesh')!.assetEntry = 'assets/gone.ply'), null],
+    ['an unreadable annotation', () => void (manifest!.annotations = [null as never]), null],
+    ['an entity that is not one', () => void (manifest!.entities[0] = null as never), null],
+  ])('%s', async (_what, damage, freed) => {
+    const { work, before } = await projectThenOtherWork();
+    if (freed === null) {
+      const paths = Object.fromEntries(manifest!.entities.filter((e) => e.assetEntry).map((e) => [e.assetEntry!, 'C:\\tmp\\x']));
+      damage();
+      const json = JSON.stringify(manifest);
+      engine.extractProject = async () => ({ token: 'o', projectPath: 'p', manifestJson: json, extractedPaths: paths });
+    } else damage();
+
+    expect(await open()).toBe(false);
+    await settle();
+    const after = snapshot();
+    for (const k of Object.keys(before) as Array<keyof typeof before>) expect(after[k], k).toBe(before[k]);
+    expect(released.filter((r) => /90[01]$/.test(r))).toEqual([]); // the scene's own data is still there
+    if (freed) expect(released.sort()).toEqual(freed); // what the failed open had loaded is not kept
+    expect(scene().entities[work].transform[3]).toBe(5);
+    useHistoryStore.getState().undo(); // the label
+    expect(useToolStore.getState().annotations).toEqual([]);
+    useHistoryStore.getState().undo(); // the move
+    expect(scene().entities[work].transform[3]).toBe(0);
+    const job = useJobStore.getState().jobs.find((j) => j.label.startsWith('Open site'));
+    expect(job?.status).toMatch(/error|failed|cancelled/);
+  });
+
+  it('the old scene is there until everything is loaded, then replaced in one step', async () => {
+    const { work } = await projectThenOtherWork();
+    const seen: boolean[] = [];
+    const load = engine.loadMesh;
+    engine.loadMesh = async (...a: never[]) => {
+      seen.push(work in scene().entities);
+      return load(...a);
+    };
+    const sizes: number[] = [];
+    const stop = useSceneStore.subscribe((s, p) => {
+      if (s.entities !== p.entities) sizes.push(Object.keys(s.entities).length);
+    });
+    expect(await open()).toBe(true);
+    stop();
+    await settle();
+    expect(seen).toEqual([true]);
+    expect(sizes.at(-1)).toBe(3);
+    expect(scene().entities[work]).toBeUndefined();
+    expect(useToolStore.getState().annotations.map((a) => a.label)).toEqual(['corner']);
+    expect(released).toEqual(expect.arrayContaining(['cloud900', 'octree901']));
+    expect(scene().projectDirty).toBe(false);
+  });
+
+  it('work done while the project was loading is not thrown away without asking', async () => {
+    const { work } = await projectThenOtherWork();
+    const asked: string[] = [];
+    (window as unknown as { confirm: (m: string) => boolean }).confirm = (m) => (asked.push(m), asked.length === 1);
+    const load = engine.loadMesh;
+    engine.loadMesh = async (...a: never[]) => {
+      scene().renameEntity(work, 'edited meanwhile');
+      return load(...a);
+    };
+    expect(await open()).toBe(false);
+    await settle();
+    expect(asked).toHaveLength(2);
+    expect(scene().entities[work].name).toBe('edited meanwhile');
+    expect(released).toContain('cloud500');
+  });
+});
+
 describe('exports and outputs', () => {
   it('BL-086: saving an item moved only in the scene says that the file has its original place', async () => {
     const { scan, model } = buildWorkspace();
@@ -421,5 +577,77 @@ describe('BL-114: a project file is untrusted input', () => {
     expect(listed.slice().sort()).toEqual(list.map((e) => e.id).sort());
     expect(rootOrder[0]).toBe('r');
     expect(entities.p.parentId).toBe('a');
+  });
+});
+
+describe('BL-139: items deleted, or brought back, while the project is being saved', () => {
+  const remove = (id: string) => scene().removeEntities([id]);
+
+  it('a deleted item is left out, and the save goes on', async () => {
+    const { scan, model } = buildWorkspace();
+    engine.saveCnoriCache = async () => (remove(model), { fileBytes: 1, elapsedMs: 1 });
+    const saveMesh = vi.fn(async () => ({ elapsedMs: 1 }));
+    engine.saveMesh = saveMesh;
+    expect(await saveProjectAction()).toBe(true);
+    expect(saveMesh).not.toHaveBeenCalled();
+    const named = manifest!.entities.filter((e) => e.assetEntry).map((e) => e.id);
+    expect(named).toEqual([scan]); // main packs only the files the manifest names
+  });
+
+  it('an item that Undo brings back before the end still gets its file', async () => {
+    const { scan, model } = buildWorkspace();
+    const other = scene().addPointCloudEntity({ name: 'other', cloudId: 3, octreeMeta: meta(4, 'Intensity'), cloudSummary: cloud(3, 'C:\\b.las'), recordUndo: true });
+    const saved: string[] = [];
+    let calls = 0;
+    engine.saveCnoriCache = async (_id: never, p: never) => {
+      saved.push(p);
+      if (++calls === 1) remove(model);
+      else if (calls === 2) useHistoryStore.getState().undo();
+      return { fileBytes: 1, elapsedMs: 1 };
+    };
+    engine.saveMesh = async (_id: never, p: never) => (saved.push(p), { elapsedMs: 1 });
+    expect(await saveProjectAction()).toBe(true);
+    for (const id of [scan, other, model]) expect(saved.some((p) => p.includes(id)), id).toBe(true);
+  });
+
+  it('12.3b review F-01: an item that came during the save has no file, so the project does not name it', async () => {
+    const { scan, folder } = buildWorkspace();
+    let late = '';
+    let lateGroup = '';
+    engine.saveCnoriCache = async () => {
+      late ||= scene().addPointCloudEntity({ name: 'late', cloudId: 9, octreeMeta: meta(9, 'Intensity'), cloudSummary: cloud(9, 'C:\\late.las'), recordUndo: true });
+      lateGroup ||= scene().createGroup('Late', [late]);
+      return { fileBytes: 1, elapsedMs: 1 };
+    };
+    expect(await saveProjectAction()).toBe(true);
+    expect(manifest!.entities.map((e) => e.id)).not.toContain(late);
+    expect(manifest!.childOrder[folder]).toContain(scan);
+    expect(JSON.stringify([manifest!.rootOrder, manifest!.childOrder])).not.toContain(`"${late}"`);
+    expect(scene().entities[late]).toBeDefined(); // it stays in the scene
+    expect(scene().projectDirty).toBe(true); // and still wants to be saved
+    expect(await openProjectFromPathAction('C:\\work\\site.cnoriproj')).toBe(true);
+  });
+
+  it('12.3b review F-01: only a file the manifest gives to an item is packed, not one a name mentions', () => {
+    const json = JSON.stringify({ entities: [{ name: 'assets/a_1_x.cnori' }, { name: 'b', assetEntry: 'assets/a_0_b.cnori' }, null], annotations: [{ label: 'assets/a_2.cnori' }] });
+    expect([...assetsInManifest(json)]).toEqual(['assets/a_0_b.cnori']);
+    expect(assetsInManifest('{}').size).toBe(0);
+  });
+});
+
+describe('12.3b review F-06: a project that cannot be opened leaves Recent Files', () => {
+  const open = async (reason: string): Promise<string[]> => {
+    const forgotten: string[] = [];
+    engine.forgetRecentFile = async (p: never) => void forgotten.push(p);
+    engine.extractProject = async () => Promise.reject(new Error(reason));
+    expect(await openProjectFromPathAction('C:\\work\\broken.cnoriproj')).toBe(false);
+    return forgotten;
+  };
+
+  it('for the fault of the file only', async () => {
+    expect(await open('Not a ComparaNori project: manifest.json is missing')).toEqual(['C:\\work\\broken.cnoriproj']);
+    for (const other of ['[engine-unavailable] Native engine stopped', 'bad allocation', 'ENOSPC: no space left on device, write', 'EBUSY: resource busy or locked, open']) {
+      expect(await open(other), other).toEqual([]);
+    }
   });
 });

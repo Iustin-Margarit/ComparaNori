@@ -25,8 +25,12 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  Video,
+  Workflow,
   Wrench,
 } from 'lucide-react';
+import { openDescribeAction } from '@ui/actions/assistantActions';
+import { openVideoPanelAction } from '@ui/actions/flythroughActions';
 import { deleteWithFeedback, redoWithFeedback, undoWithFeedback } from '@ui/feedback';
 import { useHistoryStore } from '@ui/stores/historyStore';
 import { collectSaveableEntityIds, useSceneStore } from '@ui/stores/sceneStore';
@@ -81,6 +85,8 @@ export const MainToolbar: React.FC = () => {
   const workbenchVisible = useDockVisibilityStore((s) => !!s.visible.workbench);
   const toolsVisible = useDockVisibilityStore((s) => !!s.visible.tools);
   const histogramVisible = useDockVisibilityStore((s) => !!s.visible.scalarHistogram);
+  const videoVisible = useDockVisibilityStore((s) => !!s.visible.video);
+  const pipelineVisible = useDockVisibilityStore((s) => !!s.visible.pipeline);
   const activeWorkbench = workbenchVisible ? storedWorkbench : null;
   const processTab = useUiPrefsStore((s) => s.processTab);
   const compareTab = useUiPrefsStore((s) => s.compareTab);
@@ -105,7 +111,7 @@ export const MainToolbar: React.FC = () => {
     <div className="main-toolbar" role="toolbar" aria-label="Main Engineering Toolbar">
       {/* Bay 1: File, History & DB */}
       <div className="tb-group cat-file">
-        <button type="button" className="tb-btn" title="Open Point Cloud / Mesh / GIS (Ctrl+O)" onClick={() => void openFilesAction()}>
+        <button type="button" className="tb-btn" data-guide="open" title="Open Point Cloud / Mesh / GIS (Ctrl+O)" onClick={() => void openFilesAction()}>
           <FolderOpen size={14} />
           <span className="tb-lbl">Open</span>
         </button>
@@ -338,6 +344,10 @@ export const MainToolbar: React.FC = () => {
 
       {/* Bay 6: Auxiliary Panels & Render Export */}
       <div className="tb-group cat-util">
+        <button type="button" className={`tb-btn${pipelineVisible ? ' active' : ''}`} data-guide="pipeline" title="Pipeline: Describe What You Want in Your Own Words, or Line Up Steps" onClick={openDescribeAction}>
+          <Workflow size={14} />
+          <span className="tb-lbl">Pipeline</span>
+        </button>
         <button type="button" className={`tb-btn${histogramVisible ? ' active' : ''}`} title="Open Scalar Histogram & Range Filter" onClick={() => focusDockPanel('scalarHistogram')}>
           <BarChart3 size={14} />
           <span className="tb-lbl">Histogram</span>
@@ -349,6 +359,10 @@ export const MainToolbar: React.FC = () => {
         <button type="button" className="tb-btn" title="High-Res Screenshot Export (1×/2×/4× PNG)" onClick={() => void captureAndSaveScreenshotAction()}>
           <Camera size={14} />
           <span className="tb-lbl">Capture</span>
+        </button>
+        <button type="button" className={`tb-btn${videoVisible ? ' active' : ''}`} title="Make a Video: the Camera Flies Through the Views You Pick" onClick={openVideoPanelAction}>
+          <Video size={14} />
+          <span className="tb-lbl">Video</span>
         </button>
       </div>
     </div>

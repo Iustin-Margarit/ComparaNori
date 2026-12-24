@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
@@ -21,7 +22,8 @@ import type {
   VirtualBroomResult,
   Volume2d5Result,
 } from '@shared/ipc';
-import { useSceneStore } from '@ui/stores/sceneStore';
+import { shownTransform, useSceneStore } from '@ui/stores/sceneStore';
+import { useLostItemsStore } from '@ui/stores/lostItems';
 import { useActiveCloudTarget } from '@ui/stores/activeTarget';
 import { useUiPrefsStore } from '@ui/stores/uiPrefsStore';
 import { useJobStore } from '@ui/stores/jobStore';
@@ -33,6 +35,7 @@ import {
   extractFacetsAction,
   labelConnectedSurfacesAction,
   rasterizeCloudAction,
+  warnContourLimit,
   reconstructDelaunayAction,
   reconstructPoissonAction,
   runCsfAction,
@@ -40,18 +43,20 @@ import {
 } from '@ui/actions/reconActions';
 import { saveSelectedAction } from '@ui/actions/workspaceActions';
 import { CollapsibleSection, WorkbenchHeader } from '@ui/components/ui';
-import { operatorClouds } from './pairPicker';
+import { operatorClouds, resolveVolumePair } from './pairPicker';
 
 type TabId = 'csf' | 'raster' | 'volume' | 'reconstruct' | 'analytics';
 
 export const GeoReconPanel: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const entities = useSceneStore((s) => s.entities);
+  const lostIds = useLostItemsStore((s) => s.ids);
 
   const tab = useUiPrefsStore((s) => s.gisTab);
   const setTab = useUiPrefsStore((s) => s.setGisTab);
   const [busy, setBusy] = useState(false);
 
-  const cloudEntities = useMemo(() => operatorClouds(entities), [entities]);
+  const cloudEntities = useMemo(() => operatorClouds(entities, lostIds), [entities, lostIds]);
 
   // 10.6 review #2: selection-only shared target (no silent fallback to hidden or unselected clouds).
   const target = useActiveCloudTarget();
@@ -150,12 +155,7 @@ export const GeoReconPanel: React.FC = () => {
   const [surfMinPts, setSurfMinPts] = useState(50);
   const [surfOut, setSurfOut] = useState<LabelConnectedSurfacesResult | null>(null);
 
-  // 11.0 review U-10.7: a CSF ground cloud ("*_Ground") is the natural "before" surface, so it is
-  // pre-selected there, and the ceiling defaults to the first other cloud.
-  const groundGuess = cloudEntities.find((c) => /_ground$/i.test(c.name))?.id;
-  const effVolGround = volGroundEid || groundGuess || cloudEntities[0]?.id || '';
-  const effVolCeil =
-    volCeilEid || cloudEntities.find((c) => c.id !== effVolGround)?.id || cloudEntities[0]?.id || '';
+  const { ground: effVolGround, ceil: effVolCeil } = resolveVolumePair(cloudEntities, { ground: volGroundEid, ceil: volCeilEid });
 
   // Paint live Horn hillshade preview on canvas whenever rastOut updates
   useEffect(() => {
@@ -226,11 +226,16 @@ export const GeoReconPanel: React.FC = () => {
   const handleExportContours = async () => {
     if (!rastOut) return;
     const scene = useSceneStore.getState();
+    if (!(contourInterval > 0)) {
+      scene.log('warn', 'Set a contour interval above 0 first.');
+      return;
+    }
     const outPath = await window.cnori.saveGisDialog(`${activeCloud?.name ?? 'dem'}_contours.dxf`, 'contours');
     if (!outPath) return;
     try {
-      const res = await window.cnori.exportContours(rastOut.rasterId, Math.max(contourInterval, 0.05), outPath);
+      const res = await window.cnori.exportContours(rastOut.rasterId, contourInterval, outPath);
       scene.log('ok', `Exported ${res.contourCount} Marching Squares contours -> ${outPath} (${res.elapsedMs.toFixed(1)} ms)`, savedNote(outPath));
+      warnContourLimit(res.contourLevelsSkipped);
     } catch (err) {
       scene.log('error', `Contour export failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -255,7 +260,10 @@ export const GeoReconPanel: React.FC = () => {
           constantPlaneZ: volPlaneZ,
           generateDiffCloud: volGenDiffCloud,
           generateDiffMesh: volGenDiffMesh,
-        }
+          unit: currentUnit(),
+        },
+        groundEnt ? shownTransform(groundEnt) : null,
+        shownTransform(ceilEnt)
       );
       void window.cnori.removeRaster(res.rasterId); // H-07: the difference grid is not used after this
       const { diffCloud, diffMesh } = res;
@@ -276,8 +284,8 @@ export const GeoReconPanel: React.FC = () => {
       jobs.finishJob(jid, res.elapsedMs);
       scene.log(
         'ok',
-        `2.5D Volume: Fill=+${res.fillVolume.toFixed(2)} m³, Cut=-${res.cutVolume.toFixed(2)} m³, Net=${res.netVolume.toFixed(2)} m³ (Area=${res.matchedArea.toFixed(1)} m²) in ${res.elapsedMs.toFixed(1)} ms`,
-        { title: 'Volume ready', message: `Fill ${res.fillVolume.toFixed(2)} m³, cut ${res.cutVolume.toFixed(2)} m³, net ${res.netVolume.toFixed(2)} m³` }
+        `2.5D Volume: Fill=+${res.fillVolume.toFixed(2)} ${currentUnit()}³, Cut=-${res.cutVolume.toFixed(2)} ${currentUnit()}³, Net=${res.netVolume.toFixed(2)} ${currentUnit()}³ (Area=${res.matchedArea.toFixed(1)} ${currentUnit()}²) in ${res.elapsedMs.toFixed(1)} ms`,
+        { title: 'Volume ready', message: `Fill ${res.fillVolume.toFixed(2)} ${currentUnit()}³, cut ${res.cutVolume.toFixed(2)} ${currentUnit()}³, net ${res.netVolume.toFixed(2)} ${currentUnit()}³` }
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -345,6 +353,7 @@ export const GeoReconPanel: React.FC = () => {
         maxAngleDeg: facetAngle,
         minPoints: facetMinPts,
         generateMesh: true,
+        unit: currentUnit(),
       });
       if (res) setFacetsOut(res);
     } finally {
@@ -444,11 +453,11 @@ export const GeoReconPanel: React.FC = () => {
             </select>
           </label>
           <label className="field-row">
-            <span>Cloth Resolution (m)</span>
+            <span>Cloth Resolution ({unit})</span>
             <input type="number" step="0.1" min="0.05" value={csfRes} onChange={(e) => setCsfRes(Number(e.target.value))} />
           </label>
           <label className="field-row">
-            <span>Class Threshold (m)</span>
+            <span>Class Threshold ({unit})</span>
             <input type="number" step="0.05" min="0.02" value={csfThresh} onChange={(e) => setCsfThresh(Number(e.target.value))} />
           </label>
           <CollapsibleSection title="Advanced Options" defaultOpen={false}>
@@ -480,7 +489,7 @@ export const GeoReconPanel: React.FC = () => {
         <div className="section-card">
           <div className="section-title">2.5D Rasterize / DEM / Hillshade / Contours</div>
           <label className="field-row">
-            <span>Grid Step (m)</span>
+            <span>Grid Step ({unit})</span>
             <input type="number" step="0.1" min="0.05" value={rastStep} onChange={(e) => setRastStep(Number(e.target.value))} />
           </label>
           <label className="field-row">
@@ -494,7 +503,7 @@ export const GeoReconPanel: React.FC = () => {
             </select>
           </label>
           <label className="field-row">
-            <span>Contour Interval (m)</span>
+            <span>Contour Interval ({unit})</span>
             <input type="number" step="0.25" min="0" value={contourInterval} onChange={(e) => setContourInterval(Number(e.target.value))} />
           </label>
           <CollapsibleSection title="Advanced Options" defaultOpen={false}>
@@ -527,7 +536,7 @@ export const GeoReconPanel: React.FC = () => {
           {rastOut && (
             <div style={{ marginTop: 8 }}>
               <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', marginBottom: 4 }}>
-                Grid {rastOut.width}×{rastOut.height} · Z [{rastOut.minHeight.toFixed(2)}, {rastOut.maxHeight.toFixed(2)}] m · {rastOut.contourCount} contours
+                Grid {rastOut.width}×{rastOut.height} · Z [{rastOut.minHeight.toFixed(2)}, {rastOut.maxHeight.toFixed(2)}] {unit} · {rastOut.contourCount} contours
               </div>
               <canvas
                 ref={hillshadeCanvasRef}
@@ -553,7 +562,7 @@ export const GeoReconPanel: React.FC = () => {
           </label>
           {volUsePlane ? (
             <label className="field-row">
-              <span>Ref Plane Z (m)</span>
+              <span>Ref Plane Z ({unit})</span>
               <input type="number" step="0.5" value={volPlaneZ} onChange={(e) => setVolPlaneZ(Number(e.target.value))} />
             </label>
           ) : (
@@ -571,7 +580,7 @@ export const GeoReconPanel: React.FC = () => {
             </select>
           </label>
           <label className="field-row">
-            <span>Grid Step (m)</span>
+            <span>Grid Step ({unit})</span>
             <input type="number" step="0.1" min="0.05" value={volStep} onChange={(e) => setVolStep(Number(e.target.value))} />
           </label>
           <label className="field-row">
@@ -599,10 +608,10 @@ export const GeoReconPanel: React.FC = () => {
 
           {volOut && (
             <div className="stat-box" style={{ marginTop: 8, fontSize: 'var(--text-sm)' }}>
-              <div style={{ color: 'var(--danger)' }}>Added (Fill): <strong>+{volOut.fillVolume.toFixed(3)} m³</strong></div>
-              <div style={{ color: 'var(--accent)' }}>Removed (Cut): <strong>-{volOut.cutVolume.toFixed(3)} m³</strong></div>
-              <div style={{ color: 'var(--ok)' }}>Net Volume: <strong>{volOut.netVolume.toFixed(3)} m³</strong></div>
-              <div>Matched Area: {volOut.matchedArea.toFixed(2)} m² ({volOut.validCells} cells)</div>
+              <div style={{ color: 'var(--danger)' }}>Added (Fill): <strong>+{volOut.fillVolume.toFixed(3)} {unit}³</strong></div>
+              <div style={{ color: 'var(--accent)' }}>Removed (Cut): <strong>-{volOut.cutVolume.toFixed(3)} {unit}³</strong></div>
+              <div style={{ color: 'var(--ok)' }}>Net Volume: <strong>{volOut.netVolume.toFixed(3)} {unit}³</strong></div>
+              <div>Matched Area: {volOut.matchedArea.toFixed(2)} {unit}² ({volOut.validCells} cells)</div>
               <button
                 className="btn-compact"
                 style={{ marginTop: 4 }}
@@ -626,7 +635,7 @@ export const GeoReconPanel: React.FC = () => {
               <span>Project onto PCA Best-Fit Plane (else XY)</span>
             </label>
             <label className="field-row">
-              <span title="Longest triangle edge kept, in metres (0 = no limit)">Max Edge m (0 = off)</span>
+              <span title="Longest triangle edge kept (0 = no limit)">Max Edge {unit} (0 = off)</span>
               <input type="number" step="0.25" min="0" value={delMaxEdge} onChange={(e) => setDelMaxEdge(Number(e.target.value))} />
             </label>
             <button className="btn-primary" disabled={busy || !activeCloud} onClick={() => void handleDelaunay()}>
@@ -671,9 +680,9 @@ export const GeoReconPanel: React.FC = () => {
               <label className="field-check"><input type="checkbox" checked={rCones} onChange={(e) => setRCones(e.target.checked)} /><span>Cones</span></label>
               <label className="field-check"><input type="checkbox" checked={rTori} onChange={(e) => setRTori(e.target.checked)} /><span>Tori</span></label>
             </div>
-            <label className="field-row"><span>Distance ε (m)</span><input type="number" step="0.01" min="0.002" value={rEps} onChange={(e) => setREps(Number(e.target.value))} /></label>
+            <label className="field-row"><span>Distance ε ({unit})</span><input type="number" step="0.01" min="0.002" value={rEps} onChange={(e) => setREps(Number(e.target.value))} /></label>
             <CollapsibleSection title="Advanced Options" defaultOpen={false}>
-              <label className="field-row"><span>Bitmap Res (m)</span><input type="number" step="0.05" min="0" value={rBitEps} onChange={(e) => setRBitEps(Number(e.target.value))} /></label>
+              <label className="field-row"><span>Bitmap Res ({unit})</span><input type="number" step="0.05" min="0" value={rBitEps} onChange={(e) => setRBitEps(Number(e.target.value))} /></label>
               <label className="field-row"><span>Normal Tol (°)</span><input type="number" step="5" min="2" max="85" value={rNormDeg} onChange={(e) => setRNormDeg(Number(e.target.value))} /></label>
               <label className="field-row"><span>Min Support Pts</span><input type="number" step="50" min="20" value={rMinSup} onChange={(e) => setRMinSup(Number(e.target.value))} /></label>
               <div style={{ display: 'flex', gap: 8 }}>
@@ -690,8 +699,8 @@ export const GeoReconPanel: React.FC = () => {
                 {ransacOut.primitives.map((p, i) => (
                   // 11.0 review U-07: long lines wrap instead of being cut off.
                   <div key={i} style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                    <strong>{p.name}</strong>: {p.inlierCount.toLocaleString()} pts, RMS={p.rmsError.toFixed(4)}m
-                    {p.radius > 0 ? `, R=${p.radius.toFixed(3)}m` : ''}
+                    <strong>{p.name}</strong>: {p.inlierCount.toLocaleString()} pts, RMS={p.rmsError.toFixed(4)}{unit}
+                    {p.radius > 0 ? `, R=${p.radius.toFixed(3)}${currentUnit()}` : ''}
                   </div>
                 ))}
               </div>
@@ -700,7 +709,7 @@ export const GeoReconPanel: React.FC = () => {
 
           <div className="section-card" style={{ marginTop: 8 }}>
             <div className="section-title">3D Facets (Dip / Dip-Direction)</div>
-            <label className="field-row"><span>Max RMS Dist (m)</span><input type="number" step="0.01" min="0.005" value={facetDist} onChange={(e) => setFacetDist(Number(e.target.value))} /></label>
+            <label className="field-row"><span>Max RMS Dist ({unit})</span><input type="number" step="0.01" min="0.005" value={facetDist} onChange={(e) => setFacetDist(Number(e.target.value))} /></label>
             <label className="field-row"><span>Max Merge Angle (°)</span><input type="number" step="2" min="2" max="60" value={facetAngle} onChange={(e) => setFacetAngle(Number(e.target.value))} /></label>
             <label className="field-row"><span>Min Points / Facet</span><input type="number" step="10" min="10" value={facetMinPts} onChange={(e) => setFacetMinPts(Number(e.target.value))} /></label>
             <button className="btn-primary" disabled={busy || !activeCloud} onClick={() => void handleFacets()}>
@@ -724,20 +733,20 @@ export const GeoReconPanel: React.FC = () => {
 
           <div className="section-card" style={{ marginTop: 8 }}>
             <div className="section-title">Virtual Broom & Connected Surfaces</div>
-            <label className="field-row"><span>Broom Width / Step (m)</span>
+            <label className="field-row"><span>Broom Width / Step ({unit})</span>
               <div style={{ display: 'flex', gap: 4 }}>
                 <input type="number" step="0.5" value={broomWidth} onChange={(e) => setBroomWidth(Number(e.target.value))} style={{ width: 58 }} />
                 <input type="number" step="0.5" value={broomStep} onChange={(e) => setBroomStep(Number(e.target.value))} style={{ width: 58 }} />
               </div>
             </label>
-            <label className="field-row"><span>Broom Thickness ±(m)</span><input type="number" step="0.05" value={broomThick} onChange={(e) => setBroomThick(Number(e.target.value))} /></label>
+            <label className="field-row"><span>Broom Thickness ±({unit})</span><input type="number" step="0.05" value={broomThick} onChange={(e) => setBroomThick(Number(e.target.value))} /></label>
             <button className="btn-compact" disabled={busy || !activeCloud} onClick={() => void handleVirtualBroom()}>
               Run Virtual Broom Sweep
             </button>
             {broomOut && <div style={{ fontSize: 'var(--text-sm)', marginTop: 3 }}>Clean: {broomOut.cleanCount.toLocaleString()} • Clutter: {broomOut.removedCount.toLocaleString()}</div>}
 
             <hr style={{ border: 'none', borderTop: '1px solid var(--border-subtle)', margin: '8px 0' }} />
-            <label className="field-row"><span>Surface Max Gap (m)</span><input type="number" step="0.05" value={surfGap} onChange={(e) => setSurfGap(Number(e.target.value))} /></label>
+            <label className="field-row"><span>Surface Max Gap ({unit})</span><input type="number" step="0.05" value={surfGap} onChange={(e) => setSurfGap(Number(e.target.value))} /></label>
             <label className="field-row"><span>Normal Angle (°)</span><input type="number" step="5" value={surfAngle} onChange={(e) => setSurfAngle(Number(e.target.value))} /></label>
             <label className="field-row"><span>Min Pts / Surface</span><input type="number" step="10" value={surfMinPts} onChange={(e) => setSurfMinPts(Number(e.target.value))} /></label>
             <button className="btn-compact" disabled={busy || !activeCloud} onClick={() => void handleLabelSurfaces()}>

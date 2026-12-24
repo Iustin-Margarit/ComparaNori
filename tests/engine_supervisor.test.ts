@@ -158,6 +158,45 @@ describe('EngineHost supervision (ADR-0001 §4a, §6)', () => {
     host.stop();
   });
 
+  it('12.1a: a restarted engine hands out ids from a new range, so an old id names nothing', async () => {
+    const { EngineHost, idBaseOf } = await import('../src/main/engineHost');
+    const { utilityProcess } = await import('electron');
+    expect([1, 2, 3].map(idBaseOf)).toEqual([0, 1_000_000, 2_000_000]);
+    const highest = Math.max(...Array.from({ length: 9000 }, (_, i) => idBaseOf(i + 1)));
+    expect(highest + 1_000_000).toBeLessThan(2 ** 32); // ids are uint32
+    const host = new EngineHost('entry.js', () => {});
+    vi.mocked(utilityProcess.fork).mockClear();
+    host.start();
+    forked.at(-1)!.emit('exit', 1);
+    const bases = vi.mocked(utilityProcess.fork).mock.calls.map((c) => (c[2]?.env as Record<string, string>).CNORI_ID_BASE);
+    expect(bases).toEqual(['0', '1000000']);
+  });
+
+  it('12.1b: stopWriting asks the engine to stop and waits until nothing is being written', async () => {
+    const { EngineHost } = await import('../src/main/engineHost');
+    const host = new EngineHost('entry.js', () => {});
+    host.start();
+    const child = forked.at(-1)!;
+    child.ready();
+    await flush();
+    expect(host.isWriting).toBe(false);
+    child.emit('message', { kind: 'writing', active: 2 });
+    expect(host.isWriting).toBe(true);
+    let done = false;
+    const stopped = host.stopWriting(10_000).then(() => (done = true));
+    expect(child.posted.at(-1)!.msg).toEqual({ kind: 'stop-writing' });
+    child.emit('message', { kind: 'writing', active: 1 });
+    await flush();
+    expect(done).toBe(false);
+    child.emit('message', { kind: 'writing', active: 0 });
+    await stopped;
+    // A writer that never answers does not keep the app open.
+    child.emit('message', { kind: 'writing', active: 1 });
+    await host.stopWriting(5);
+    child.emit('exit', 1);
+    expect(host.isWriting).toBe(false);
+  });
+
   it('grant() survives a crash mid-grant: it resolves only after the restarted host has the path', async () => {
     const { EngineHost } = await import('../src/main/engineHost');
     const host = new EngineHost('host.js', () => {});

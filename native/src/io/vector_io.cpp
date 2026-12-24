@@ -726,6 +726,148 @@ PolylineGpuBuffers pack_polylines_for_gpu(const std::vector<Polyline3D>& polylin
   return out;
 }
 
+namespace {
+
+constexpr size_t kLineVertexFloats = 10;
+constexpr size_t kLineVertexBytes = kLineVertexFloats * sizeof(float);
+constexpr size_t kLineEdgeBytes = 2 * sizeof(uint32_t);
+
+std::string line_geometry_header(uint64_t vertices, uint64_t edges) {
+  return "ply\nformat binary_little_endian 1.0\ncomment ComparaNori polylines\nelement vertex " + std::to_string(vertices) +
+         "\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz"
+         "\nproperty float red\nproperty float green\nproperty float blue\nproperty float scalar\nelement edge " +
+         std::to_string(edges) + "\nproperty uint vertex1\nproperty uint vertex2\nend_header\n";
+}
+
+/// The number after `key` in `header`, or false.
+bool header_count(const std::string& header, const std::string& key, uint64_t& out) {
+  const size_t at = header.find(key);
+  if (at == std::string::npos) return false;
+  const size_t from = at + key.size();
+  const size_t end = header.find('\n', from);
+  int64_t v = 0;
+  if (end == std::string::npos || !parse_i64(header.substr(from, end - from), v) || v < 0) return false;
+  out = static_cast<uint64_t>(v);
+  return true;
+}
+
+} // namespace
+
+bool save_line_geometry(std::span<const float> vertices, std::span<const uint32_t> line_indices, const std::string& path,
+                        std::string* err, const CancellationToken* cancel, ProgressReporter* progress) {
+  const auto fail = [&](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
+  const uint64_t n = vertices.size() / kLineVertexFloats;
+  if (vertices.size() % kLineVertexFloats != 0 || line_indices.size() % 2 != 0 || n > std::numeric_limits<uint32_t>::max()) {
+    return fail("Polyline geometry has an unexpected size");
+  }
+  // A file that load_line_geometry would refuse must not be written.
+  for (const uint32_t i : line_indices) {
+    if (i >= n) return fail("Polyline geometry refers to a missing vertex");
+  }
+  WriteProgress wp(cancel, progress, "Writing polylines", vertices.size_bytes() + line_indices.size_bytes());
+  wp.begin();
+  StagedFile staged(path);
+  std::ofstream ofs(staged.temp_path(), std::ios::binary);
+  if (!ofs) return fail("Failed to open for writing: " + path);
+  const std::string header = line_geometry_header(n, line_indices.size() / 2);
+  ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+  uint64_t done = 0;
+  const auto write = [&](const char* data, size_t bytes) {
+    constexpr size_t kChunk = size_t{8} << 20;
+    for (size_t off = 0; off < bytes && ofs; off += kChunk) {
+      const size_t len = bytes - off < kChunk ? bytes - off : kChunk;
+      ofs.write(data + off, static_cast<std::streamsize>(len));
+      done += len;
+      if (!wp.poll(done)) return false;
+    }
+    return true;
+  };
+  if (!write(reinterpret_cast<const char*>(vertices.data()), vertices.size_bytes()) ||
+      !write(reinterpret_cast<const char*>(line_indices.data()), line_indices.size_bytes())) {
+    return fail(kWriteCancelled);
+  }
+  ofs.close();
+  if (!ofs) return fail("Failed while writing polylines: " + path);
+  return wp.commit(staged, err);
+}
+
+LineGeometryResult load_line_geometry(const std::string& path, const CancellationToken* cancel, ProgressReporter* progress) {
+  LineGeometryResult res;
+  const auto fail = [&](const char* why) -> LineGeometryResult& {
+    res.geometry = PolylineGpuBuffers{};
+    res.error = std::string("Malformed polyline geometry: ") + why;
+    return res;
+  };
+  std::error_code ec;
+  const uint64_t file_size = std::filesystem::file_size(utf8_path(path), ec);
+  std::ifstream ifs(utf8_path(path), std::ios::binary);
+  if (ec || !ifs) {
+    res.error = "Cannot open file: " + path;
+    return res;
+  }
+  std::string header(static_cast<size_t>(file_size < 1024 ? file_size : 1024), '\0');
+  ifs.read(header.data(), static_cast<std::streamsize>(header.size()));
+  const std::string kEnd = "end_header\n";
+  const size_t end = header.find(kEnd);
+  uint64_t nv = 0, ne = 0;
+  if (!ifs || end == std::string::npos) return fail("no PLY header");
+  header.resize(end + kEnd.size());
+  if (!header_count(header, "\nelement vertex ", nv) || !header_count(header, "\nelement edge ", ne) ||
+      header != line_geometry_header(nv, ne)) {
+    return fail("unexpected PLY header");
+  }
+  // Counts first bounded by the file size, so the products below cannot overflow.
+  if (nv > file_size || ne > file_size || nv > std::numeric_limits<uint32_t>::max() ||
+      header.size() + nv * kLineVertexBytes + ne * kLineEdgeBytes != file_size) {
+    return fail("the size does not match its header");
+  }
+  StageProgress stage(progress, "Reading polylines", nv + ne, 0.0f, 1.0f);
+  stage.begin();
+  auto& g = res.geometry;
+  g.vertices.resize(static_cast<size_t>(nv) * kLineVertexFloats);
+  g.line_indices.resize(static_cast<size_t>(ne) * 2);
+  ifs.clear();
+  ifs.seekg(static_cast<std::streamoff>(header.size()));
+  ifs.read(reinterpret_cast<char*>(g.vertices.data()), static_cast<std::streamsize>(nv * kLineVertexBytes));
+  ifs.read(reinterpret_cast<char*>(g.line_indices.data()), static_cast<std::streamsize>(ne * kLineEdgeBytes));
+  if (!ifs) return fail("truncated");
+
+  const auto stop = [&](uint64_t i) {
+    if ((i & 0xFFFFu) != 0) return false;
+    stage.set(i);
+    return cancel && cancel->is_cancelled();
+  };
+  for (uint64_t i = 0; i < nv; ++i) {
+    if (stop(i)) {
+      res.cancelled = true;
+      return res;
+    }
+    const float* p = &g.vertices[static_cast<size_t>(i) * kLineVertexFloats];
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
+    for (size_t a = 0; a < 3; ++a) {
+      g.bounds_min[a] = !g.bounds_valid || p[a] < g.bounds_min[a] ? p[a] : g.bounds_min[a];
+      g.bounds_max[a] = !g.bounds_valid || p[a] > g.bounds_max[a] ? p[a] : g.bounds_max[a];
+    }
+    g.bounds_valid = true;
+  }
+  for (uint64_t i = 0; i < ne; ++i) {
+    if (stop(nv + i)) {
+      res.cancelled = true;
+      return res;
+    }
+    if (g.line_indices[static_cast<size_t>(i) * 2] >= nv || g.line_indices[static_cast<size_t>(i) * 2 + 1] >= nv) {
+      return fail("a line refers to a missing vertex");
+    }
+  }
+  g.ok = true;
+  res.ok = true;
+  stage.finish();
+  return res;
+}
+
 VectorLoadResult load_vector_polylines(const std::string& path, const CancellationToken* cancel, ProgressReporter* progress) {
   const std::string ext = lower_ext(path);
   if (ext == ".dxf") return load_dxf_polylines(path, cancel, progress);

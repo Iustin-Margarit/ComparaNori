@@ -1,5 +1,5 @@
 /**
- * BL-077 review (Gemini F-01): on WebGL 2, `waitGpuIdle` must let pending tasks run (tile fetch
+ * BL-077 review F-01: on WebGL 2, `waitGpuIdle` must let pending tasks run (tile fetch
  * replies arrive as tasks). Before the fix it resolved as a microtask after the synchronous
  * `gl.finish()`, so the bench's frame loop never let a reply in.
  */

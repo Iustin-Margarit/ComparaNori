@@ -104,13 +104,11 @@ describe('11.0a: Save writes industry formats', () => {
 
   it('BL-118: a save says which scalar fields the chosen format leaves out', async () => {
     const all = ['GpsTime', 'Classification', 'C2C distance', 'TimeStamp'];
-    expect(scalarFieldsNotSaved('LAZ', all)).toEqual(['C2C distance', 'TimeStamp']);
-    expect(scalarFieldsNotSaved('ply', all)).toEqual(['GpsTime']);
-    expect(scalarFieldsNotSaved('e57', all)).toEqual(['GpsTime', 'Classification', 'C2C distance']);
-    expect(scalarFieldsNotSaved('pcd', all)).toEqual(['GpsTime', 'C2C distance', 'TimeStamp']);
-    expect(scalarFieldsNotSaved('xyz', all)).toEqual(all);
+    // Every writer stores them now (native/tests/test_scalar_fields_bl118.cpp); a new format must be added here.
+    for (const ext of ['las', 'LAZ', 'ply', 'e57', 'pcd', 'xyz']) expect(scalarFieldsNotSaved(ext, all)).toEqual([]);
+    expect(scalarFieldsNotSaved('ptx', all)).toEqual(all);
 
-    let target = 'C:/out/a.las';
+    let target = 'C:/out/a.ptx';
     vi.stubGlobal('window', {
       cnori: { saveGisDialog: async () => target, saveCloudFile: async () => ({ elapsedMs: 1 }), bindNextCall: vi.fn() },
     });
@@ -129,10 +127,25 @@ describe('11.0a: Save writes industry formats', () => {
     const { saveSelectedAction } = await import('../src/ui/actions/workspaceActions');
     const warnings = (): string[] => useSceneStore.getState().logs.filter((l) => l.level === 'warn').map((l) => l.message);
     await saveSelectedAction('a');
-    expect(warnings()).toEqual(['a: .las does not store C2C distance. PLY keeps computed fields.']);
-    target = 'C:/out/a.ply';
+    expect(warnings()).toEqual([
+      'a: .ptx does not store Classification, C2C distance. LAS, LAZ, E57, PLY, PCD and XYZ keep them.',
+    ]);
+    target = 'C:/out/a.las';
     await saveSelectedAction('a');
-    expect(warnings()).toHaveLength(1); // the PLY holds both
+    expect(warnings()).toHaveLength(1); // the LAS holds both
+
+    // BL-126: normals are named too, for the formats whose writer has no place for them.
+    const a = useSceneStore.getState().entities.a;
+    useSceneStore.setState({ logs: [], entities: { a: { ...a, cloudSummary: { ...a.cloudSummary!, hasNormals: true } } } });
+    await saveSelectedAction('a');
+    expect(warnings()).toEqual(['a: .las does not store normals. PLY, E57 and PCD keep them.']);
+    // BL-049 / BL-051 / BL-105: a LAS copy of a LAS file says what it is without; other formats are conversions.
+    useSceneStore.setState({ logs: [], entities: { a: { ...a, cloudSummary: { ...a.cloudSummary!, lasNotKept: ['nir', 'records'] } } } });
+    await saveSelectedAction('a');
+    expect(warnings()).toEqual(['a: the original file also has near-infrared values, extra information records. This copy does not, so keep the original.']);
+    useSceneStore.setState({ logs: [], entities: { a: { ...a, cloudSummary: { ...a.cloudSummary!, hasNormals: true, lasNotKept: ['nir'] } } } });
+    for (target of ['C:/out/a.ply', 'C:/out/a.e57', 'C:/out/a.pcd']) await saveSelectedAction('a');
+    expect(warnings()).toEqual([]);
   });
 
   it('BL-114: a cloud from a reopened project is offered the format it was first opened from', async () => {

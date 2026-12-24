@@ -124,10 +124,10 @@ describe('H-27b3: engine ingest into the cache folder', { timeout: 60_000 }, () 
     expect(sc.cloud.pointCount).toBe(pointCount);
     expect(sc.meta.totalPoints).toBe(pointCount);
     expect(sc.meta.sourcePath).toBe(source);
-    // Gemini F-01: the entity shows the file's name, not the cache file's.
+    // The entity shows the file's name, not the cache file's.
     expect(sc.cloud.name).toBe('scan');
     expect(sc.meta.name).toBe('scan');
-    // Gemini F-02: elapsedMs is the ingest, which includes the open's file write; the open is separate.
+    // elapsedMs is the ingest, which includes the open's file write; the open is separate.
     expect(sc.ingest.openElapsedMs).toBeGreaterThanOrEqual(0);
     expect(sc.ingest.elapsedMs).toBeGreaterThan(sc.ingest.openElapsedMs);
     expect(sc.cacheUnlinked).toBe(true);

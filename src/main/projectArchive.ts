@@ -20,6 +20,8 @@ import { isSafeArchiveEntryName } from '@shared/security';
 const MAGIC = Buffer.from('CNPRJ01\0', 'ascii');
 const FORMAT_VERSION = 1;
 const MAX_ENTRIES = 4096;
+/** Every cloud, mesh and polyline item is one asset (BL-121); the other entry is the manifest. */
+export const MAX_PROJECT_ASSETS = MAX_ENTRIES - 1;
 const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
 const CHUNK_SIZE = 4 * 1024 * 1024;
 
@@ -28,6 +30,13 @@ export interface ArchiveWriteEntry {
   /** Either in-memory bytes (e.g. manifest.json) or an on-disk file path streamed in chunks. */
   data?: Uint8Array;
   filePath?: string;
+}
+
+/** The asset files a project's manifest names (an item's name or a label may look like one). */
+export function assetsInManifest(manifestJson: string): Set<string> {
+  const { entities } = JSON.parse(manifestJson) as { entities?: Array<{ assetEntry?: unknown } | null> };
+  const named = (Array.isArray(entities) ? entities : []).map((e) => e?.assetEntry);
+  return new Set(named.filter((n): n is string => typeof n === 'string'));
 }
 
 async function writeAll(fh: fs.FileHandle, buf: Uint8Array): Promise<void> {
@@ -54,7 +63,9 @@ async function readExact(fh: fs.FileHandle, buf: Uint8Array, pos: number): Promi
  */
 export async function writeProjectArchive(
   outPath: string,
-  entries: readonly ArchiveWriteEntry[]
+  entries: readonly ArchiveWriteEntry[],
+  /** 12.1b: aborted when the app closes; the temporary file is removed and `outPath` stays as it was. */
+  signal?: AbortSignal
 ): Promise<{ fileBytes: number }> {
   if (entries.length === 0 || entries.length > MAX_ENTRIES) {
     throw new Error(`Project archive entry count out of range: ${entries.length}`);
@@ -108,6 +119,7 @@ export async function writeProjectArchive(
           let remaining = Number(dataLen);
           let srcPos = 0;
           while (remaining > 0) {
+            signal?.throwIfAborted();
             const want = Math.min(remaining, copyBuf.length);
             const { bytesRead } = await src.read(copyBuf, 0, want, srcPos);
             if (bytesRead <= 0) throw new Error(`Unexpected EOF reading staged file for ${entry.name}`);
@@ -122,6 +134,9 @@ export async function writeProjectArchive(
       }
     }
 
+    signal?.throwIfAborted();
+    // On the disk before it takes the place of the old project: a power cut must not cost both.
+    await fh.sync();
     await fh.close();
     await fs.rename(tmpPath, outPath);
     return { fileBytes: totalBytes };

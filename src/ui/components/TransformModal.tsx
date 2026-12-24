@@ -1,3 +1,4 @@
+import { currentUnit } from '@shared/units';
 import React, { useEffect, useMemo, useState } from 'react';
 import { backdropDismissProps } from '@ui/components/ui/backdropDismiss';
 import { ClipboardPaste, Copy, RotateCcw, X } from 'lucide-react';
@@ -12,13 +13,14 @@ import {
   useSceneStore,
 } from '@ui/stores/sceneStore';
 import { copyWithFeedback } from '@ui/feedback';
-import { refreshCloudAfterNativeEdit } from '@ui/actions/workspaceActions';
+import { moveCloudAction, moveMeshAction } from '@ui/actions/workspaceActions';
 import { isAlignApplied, isAlignTransform, useAlignResultStore } from '@ui/stores/alignResultStore';
 import { NumberScrubber, SegmentedControl, ToggleSwitch } from '@ui/components/ui';
 
 type TransformTab = 'matrix' | 'axisAngle' | 'euler' | 'fromTo';
 
 export const TransformModal: React.FC = () => {
+  const unit = useSceneStore((s) => s.lengthUnit);
   const open = useSceneStore((s) => s.transformModalOpen);
   const setOpen = useSceneStore((s) => s.setTransformModalOpen);
   const entities = useSceneStore((s) => s.entities);
@@ -129,17 +131,17 @@ export const TransformModal: React.FC = () => {
               isAlignResult &&
               isAlignApplied(st.applied, ent.id, ent.cloudSummary?.version) &&
               Boolean(st.inverted[ent.id]) !== applyInverse;
-            const updated = await window.cnori.applyTransformToCloud(ent.cloudId, mat, true);
-            await refreshCloudAfterNativeEdit(ent.id, updated, undefined, `Bake transform ${ent.name}`);
+            await moveCloudAction(ent, mat, `Bake transform ${ent.name}`);
             const v = useSceneStore.getState().entities[ent.id]?.cloudSummary?.version;
             if (undoesMove) alignStore.forgetApplied(ent.id);
             else if (isAlignResult && v !== undefined) alignStore.markApplied(ent.id, v, applyInverse);
           } else {
             store.applyMatrixTransform(ent.id, mat, 'Apply Transform (Ctrl+T)');
           }
-        } else if (ent.kind === 'mesh' && ent.meshId != null) {
-          const updated = await window.cnori.applyTransformToMesh(ent.meshId, mat, applyToGlobal);
-          store.updateMeshSummary(ent.id, updated);
+        } else if (applyToGlobal) {
+          await moveMeshAction(ent, mat, `Bake transform ${ent.name}`);
+        } else {
+          store.applyMatrixTransform(ent.id, mat, 'Apply Transform (Ctrl+T)');
         }
       }
       store.log(
@@ -227,7 +229,7 @@ export const TransformModal: React.FC = () => {
                   disabled={!lastAlign}
                   title={
                     lastAlign
-                      ? `Fill in the last alignment result (RMS = ${lastAlign.rms.toFixed(6)} m)`
+                      ? `Fill in the last alignment result (RMS = ${lastAlign.rms.toFixed(6)} ${currentUnit()})`
                       : 'Run an alignment first (Align panel)'
                   }
                   onClick={() => {
@@ -261,9 +263,9 @@ export const TransformModal: React.FC = () => {
 
           {tab === 'euler' && (
             <div className="trs-grid">
-              <NumberScrubber label="Tx" unit="m" value={tx} step={0.1} precision={3} onChange={setTx} />
-              <NumberScrubber label="Ty" unit="m" value={ty} step={0.1} precision={3} onChange={setTy} />
-              <NumberScrubber label="Tz" unit="m" value={tz} step={0.1} precision={3} onChange={setTz} />
+              <NumberScrubber label="Tx" unit={unit} value={tx} step={0.1} precision={3} onChange={setTx} />
+              <NumberScrubber label="Ty" unit={unit} value={ty} step={0.1} precision={3} onChange={setTy} />
+              <NumberScrubber label="Tz" unit={unit} value={tz} step={0.1} precision={3} onChange={setTz} />
               <NumberScrubber label="Rx" unit="°" value={rx} step={1} precision={2} onChange={setRx} />
               <NumberScrubber label="Ry" unit="°" value={ry} step={1} precision={2} onChange={setRy} />
               <NumberScrubber label="Rz" unit="°" value={rz} step={1} precision={2} onChange={setRz} />
@@ -278,9 +280,9 @@ export const TransformModal: React.FC = () => {
               <NumberScrubber label="θ" unit="°" value={angleDeg} step={1} precision={2} onChange={setAngleDeg} />
               <div />
               <div />
-              <NumberScrubber label="Tx" unit="m" value={tx} step={0.1} precision={3} onChange={setTx} />
-              <NumberScrubber label="Ty" unit="m" value={ty} step={0.1} precision={3} onChange={setTy} />
-              <NumberScrubber label="Tz" unit="m" value={tz} step={0.1} precision={3} onChange={setTz} />
+              <NumberScrubber label="Tx" unit={unit} value={tx} step={0.1} precision={3} onChange={setTx} />
+              <NumberScrubber label="Ty" unit={unit} value={ty} step={0.1} precision={3} onChange={setTy} />
+              <NumberScrubber label="Tz" unit={unit} value={tz} step={0.1} precision={3} onChange={setTz} />
             </div>
           )}
 

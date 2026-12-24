@@ -153,6 +153,16 @@ export class RecentFilesStore {
     return null;
   }
 
+  /** BL-143: a file that could not be opened is not offered again. */
+  async forget(filePath: string): Promise<void> {
+    const key = normalizeKey(filePath, this.caseInsensitive);
+    await this.enqueue(async () => {
+      const rows = await this.readRows();
+      const kept = rows.filter((r) => normalizeKey(r.path, this.caseInsensitive) !== key);
+      if (kept.length < rows.length) await this.writeRows(kept);
+    });
+  }
+
   async clear(): Promise<void> {
     await this.enqueue(async () => {
       await this.writeRows([]);

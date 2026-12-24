@@ -1,20 +1,19 @@
+import { currentUnit } from '@shared/units';
 import React, { useEffect, useRef } from 'react';
 import {
   BOX_EDGE_INDICES,
-  buildAxisAngleMatrixAroundPivot,
   buildEulerBasis,
-  buildScaleMatrixAroundPivot,
   closestParamOnAxisToRay,
   computePolylineMetrics,
   computeThreePointMeasurement,
   computeTwoPointMeasurement,
   getOrientedBoxCorners,
   getOrientedBoxFaceHandles,
+  gizmoDelta,
   intersectRayPlane,
   projectClippedSegmentToScreen,
   projectWorldToScreen,
   screenToWorldRay,
-  snapValue,
   vec3Add,
   vec3Cross,
   vec3Dot,
@@ -41,42 +40,29 @@ import {
   useSceneStore,
 } from '@ui/stores/sceneStore';
 import { useToolStore } from '@ui/stores/toolStore';
+import {
+  buttonReleased,
+  currentDrag,
+  currentGizmoDrag,
+  drawsWithLeftButton,
+  finishDrag,
+  moveGizmoDrag,
+  startDrag,
+  stillDragging,
+  watchDrags,
+  type GizmoDrag,
+} from '@ui/viewportDrag';
+import type { ViewportEngine } from '@engine/viewportEngine';
+import { MAX_BRUSH_STROKES, outlineSeenFrom, outlineViewOf, type NdcPoint } from '@engine/tools/segmentShape';
+import { flythroughPath, useFlythroughStore } from '@ui/stores/flythroughStore';
+import { useDockVisibilityStore } from '@ui/dockApi';
+import { drawFilmFrame, drawTrip } from '@ui/components/viewport/flythroughOverlay';
 import { niceScaleBar } from '@engine/camera/scaleBar';
+import { startIdleLoop } from '@engine/idleLoop';
 import { formatHeading, formatTilt, viewAngles } from '@engine/camera/viewAngles';
 
-type DragInteraction =
-  | { kind: 'none' }
-  | { kind: 'rect'; startNdcX: number; startNdcY: number }
-  | { kind: 'lasso' }
-  | { kind: 'brush' }
-  | {
-      kind: 'clip-face';
-      handle: BoxFaceHandle;
-      startParam: number;
-      origCenter: Vec3;
-      origHalf: Vec3;
-    }
-  | {
-      kind: 'clip-center';
-      planeNormal: Vec3;
-      startHit: Vec3;
-      origCenter: Vec3;
-    }
-  | {
-      kind: 'gizmo-axis';
-      entityId: string;
-      axisIndex: 0 | 1 | 2;
-      axisDir: Vec3;
-      pivot: Vec3;
-      startParam: number;
-      startAngleRad: number;
-      origTransform: number[];
-      latestTransform: number[];
-      /** BL-074: the entity's `shift − sceneOrigin`; the drag's delta is built in the scene frame. */
-      displayOffset: Vec3;
-    };
-
-function getSelectedCloudCenterAndAxes(): {
+/** `moved`: the item being dragged, whose new place the store does not know yet. */
+function getSelectedCloudCenterAndAxes(moved: Pick<GizmoDrag, 'entityId' | 'latestTransform'> | null = null): {
   entityId: string;
   pivot: Vec3;
   axes: [Vec3, Vec3, Vec3];
@@ -95,7 +81,8 @@ function getSelectedCloudCenterAndAxes(): {
   const cz = 0.5 * (b.minZ + b.maxZ);
   // BL-074: the pivot is where the cloud is drawn, in the scene frame.
   const offset = displayOffset(entityGlobalShift(sel), scene.sceneOrigin);
-  const m = translateRowMajor(sel.transform, offset);
+  const transform = moved?.entityId === sel.id ? moved.latestTransform : sel.transform;
+  const m = translateRowMajor(transform, offset);
   const pivot: Vec3 = [
     m[0] * cx + m[1] * cy + m[2] * cz + m[3],
     m[4] * cx + m[5] * cy + m[6] * cz + m[7],
@@ -114,7 +101,7 @@ function getSelectedCloudCenterAndAxes(): {
           [0, 1, 0],
           [0, 0, 1],
         ];
-  return { entityId: sel.id, pivot, axes, transform: sel.transform, displayOffset: offset };
+  return { entityId: sel.id, pivot, axes, transform, displayOffset: offset };
 }
 
 /** Pure check: only render the 2D segmentation polygon overlay while a 2D segment tool is active. */
@@ -139,6 +126,18 @@ export function shouldDrawPolygonRubberBand(
   return hover.x >= 0 && hover.x <= width && hover.y >= 0 && hover.y <= height;
 }
 
+/**
+ * BL-145: the outline in the coordinates of the view on screen, which becomes the view it belongs
+ * to: a new corner goes where the mouse is. Null when there is none, or part of it is behind the camera.
+ */
+function outlineHere(engine: ViewportEngine, w: number, h: number): NdcPoint[] | null {
+  const { segPolyNdc, segView, setSegPolyNdc } = useToolStore.getState();
+  if (!segView || segPolyNdc.length === 0) return null;
+  const corners = outlineSeenFrom(segView, segPolyNdc, engine.camera, w, h);
+  if (corners) setSegPolyNdc(corners, outlineViewOf(engine.camera, w, h));
+  return corners;
+}
+
 function distPointToSegment2d(
   px: number,
   py: number,
@@ -157,23 +156,16 @@ function distPointToSegment2d(
 
 export const ViewportOverlay: React.FC = () => {
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
-  const dragRef = useRef<DragInteraction>({ kind: 'none' });
   const hoverCssRef = useRef<{ x: number; y: number } | null>(null);
   const lastBrushTsRef = useRef(0);
 
   const activeTool = useToolStore((s) => s.activeTool);
-  const clipBoxEnabled = useToolStore((s) => s.clipBoxEnabled);
 
   // Sync left-drag navigation suppression on ViewportEngine based on active tool
   useEffect(() => {
     const engine = getViewportEngine();
     if (!engine) return;
-    const blockLeftDrag =
-      activeTool === 'segment-polygon' ||
-      activeTool === 'segment-rect' ||
-      activeTool === 'segment-lasso' ||
-      activeTool === 'segment-brush';
-    engine.setLeftDragDisabled(blockLeftDrag);
+    engine.setLeftDragDisabled(drawsWithLeftButton());
     return () => {
       getViewportEngine()?.setLeftDragDisabled(false);
     };
@@ -200,21 +192,28 @@ export const ViewportOverlay: React.FC = () => {
       const now = performance.now();
       if (now - lastBrushTsRef.current < 45) return;
       lastBrushTsRef.current = now;
+      const drag = currentDrag();
       const hit = await pickPointAtCssPixelAction(cssX, cssY, { recordPick: false, quiet: true });
-      if (hit) {
-        const ts = useToolStore.getState();
+      const ts = useToolStore.getState();
+      if (hit && ts.activeTool === 'segment-brush' && !(drag?.kind === 'brush' && drag.cancelled)) {
         ts.setBrushCursorWorld(hit.worldXyz);
         ts.pushBrushStroke({
           center: hit.worldXyz,
           radius: ts.brushRadius,
           erase: ts.brushEraseMode,
         });
+        const painted = useToolStore.getState().brushStrokes;
+        if (painted.length === MAX_BRUSH_STROKES && painted !== ts.brushStrokes) {
+          useSceneStore.getState().log('warn', 'The brush selection is full. Press Extract or Remove, then paint the rest.');
+        }
       }
     };
 
     let rmbDownPos: { x: number; y: number } | null = null;
 
     const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0) finishDrag(); // pressed again: its release never reached the window
+      if (useFlythroughStore.getState().jobId !== null) return; // the video has the camera
       // Lab 2: short right-click closes an open segmentation polygon (like CloudCompare), while
       // right-drag still pans the camera undisturbed.
       if (e.button === 2) {
@@ -277,7 +276,6 @@ export const ViewportOverlay: React.FC = () => {
 
             if (hitAxis !== null) {
               e.stopPropagation();
-              engine.setLeftDragDisabled(true);
               const axisDir = g.axes[hitAxis];
               const startParam = closestParamOnAxisToRay(g.pivot, axisDir, ray.origin, ray.dir);
               let startAngleRad = 0;
@@ -289,18 +287,19 @@ export const ViewportOverlay: React.FC = () => {
                 const rel = vec3Sub(planeHit, g.pivot);
                 startAngleRad = Math.atan2(vec3Dot(rel, v), vec3Dot(rel, u));
               }
-              dragRef.current = {
+              startDrag({
                 kind: 'gizmo-axis',
+                mode: tool.gizmoMode,
                 entityId: g.entityId,
                 axisIndex: hitAxis,
                 axisDir,
                 pivot: g.pivot,
                 startParam,
                 startAngleRad,
-                origTransform: [...g.transform],
-                latestTransform: [...g.transform],
+                origTransform: g.transform,
+                latestTransform: g.transform,
                 displayOffset: g.displayOffset,
-              };
+              });
               return;
             }
           }
@@ -323,36 +322,34 @@ export const ViewportOverlay: React.FC = () => {
         }
         if (bestHandle) {
           e.stopPropagation();
-          engine.setLeftDragDisabled(true);
           const startParam = closestParamOnAxisToRay(
             tool.clipBox.center,
             bestHandle.worldNormal,
             ray.origin,
             ray.dir
           );
-          dragRef.current = {
+          startDrag({
             kind: 'clip-face',
             handle: bestHandle,
             startParam,
             origCenter: [...tool.clipBox.center],
             origHalf: [...tool.clipBox.halfExtents],
-          };
+          });
           return;
         }
 
         const cScr = projectWorldToScreen(engine.camera, tool.clipBox.center, w, h);
         if (cScr.visible && Math.hypot(x - cScr.x, y - cScr.y) < 15) {
           e.stopPropagation();
-          engine.setLeftDragDisabled(true);
           const planeNormal = engine.camera.getBasis().forward;
           const startHit = intersectRayPlane(ray.origin, ray.dir, tool.clipBox.center, planeNormal);
           if (startHit) {
-            dragRef.current = {
+            startDrag({
               kind: 'clip-center',
               planeNormal,
               startHit,
               origCenter: [...tool.clipBox.center],
-            };
+            });
             return;
           }
         }
@@ -361,31 +358,24 @@ export const ViewportOverlay: React.FC = () => {
       // 3. Scissors / Rect / Lasso / 3D Sphere Brush tools
       const ndcX = (x / w) * 2 - 1;
       const ndcY = 1 - (y / h) * 2;
+      const at = { x: ndcX, y: ndcY };
       if (tool.activeTool === 'segment-polygon') {
-        if (tool.segPolyClosed) {
-          tool.setSegPolyNdc([{ x: ndcX, y: ndcY }]);
-        } else {
-          tool.appendSegPolyVertex(ndcX, ndcY);
-        }
+        if (!tool.segPolyClosed && outlineHere(engine, w, h)) tool.appendSegPolyVertex(ndcX, ndcY);
+        else tool.setSegPolyNdc([at], outlineViewOf(engine.camera, w, h));
         return;
       }
       if (tool.activeTool === 'segment-rect') {
-        dragRef.current = { kind: 'rect', startNdcX: ndcX, startNdcY: ndcY };
-        tool.setSegPolyNdc([
-          { x: ndcX, y: ndcY },
-          { x: ndcX, y: ndcY },
-          { x: ndcX, y: ndcY },
-          { x: ndcX, y: ndcY },
-        ]);
+        startDrag({ kind: 'rect' });
+        tool.setSegPolyNdc([at, at, at, at], outlineViewOf(engine.camera, w, h));
         return;
       }
       if (tool.activeTool === 'segment-lasso') {
-        dragRef.current = { kind: 'lasso' };
-        tool.setSegPolyNdc([{ x: ndcX, y: ndcY }]);
+        startDrag({ kind: 'lasso' });
+        tool.setSegPolyNdc([at], outlineViewOf(engine.camera, w, h));
         return;
       }
       if (tool.activeTool === 'segment-brush') {
-        dragRef.current = { kind: 'brush' };
+        startDrag({ kind: 'brush', strokesBefore: tool.brushStrokes, cancelled: false });
         void paintBrushAt(x, y);
         return;
       }
@@ -435,28 +425,27 @@ export const ViewportOverlay: React.FC = () => {
     const onMouseMove = (e: MouseEvent) => {
       const { x, y, w, h } = getLocalCss(e);
       hoverCssRef.current = { x, y };
-      const drag = dragRef.current;
+      const drag = currentDrag();
       const engine = getViewportEngine();
-      if (!engine || drag.kind === 'none') return;
+      if (!engine || !drag || !stillDragging(e.buttons)) return;
 
       const ndcX = (x / w) * 2 - 1;
       const ndcY = 1 - (y / h) * 2;
       const tool = useToolStore.getState();
 
       if (drag.kind === 'rect') {
-        tool.setSegPolyNdc([
-          { x: drag.startNdcX, y: drag.startNdcY },
-          { x: ndcX, y: drag.startNdcY },
-          { x: ndcX, y: ndcY },
-          { x: drag.startNdcX, y: ndcY },
-        ]);
+        const start = outlineHere(engine, w, h)?.[0];
+        if (!start) return;
+        tool.setSegPolyNdc(
+          [start, { x: ndcX, y: start.y }, { x: ndcX, y: ndcY }, { x: start.x, y: ndcY }],
+          outlineViewOf(engine.camera, w, h)
+        );
         return;
       }
 
       if (drag.kind === 'lasso') {
-        const pts = tool.segPolyNdc;
-        const last = pts[pts.length - 1];
-        if (!last || Math.hypot(ndcX - last.x, ndcY - last.y) > 0.025) {
+        const last = outlineHere(engine, w, h)?.at(-1);
+        if (last && Math.hypot(ndcX - last.x, ndcY - last.y) > 0.025) {
           tool.appendSegPolyVertex(ndcX, ndcY);
         }
         return;
@@ -500,44 +489,16 @@ export const ViewportOverlay: React.FC = () => {
       }
 
       if (drag.kind === 'gizmo-axis') {
-        let deltaMat: number[] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-        if (tool.gizmoMode === 'translate') {
-          const curParam = closestParamOnAxisToRay(drag.pivot, drag.axisDir, ray.origin, ray.dir);
-          const rawDelta = curParam - drag.startParam;
-          const snapped = snapValue(rawDelta, tool.gizmoTranslateSnap, tool.gizmoSnapEnabled);
-          const tr = vec3Scale(drag.axisDir, snapped);
-          deltaMat = [1, 0, 0, tr[0], 0, 1, 0, tr[1], 0, 0, 1, tr[2], 0, 0, 0, 1];
-        } else if (tool.gizmoMode === 'rotate') {
-          const planeHit = intersectRayPlane(ray.origin, ray.dir, drag.pivot, drag.axisDir);
-          if (planeHit) {
-            const ref: Vec3 = Math.abs(drag.axisDir[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
-            const u = vec3Normalize(vec3Cross(drag.axisDir, ref));
-            const v = vec3Normalize(vec3Cross(drag.axisDir, u));
-            const rel = vec3Sub(planeHit, drag.pivot);
-            const curAng = Math.atan2(vec3Dot(rel, v), vec3Dot(rel, u));
-            const rawDeg = ((curAng - drag.startAngleRad) * 180) / Math.PI;
-            const snappedDeg = snapValue(rawDeg, tool.gizmoRotateSnapDeg, tool.gizmoSnapEnabled);
-            deltaMat = buildAxisAngleMatrixAroundPivot(
-              drag.axisDir,
-              (snappedDeg * Math.PI) / 180,
-              drag.pivot
-            );
-          }
-        } else if (tool.gizmoMode === 'scale') {
-          const curParam = closestParamOnAxisToRay(drag.pivot, drag.axisDir, ray.origin, ray.dir);
-          const armWorld = Math.max(engine.camera.distance * 0.16, 0.25);
-          const rawFactor = Math.max(0.05, 1 + (curParam - drag.startParam) / armWorld);
-          const factor = Math.max(0.05, snapValue(rawFactor, tool.gizmoScaleSnap, tool.gizmoSnapEnabled));
-          const sx = e.shiftKey || drag.axisIndex === 0 ? factor : 1;
-          const sy = e.shiftKey || drag.axisIndex === 1 ? factor : 1;
-          const sz = e.shiftKey || drag.axisIndex === 2 ? factor : 1;
-          deltaMat = buildScaleMatrixAroundPivot(sx, sy, sz, drag.pivot);
-        }
-
+        const deltaMat = gizmoDelta(drag, ray, {
+          armWorld: Math.max(engine.camera.distance * 0.16, 0.25),
+          allAxes: e.shiftKey,
+          snapEnabled: tool.gizmoSnapEnabled,
+          translateSnap: tool.gizmoTranslateSnap,
+          rotateSnapDeg: tool.gizmoRotateSnapDeg,
+          scaleSnap: tool.gizmoScaleSnap,
+        });
         // BL-074: D' = Δ·D in the scene frame means M' = T(−t)·Δ·T(t)·M for the stored matrix.
-        const nextMat = multiplyMat4RowMajor(entityDeltaFromDisplay(deltaMat, drag.displayOffset), drag.origTransform);
-        drag.latestTransform = nextMat;
-        useSceneStore.getState().setEntityTransformRaw(drag.entityId, nextMat);
+        moveGizmoDrag(drag, multiplyMat4RowMajor(entityDeltaFromDisplay(deltaMat, drag.displayOffset), drag.origTransform));
       }
     };
 
@@ -553,34 +514,12 @@ export const ViewportOverlay: React.FC = () => {
         }
         return;
       }
-      const drag = dragRef.current;
-      if (drag.kind === 'none') return;
-      dragRef.current = { kind: 'none' };
-
-      const tool = useToolStore.getState();
-      if (drag.kind === 'gizmo-axis') {
-        useSceneStore
-          .getState()
-          .commitEntityTransform(
-            drag.entityId,
-            drag.origTransform,
-            drag.latestTransform,
-            `Gizmo ${tool.gizmoMode}`
-          );
-      }
-
-      // Restore navigation if not in a continuous-draw segmentation mode
-      const keepBlocked =
-        tool.activeTool === 'segment-polygon' ||
-        tool.activeTool === 'segment-rect' ||
-        tool.activeTool === 'segment-lasso' ||
-        tool.activeTool === 'segment-brush';
-      getViewportEngine()?.setLeftDragDisabled(keepBlocked);
+      buttonReleased(e.button);
     };
 
     // CloudCompare-style Double-Click Pick Rotation Center in Navigate mode
     const onDoubleClick = (e: MouseEvent) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || useFlythroughStore.getState().jobId !== null) return;
       if ((e.target as HTMLElement)?.closest('.viewport-toolbar, .vp-hud')) return;
       if (useToolStore.getState().activeTool !== 'navigate') return;
       const engine = getViewportEngine();
@@ -612,10 +551,6 @@ export const ViewportOverlay: React.FC = () => {
       if (e.key === 'Backspace' && tool.segPolyNdc.length > 0) {
         e.preventDefault();
         tool.popSegPolyVertex();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        if (tool.segPolyNdc.length > 0) tool.clearSegSelection();
-        else tool.setActiveTool('navigate');
       }
     };
 
@@ -625,7 +560,9 @@ export const ViewportOverlay: React.FC = () => {
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
     window.addEventListener('keydown', onKeyDown);
+    const stopWatching = watchDrags();
     return () => {
+      stopWatching();
       parent.removeEventListener('mousedown', onMouseDown, true);
       parent.removeEventListener('dblclick', onDoubleClick);
       parent.removeEventListener('mouseleave', onMouseLeave);
@@ -638,7 +575,6 @@ export const ViewportOverlay: React.FC = () => {
   // Synchronized 2D Overlay Render Loop (annotations, measurements, clip box, gizmo, compass, scale bar)
   // Dirty-checked on camera/tool/scene/theme signature so idle frames spend ~0 ms/s on the main thread.
   useEffect(() => {
-    let rafId = 0;
     let cachedThemeKey = '';
     let cachedInk = '#e2e8f0';
     let cachedBgHalo = '#090b0e';
@@ -648,11 +584,14 @@ export const ViewportOverlay: React.FC = () => {
     let lastEntitiesRef: unknown = null;
     let lastSelectedRef: unknown = null;
     let lastEngineRef: unknown = null;
+    let lastTripRef: unknown = null;
+    let lastMovedRef: unknown = null;
 
-    const draw = () => {
+    const draw = (): boolean => {
       const canvas = overlayRef.current;
       const engine = getViewportEngine();
-      if (canvas && engine) {
+      if (!canvas || !engine) return false;
+      {
         const w = Math.max(1, canvas.clientWidth);
         const h = Math.max(1, canvas.clientHeight);
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -664,8 +603,13 @@ export const ViewportOverlay: React.FC = () => {
         const prefs = useUiPrefsStore.getState();
         const hover = hoverCssRef.current;
         const themeKey = `${prefs.theme}|${prefs.accent}|${prefs.viewportBgPreset}`;
+        const moved = currentGizmoDrag();
+        const film = useFlythroughStore.getState();
+        const trip = useDockVisibilityStore.getState().visible.video ? flythroughPath(film, sceneState.sceneOrigin) : null;
+        // The line would run through the picture while the camera flies along it.
+        const filmSig = trip ? (film.playing || film.exporting ? 'fly' : 'plan') : '';
         const drawSig =
-          `${pw}x${ph}@${dpr}|${themeKey}|${prefs.showPivotReticle ? 1 : 0}|${prefs.showSelectionBBox ? 1 : 0}|${prefs.showTargetLabels ? 1 : 0}|` +
+          `${filmSig}|${pw}x${ph}@${dpr}|${themeKey}|${prefs.showPivotReticle ? 1 : 0}|${prefs.showSelectionBBox ? 1 : 0}|${prefs.showTargetLabels ? 1 : 0}|` +
           `${cam.yaw.toFixed(5)},${cam.pitch.toFixed(5)},${cam.distance.toFixed(4)},` +
           `${cam.target[0].toFixed(4)},${cam.target[1].toFixed(4)},${cam.target[2].toFixed(4)},` +
           `${cam.fovDeg},${cam.projection}|${hover ? `${hover.x.toFixed(1)},${hover.y.toFixed(1)}` : ''}`;
@@ -677,17 +621,18 @@ export const ViewportOverlay: React.FC = () => {
           tool !== lastToolRef ||
           sceneState.entities !== lastEntitiesRef ||
           sceneState.selectedIds !== lastSelectedRef ||
+          trip !== lastTripRef ||
+          moved?.latestTransform !== lastMovedRef ||
           engine !== lastEngineRef;
 
-        if (!dirty) {
-          rafId = requestAnimationFrame(draw);
-          return;
-        }
+        if (!dirty) return false;
         lastDrawSig = drawSig;
         lastToolRef = tool;
         lastEntitiesRef = sceneState.entities;
         lastSelectedRef = sceneState.selectedIds;
         lastEngineRef = engine;
+        lastTripRef = trip;
+        lastMovedRef = moved?.latestTransform;
 
         if (themeKey !== cachedThemeKey) {
           cachedThemeKey = themeKey;
@@ -726,6 +671,12 @@ export const ViewportOverlay: React.FC = () => {
             ctx.restore();
           };
 
+          if (trip) {
+            const filmInk = { accent: cachedAccentInk, halo: cachedBgHalo };
+            drawFilmFrame(ctx, w, h, filmInk, filmSig === 'plan');
+            if (filmSig === 'plan') drawTrip(ctx, cam, trip, w, h, filmInk);
+          }
+
           // A0. CloudCompare-style 3D Yellow Selection Bounding Box (shows full scan extent incl. far outliers)
           if (prefs.showSelectionBBox && sceneState.selectedIds.length > 0) {
             const vp = cam.getViewProjectionMatrix(Math.max(w, 1) / Math.max(h, 1), true);
@@ -747,7 +698,10 @@ export const ViewportOverlay: React.FC = () => {
                       : undefined;
               if (!bounds || !bounds.valid) continue;
 
-              const m = displayTransformOf(ent, sceneState.sceneOrigin);
+              const m = displayTransformOf(
+                moved?.entityId === eid ? { ...ent, transform: moved.latestTransform } : ent,
+                sceneState.sceneOrigin
+              );
               const xs = [bounds.minX, bounds.maxX];
               const ys = [bounds.minY, bounds.maxY];
               const zs = [bounds.minZ, bounds.maxZ];
@@ -937,7 +891,7 @@ export const ViewportOverlay: React.FC = () => {
               drawPill(
                 mx,
                 my,
-                `D=${m.dist3d.toFixed(3)}m | H=${m.distHoriz.toFixed(3)}m | dZ=${m.dz.toFixed(3)}m | ${m.slopeDeg.toFixed(1)}°`,
+                `D=${m.dist3d.toFixed(3)}${currentUnit()} | H=${m.distHoriz.toFixed(3)}${currentUnit()} | dZ=${m.dz.toFixed(3)}${currentUnit()} | ${m.slopeDeg.toFixed(1)}°`,
                 '#34d399'
               );
             } else if (tool.activeTool === 'measure-3pt' && tool.measurePoints.length === 3) {
@@ -949,7 +903,7 @@ export const ViewportOverlay: React.FC = () => {
               drawPill(
                 scrPts[1].x,
                 scrPts[1].y + 26,
-                `∠B=${m.angleDeg.toFixed(2)}° | Area=${m.area.toFixed(3)} m²`,
+                `∠B=${m.angleDeg.toFixed(2)}° | Area=${m.area.toFixed(3)} ${currentUnit()}²`,
                 '#34d399'
               );
             } else if (tool.activeTool === 'measure-polyline' && tool.measurePoints.length >= 2) {
@@ -962,8 +916,8 @@ export const ViewportOverlay: React.FC = () => {
                 last.x,
                 last.y + 26,
                 tool.polylineClosed
-                  ? `Perim=${m.totalLength3d.toFixed(2)}m | Area3D=${m.polygonArea3d.toFixed(2)} m²`
-                  : `Len=${m.totalLength3d.toFixed(2)}m | +${m.elevGain.toFixed(2)}m / -${m.elevLoss.toFixed(2)}m`,
+                  ? `Perim=${m.totalLength3d.toFixed(2)}${currentUnit()} | Area3D=${m.polygonArea3d.toFixed(2)} ${currentUnit()}²`
+                  : `Len=${m.totalLength3d.toFixed(2)}${currentUnit()} | +${m.elevGain.toFixed(2)}${currentUnit()} / -${m.elevLoss.toFixed(2)}${currentUnit()}`,
                 '#38bdf8'
               );
             }
@@ -1015,9 +969,13 @@ export const ViewportOverlay: React.FC = () => {
           }
 
           // E. 2D Scissors / Rect / Lasso Selection Overlay
-          if (shouldDrawSegPolygonOverlay(tool.activeTool, tool.segPolyNdc.length)) {
+          const outline =
+            tool.segView && shouldDrawSegPolygonOverlay(tool.activeTool, tool.segPolyNdc.length)
+              ? outlineSeenFrom(tool.segView, tool.segPolyNdc, cam, w, h)
+              : null;
+          if (outline) {
             ctx.save();
-            const pxPts = tool.segPolyNdc.map((p) => ({
+            const pxPts = outline.map((p) => ({
               x: (p.x * 0.5 + 0.5) * w,
               y: (0.5 - p.y * 0.5) * h,
             }));
@@ -1067,7 +1025,8 @@ export const ViewportOverlay: React.FC = () => {
 
           // G. Interactive 3D Transform Gizmo (Translate / Rotate / Scale)
           if (tool.activeTool === 'gizmo') {
-            const g = getSelectedCloudCenterAndAxes();
+            const g = getSelectedCloudCenterAndAxes(moved);
+            const gizmoMode = moved?.mode ?? tool.gizmoMode;
             if (g) {
               const originScr = projectWorldToScreen(cam, g.pivot, w, h);
               const armWorld = Math.max(cam.distance * 0.16, 0.25);
@@ -1079,7 +1038,7 @@ export const ViewportOverlay: React.FC = () => {
                   const axis = g.axes[a];
                   ctx.strokeStyle = colors[a];
                   ctx.fillStyle = colors[a];
-                  if (tool.gizmoMode === 'rotate') {
+                  if (gizmoMode === 'rotate') {
                     const ref: Vec3 = Math.abs(axis[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
                     const u = vec3Normalize(vec3Cross(axis, ref));
                     const v = vec3Normalize(vec3Cross(axis, u));
@@ -1108,7 +1067,7 @@ export const ViewportOverlay: React.FC = () => {
                     ctx.lineTo(tipScr.x, tipScr.y);
                     ctx.stroke();
 
-                    if (tool.gizmoMode === 'translate') {
+                    if (gizmoMode === 'translate') {
                       const ang = Math.atan2(tipScr.y - originScr.y, tipScr.x - originScr.x);
                       ctx.beginPath();
                       ctx.moveTo(tipScr.x, tipScr.y);
@@ -1284,11 +1243,10 @@ export const ViewportOverlay: React.FC = () => {
           }
         }
       }
-      rafId = requestAnimationFrame(draw);
+      return true;
     };
 
-    rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    return startIdleLoop(draw);
   }, []);
 
   // Keep reference to buildEulerBasis in module scope clean
@@ -1298,8 +1256,6 @@ export const ViewportOverlay: React.FC = () => {
     <canvas
       ref={overlayRef}
       className="viewport-overlay-canvas"
-      data-tool={activeTool}
-      data-clip={clipBoxEnabled ? 'on' : 'off'}
     />
   );
 };
